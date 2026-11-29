@@ -127,9 +127,55 @@ void main() {
     );
   });
 
-  test('TCP and BLE fail synchronously with safe kind-specific errors', () {
-    const host = 'Factory-Private-Host.test.';
-    const port = 53179;
+  test(
+    'TCP factory creates independent unopened adapters for equal targets',
+    () async {
+      final target = TcpTarget(host: 'Factory-Private-Host.test.', port: 53179);
+      final equal = TcpTarget(host: target.host, port: target.port);
+      final CompanionTransportFactory factory = createCompanionTransportFactory(
+        appCompletionQueries: false,
+      );
+      final appFactory = companionTransportFactoryWithUsbBuilder(
+        appCompletionQueries: true,
+        createUsbTransport: (_, {required appCompletionQueries}) =>
+            fail('TCP must never invoke the USB builder.'),
+      );
+      final first = factory(target);
+      final second = factory(target);
+      final transports = [first, second, factory(equal), appFactory(equal)];
+      expect(equal, target);
+      expect(equal, isNot(same(target)));
+      expect(
+        Set<CompanionTransport>.identity()..addAll(transports),
+        hasLength(4),
+      );
+      expect(
+        Set<Stream<Uint8List>>.identity()
+          ..addAll(transports.map((transport) => transport.frames)),
+        hasLength(4),
+      );
+      for (final transport in transports) {
+        addTearDown(transport.close);
+        await expectLater(transport.open(), throwsA(isStateError));
+        await expectLater(
+          transport.sendFrame(Uint8List(1)),
+          throwsA(isStateError),
+        );
+      }
+      final firstDone = first.frames.drain<void>();
+      var secondEnded = false;
+      final secondDone = second.frames.drain<void>().then(
+        (_) => secondEnded = true,
+      );
+      await first.close();
+      await firstDone;
+      expect(secondEnded, isFalse);
+      await second.close();
+      await secondDone;
+    },
+  );
+
+  test('BLE still fails synchronously with a safe kind-specific error', () {
     const selection = 'Factory private café token';
     final factories = [
       createCompanionTransportFactory(appCompletionQueries: false),
@@ -139,39 +185,32 @@ void main() {
             fail('Unsupported targets must never invoke the USB builder.'),
       ),
     ];
-    final targets = [
-      (TcpTarget(host: host, port: port), CompanionTransportKind.tcp),
-      (BleTarget(selectionId: selection), CompanionTransportKind.ble),
-    ];
+    final target = BleTarget(selectionId: selection);
 
     expect(() {
       for (final factory in factories) {
-        for (final (target, kind) in targets) {
-          expect(
-            () {
-              final transport = factory(target);
-              addTearDown(transport.close);
-            },
-            throwsA(
-              isA<UnsupportedCompanionTransportException>()
-                  .having((error) => error.kind, 'kind', kind)
-                  .having(
-                    (error) => '$error',
-                    'safe text',
-                    allOf(
-                      contains('This factory has no ${kind.name} adapter.'),
-                      isNot(
-                        anyOf(
-                          contains(host),
-                          contains('$port'),
-                          contains(selection),
-                        ),
-                      ),
-                    ),
+        expect(
+          () {
+            final transport = factory(target);
+            addTearDown(transport.close);
+          },
+          throwsA(
+            isA<UnsupportedCompanionTransportException>()
+                .having(
+                  (error) => error.kind,
+                  'kind',
+                  CompanionTransportKind.ble,
+                )
+                .having(
+                  (error) => '$error',
+                  'safe text',
+                  allOf(
+                    contains('This factory has no ble adapter.'),
+                    isNot(contains(selection)),
                   ),
-            ),
-          );
-        }
+                ),
+          ),
+        );
       }
     }, prints(isEmpty));
   });

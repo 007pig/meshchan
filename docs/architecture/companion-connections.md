@@ -11,8 +11,9 @@ ownership split for later design. Steps 5 and 6 added pure Dart targets and a
 synchronous factory for the existing USB transport. Steps 7 and 8 migrated
 the CLI and App entry points. Step 9 recorded integration evidence, and the
 [Step 10 delivery](../releases/phase-2a-delivery.md) closes the 2A source and
-architecture scope. Phase 2B.1 defines the planned production TCP contract
-and first deployment acceptance. The product still opens USB only.
+architecture scope. Phase 2B.1 defines the production TCP contract and first
+deployment acceptance. Phase 2B.2 delivers the shared Link TCP adapter and
+factory branch. The product CLI and App still open USB only.
 Production BLE belongs to 2C, and saved connections and database migration
 belong to 2D. [TCP transport specification](../protocol/tcp-transport.md)
 
@@ -34,7 +35,7 @@ decision in the applicable later step.
 | Step 3 changes | The [standalone macOS BLE probe](../../tool/ble_probe/README.md) carries the pinned backend, a private transport, and structural evidence for finite query/start. The [Step 3 validation record](../validation/phase-2a3-ble-host.md) tracks software and real-device evidence. |
 | Step 4 changes | The standalone probe adds a private root-to-worker bridge and drives the existing runtime with an owned SQLite fixture. [Step 4 validation record](../validation/phase-2a4-ble-worker.md) |
 | Step 5 changes | The public link API adds typed USB serial, TCP, and BLE target values. [Step 5 validation record](../validation/phase-2a5-connection-targets.md) |
-| Step 6 changes | The public link API adds synchronous transport creation from a typed target. The default factory supplies the existing USB wrapper and rejects TCP and BLE at creation. [Step 6 validation record](../validation/phase-2a6-transport-factory.md) |
+| Step 6 changes | Step 6 added synchronous transport creation from a typed target. That baseline supplied the USB wrapper and refused TCP and BLE at creation. [Step 6 validation record](../validation/phase-2a6-transport-factory.md) |
 | Step 7 changes | Companion commands parse the invocation's explicit USB path into a typed target and pass it to the public factory after admission. [Step 7 validation record](../validation/phase-2a7-cli-connection-targets.md) |
 | Step 8 changes | App Check and Diagnostic freeze the explicit USB selection in typed Start requests and use independent worker-local factories. [Step 8 validation record](../validation/phase-2a8-app-connection-targets.md) |
 | Step 9 changes | The integration record maps prior checks to their inputs and identifies the new local CLI builds, App signature and identity checks, and App worker/CLI AOT handoff. [Step 9 validation record](../validation/phase-2a9-integration-regression.md) |
@@ -248,8 +249,8 @@ selection. Saved selection configuration and its schema belong to 2D.
 The product CLI accepts USB paths through `--port` and constructs the typed
 value during parsing. The App constructs a typed target from the selected USB
 path at Start and passes it through the controller and request to the worker.
-UI selection and local display continue to use path strings. Product TCP and
-BLE adapters belong to 2B and 2C, respectively.
+UI selection and local display continue to use path strings. The shared
+TCP adapter belongs to 2B, and production BLE belongs to 2C.
 
 ### Step 6 factory handoff
 
@@ -281,12 +282,13 @@ existing nonblocking stderr sink when tracing is enabled. The zero default
 startup delay and existing budgets remain caller and session policy.
 [USB initialization policy](#usb-initialization-policy)
 
-For `TcpTarget` and `BleTarget`, the synchronous call throws
-`UnsupportedCompanionTransportException`. The exception carries only
-`CompanionTransportKind kind` and formats a fixed English explanation with
-that kind. It reports that the default factory lacks the adapter. The branch
-ends at that error. Only the USB branch invokes a builder, and any builder
-exception propagates unchanged from the single creation attempt.
+For `TcpTarget`, the factory returns a fresh unopened TCP adapter with an
+independent frame stream and lifecycle. TCP defers DNS and connection work
+to `open()` and uses the exact host and port. Only the USB branch invokes the
+USB builder, and its exception propagates unchanged from its single creation
+attempt. For `BleTarget`, the factory synchronously throws
+`UnsupportedCompanionTransportException`. It carries only the transport kind
+and formats a fixed English explanation with that kind.
 
 The factory's work ends at construction. Discovery, device admission, session
 creation, storage, and any future reconnect policy stay with their respective
@@ -331,14 +333,11 @@ resolves it through an injected proxy factory.
 
 ### TCP and BLE adapter handoff
 
-For each new production target, extend App admission and its local display
-projection along with the adapter and factory configuration. The current App
-admits USB targets only.
-
-Phase 2B.1 specifies the production adapter, Session reuse, host integration
-and deployment qualification. Phase 2B.2 implements the adapter and factory
-branch. [TCP contract](../protocol/tcp-transport.md) ·
-[2B.1 validation and handoff](../validation/phase-2b1-tcp-contract.md)
+Phase 2B.2 implements the shared adapter and default TCP factory branch. The
+current App admits USB targets only. Later 2B steps extend CLI selection,
+App admission and display, and verify host ownership through teardown.
+[TCP contract](../protocol/tcp-transport.md) ·
+[2B.2 adapter verification and handoff](../validation/phase-2b2-tcp-transport.md)
 
 In 2C, the factory can construct a fresh worker-local BLE proxy
 synchronously. Its asynchronous `open()` can ask the Flutter root isolate to
@@ -425,7 +424,7 @@ coverage remain follow-up work.
 | 3 | Host and software checks complete, paired main scenario passed | The [real scenario ledger](../validation/phase-2a3-ble-host.md#real-ble-scenario-ledger) retains both attempts, actual release, and remaining coverage. |
 | 4 | Execution location adopted | The earlier signed probe passed [real Case A and normal Quit](../validation/phase-2a4-ble-worker.md#case-a-receipt-and-release). The final review-fix build carries [software and guest fake-backend evidence](../validation/phase-2a4-ble-worker.md#pre-pr-validation). |
 | 5 | Completed | The [public model](#connection-targets) represents explicit USB serial, TCP, and BLE selections as plain values. [Validation record](../validation/phase-2a5-connection-targets.md) |
-| 6 | Completed | The [public factory](#step-6-factory-handoff) creates fresh USB transports and reports typed errors for TCP and BLE. [Validation record](../validation/phase-2a6-transport-factory.md) |
+| 6 | Completed | Step 6 introduced the public factory with fresh USB transports and typed refusal of both future target kinds at that baseline. [Validation record](../validation/phase-2a6-transport-factory.md) |
 | 7 | Completed | The [CLI session and datagram entry points](#step-7-cli-handoff) pass exact USB targets to the typed factory. [Validation record](../validation/phase-2a7-cli-connection-targets.md) |
 | 8 | Completed | [App Check and Diagnostic requests and worker factories](#step-8-app-handoff) use typed targets. [Validation record](../validation/phase-2a8-app-connection-targets.md) |
 | 9 | Completed | The [integration regression record](../validation/phase-2a9-integration-regression.md) covers the migrated entry points, workspace tests, local builds and runtime, App worker and CLI AOT handoff, and private BLE probe software. |

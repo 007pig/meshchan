@@ -2,9 +2,11 @@
 
 ## Scope and status
 
-Phase 2B.1 defines the planned production contract and first deployment
-acceptance for explicit direct TCP. The current product CLI and macOS App
-still open USB only. The openHop development tools have a separate TCP path.
+Phase 2B.1 defines the production contract and first deployment acceptance
+for explicit direct TCP. Phase 2B.2 implements the shared Link adapter and
+default factory and validates them with owned loopback and controlled I/O.
+The current product CLI and macOS App still open USB only. The openHop
+development tools have a separate TCP path.
 Phase 2B covers initialization, binary commands and bounded tasks, and basic
 disconnect, cancellation and release. CLI Watch retains its optional duration
 and otherwise observes until stopped or failed.
@@ -22,7 +24,8 @@ The merged 2A baseline supplies the typed target, synchronous factory, and
 migrated USB entry points. The 2B.1 record maps the existing call paths and
 preserves the evidence status of each deployment claim.
 [2A delivery](../releases/phase-2a-delivery.md) ·
-[2B.1 validation record](../validation/phase-2b1-tcp-contract.md)
+[2B.1 validation record](../validation/phase-2b1-tcp-contract.md) ·
+[2B.2 implementation and validation](../validation/phase-2b2-tcp-transport.md)
 
 The design uses the public Link contracts, the serial framing codec, and the
 existing Session and task contracts. The development TCP adapter and loopback
@@ -34,11 +37,11 @@ dependency on the development tool or its connection and management policy.
 
 ## Responsibilities and API
 
-| Owner | Planned contract |
+| Owner | Contract |
 | --- | --- |
 | Target | Reuse public `TcpTarget(host: ..., port: ...)` as a pure explicit value. |
-| Factory | Keep `CompanionTransportFactory` and `createCompanionTransportFactory(appCompletionQueries: ...)`. Their signatures stay the same. Add TCP to the default switch and keep the typed unsupported BLE branch. Every invocation returns an independent unopened instance, including equal targets. Configuration and construction perform zero I/O or platform queries. |
-| Adapter | Implement `TcpTransport` in `packages/meshcore_link/lib/src/transport/tcp_transport.dart`. Keep it and any connector, socket facade, or failure details internal to the package, with no barrel export. It implements `CompanionTransport` using `dart:io` and opens a single byte pipe on explicit `open()`. It owns framing, one socket reader, writes and actual socket release. |
+| Factory | Keep `CompanionTransportFactory` and `createCompanionTransportFactory(appCompletionQueries: ...)`. The default switch creates a direct TCP adapter and retains the typed unsupported BLE branch. Every invocation returns an independent unopened instance, including equal targets. TCP configuration and construction perform zero I/O or platform queries. |
+| Adapter | Internal `TcpTransport` implements `CompanionTransport` using `dart:io` and opens a single byte pipe on explicit `open()`. It owns framing, one socket reader, writes and actual socket release. Its connector, socket facade, and failure details are package-internal. |
 | Session | Own one fresh transport for one attempt. Subscribe before open, read once without pausing, and reuse the existing command association, timers, bounded ready FIFO and sole explicit inbox read lease. |
 | CLI and App | Validate and freeze the explicit target before admission. CLI owns its local attempt and output. App passes a typed value to its existing worker. The worker creates and owns the TCP socket, transport and Session through release. TCP uses no Flutter root broker. |
 | USB policy | `appCompletionQueries` applies only to USB initialization. VID/PID lookup, Heltec startup synchronization, and USB-specific completion queries stay with USB. |
@@ -536,11 +539,10 @@ claimed. Automatic recovery remains 2E work.
 
 ## Handoff
 
-2B.2 can implement the internal TCP adapter and synchronous factory branch
-against the existing transport and codec API and add owned loopback and
-deterministic fault/cleanup tests. Include unchanged USB and unsupported BLE
-factory behavior. Later 2B work extends the product CLI and App entry points,
-validates their USB, offline, recording and safe output regressions, and runs
-controlled deployment acceptance. The external evidence gap does not block
-adapter development. Start deployment checks from the verification record.
-[2B.2 implementation inputs](../validation/phase-2b1-tcp-contract.md#handoff-to-2b2)
+2B.2 delivers the adapter, factory branch, and local transport, Session,
+task, and ownership verification. Later 2B work extends the product CLI
+and App entry points and exercises admission, lifecycle handling, safe
+output, recording and offline regressions in those hosts. Controlled
+deployment checks start from the first deployment verification ledger.
+[2B.2 implementation and handoff](../validation/phase-2b2-tcp-transport.md#handoff) ·
+[First deployment ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification)

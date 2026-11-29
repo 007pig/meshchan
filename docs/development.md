@@ -16,6 +16,9 @@ factory, session, and host responsibilities, the [transport baseline](architectu
 for protocol and backend qualification, and the [Step 9 validation record](validation/phase-2a9-integration-regression.md)
 for exact integration inputs and results.
 
+For Phase 2B, use the [planned direct TCP contract](protocol/tcp-transport.md)
+and the [2B.1 deployment evidence and adapter handoff](validation/phase-2b1-tcp-contract.md).
+
 ## Release tooling
 
 For new candidates, use [`tool/build_release.py`](../tool/build_release.py) to

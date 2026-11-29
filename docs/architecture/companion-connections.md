@@ -11,8 +11,10 @@ ownership split for later design. Steps 5 and 6 added pure Dart targets and a
 synchronous factory for the existing USB transport. Steps 7 and 8 migrated
 the CLI and App entry points. Step 9 recorded integration evidence, and the
 [Step 10 delivery](../releases/phase-2a-delivery.md) closes the 2A source and
-architecture scope. Production TCP is next in 2B, production BLE belongs to
-2C, and saved connections and database migration belong to 2D.
+architecture scope. Phase 2B.1 defines the planned production TCP contract
+and first deployment acceptance. The product still opens USB only.
+Production BLE belongs to 2C, and saved connections and database migration
+belong to 2D. [TCP transport specification](../protocol/tcp-transport.md)
 
 The baseline is macOS arm64, an explicitly selected device per operation, and
 finite device checks and diagnostic tasks. CLI watch is a session observer
@@ -333,9 +335,10 @@ For each new production target, extend App admission and its local display
 projection along with the adapter and factory configuration. The current App
 admits USB targets only.
 
-In 2B, the production TCP adapter takes the exact host and the explicit
-port. It defines its own framing, initialization, and error behavior.
-USB-specific initialization stays in the USB adapter.
+Phase 2B.1 specifies the production adapter, Session reuse, host integration
+and deployment qualification. Phase 2B.2 implements the adapter and factory
+branch. [TCP contract](../protocol/tcp-transport.md) ·
+[2B.1 validation and handoff](../validation/phase-2b1-tcp-contract.md)
 
 In 2C, the factory can construct a fresh worker-local BLE proxy
 synchronously. Its asynchronous `open()` can ask the Flutter root isolate to

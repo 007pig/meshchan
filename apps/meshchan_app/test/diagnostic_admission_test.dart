@@ -110,7 +110,9 @@ final class _AdmissionDispatcher {
     final current = worker.snapshot;
     return predicate(current)
         ? current
-        : _snapshots.stream.firstWhere(predicate);
+        : _snapshots.stream
+              .firstWhere(predicate)
+              .timeout(const Duration(seconds: 10));
   }
 
   Future<void> start() async {
@@ -120,7 +122,11 @@ final class _AdmissionDispatcher {
 
   Future<void> shutdown() async {
     worker.receive(RequestEnvelope(1, ++_lastId, const ShutdownRuntime()));
-    expect((await _release.future).resourcesReleased, isTrue);
+    expect(
+      (await _release.future.timeout(const Duration(seconds: 10)))
+          .resourcesReleased,
+      isTrue,
+    );
   }
 }
 
@@ -154,31 +160,28 @@ void main() {
     final tcp = TcpTarget(host: 'relay.example', port: 5000);
     final ble = BleTarget(selectionId: 'test-selection');
     final parameters = diagnosticRequest();
-    final check = StartDeviceCheck(1, usb, options);
-    final diagnostic = StartRecordedDiagnostic(1, usb, parameters);
+    final check = StartDeviceCheck(1, tcp, options);
+    final diagnostic = StartRecordedDiagnostic(1, tcp, parameters);
 
     void rejects(RuntimeRequest request, CoordinationFault fault) {
       expect(dispatcher.send(request).error?.host, fault);
     }
 
-    for (final target in [tcp, ble]) {
-      rejects(
-        StartDeviceCheck(1, target, options),
-        CoordinationFault.invalidState,
-      );
-      final rejected = dispatcher.send(
-        StartRecordedDiagnostic(1, target, parameters),
-      );
-      expect(rejected.error?.host, CoordinationFault.invalidState);
-      expect(
-        dispatcher.send(diagnostic, id: rejected.id).error?.host,
-        CoordinationFault.staleRequest,
-      );
-      expect(gate.state, DeviceGateState.free);
-      expect(gate.generation, 0);
-    }
+    rejects(StartDeviceCheck(1, ble, options), CoordinationFault.invalidState);
     rejects(
-      StartRecordedDiagnostic(1, usb, const ListenParameterRequest()),
+      StartDeviceCheck(1, tcp, const DeviceCheckOptions(requestSeconds: 0)),
+      CoordinationFault.invalidState,
+    );
+    final rejected = dispatcher.send(
+      StartRecordedDiagnostic(1, ble, parameters),
+    );
+    expect(rejected.error?.host, CoordinationFault.invalidState);
+    expect(
+      dispatcher.send(diagnostic, id: rejected.id).error?.host,
+      CoordinationFault.staleRequest,
+    );
+    rejects(
+      StartRecordedDiagnostic(1, tcp, const ListenParameterRequest()),
       CoordinationFault.invalidState,
     );
     final paused = dispatcher.send(const PauseAdmission());
@@ -191,6 +194,7 @@ void main() {
       CoordinationFault.staleRequest,
     );
     rejects(StartDeviceCheck(1, tcp, options), CoordinationFault.stopped);
+    rejects(StartDeviceCheck(1, ble, options), CoordinationFault.stopped);
     rejects(
       StartRecordedDiagnostic(1, ble, parameters),
       CoordinationFault.invalidState,
@@ -213,7 +217,7 @@ void main() {
     rejects(StartDeviceCheck(2, ble, options), CoordinationFault.invalidState);
     rejects(StartDeviceCheck(2, usb, options), CoordinationFault.deviceBusy);
     rejects(
-      StartRecordedDiagnostic(1, tcp, parameters),
+      StartRecordedDiagnostic(1, ble, parameters),
       CoordinationFault.invalidState,
     );
     rejects(diagnostic, CoordinationFault.deviceBusy);
@@ -238,6 +242,131 @@ void main() {
     expect(await fixture.count(inner), 0);
     await dispatcher.shutdown();
   });
+
+  for (final tcpCheck in [true, false]) {
+    test(
+      'USB and TCP share admission and release (TCP Check: $tcpCheck)',
+      () async {
+        final fixture = Fixture();
+        addTearDown(fixture.close);
+        final storage = ControlledStorage(await fixture.open());
+        final checkClose = Completer<void>();
+        final diagnosticClose = Completer<void>();
+        final checkTransport = DeviceFixtureTransport(closeBarrier: checkClose);
+        final diagnosticTransport = DiagnosticFixtureTransport(
+          closeBarrier: diagnosticClose,
+        );
+        final usb = UsbSerialTarget(portPath: ' exact\tfixture ');
+        final tcp = TcpTarget(host: 'Relay.Example.', port: 5000);
+        final checkTarget = tcpCheck ? tcp : usb;
+        final diagnosticTarget = tcpCheck ? usb : tcp;
+        final checkTargets = <ConnectionTarget>[];
+        final diagnosticTargets = <ConnectionTarget>[];
+        var enumerations = 0;
+        final dispatcher = _AdmissionDispatcher(
+          storage,
+          fixture.directory.path,
+          enumeratePorts: () {
+            enumerations++;
+            return [];
+          },
+          createCheckTransport: (target) {
+            checkTargets.add(target);
+            return checkTransport;
+          },
+          createDiagnosticTransport: (target) {
+            diagnosticTargets.add(target);
+            return diagnosticTransport;
+          },
+        );
+        const options = DeviceCheckOptions(requestSeconds: 7);
+        final diagnostic = StartRecordedDiagnostic(
+          1,
+          diagnosticTarget,
+          diagnosticRequest(),
+        );
+
+        try {
+          await dispatcher.start();
+          expect(
+            dispatcher.send(StartDeviceCheck(1, checkTarget, options)).value,
+            isA<Accepted>(),
+          );
+          final checking = await dispatcher.when(
+            (s) =>
+                s.deviceCheck?.info != null &&
+                s.deviceCheck!.sessionCleanup == DeviceCleanup.pending,
+          );
+          expect(checking.deviceCheck!.info!.target, checkTarget);
+          expect(checking.deviceCheck!.options, same(options));
+          expect(checking.gate, DeviceGateState.occupied);
+          expect(
+            dispatcher.send(diagnostic).error?.host,
+            CoordinationFault.deviceBusy,
+          );
+          expect(
+            dispatcher.send(const RefreshDevicePorts(1)).error?.host,
+            CoordinationFault.deviceBusy,
+          );
+          expect((enumerations, storage.resolves, storage.records), (0, 0, 0));
+          expect(diagnosticTargets, isEmpty);
+          expect(
+            dispatcher.send(const CancelDeviceCheck(1)).value,
+            isA<Accepted>(),
+          );
+          expect(dispatcher.worker.snapshot.deviceCheck!.cancelApplied, isTrue);
+          expect(dispatcher.worker.snapshot.gate, DeviceGateState.occupied);
+          checkClose.complete();
+          final checked = await dispatcher.when(
+            (s) => s.gate == DeviceGateState.free,
+          );
+          expect(checked.deviceCheck!.released, isTrue);
+          expect(checked.lastDeviceInfo!.target, checkTarget);
+          expect(checkTargets, [checkTarget]);
+          expect(checkTransport.closes, 1);
+
+          expect(dispatcher.send(diagnostic).value, isA<Accepted>());
+          await diagnosticTransport.closing.future.timeout(
+            const Duration(seconds: 10),
+          );
+          expect(dispatcher.worker.snapshot.gate, DeviceGateState.occupied);
+          expect(
+            dispatcher
+                .send(StartDeviceCheck(2, checkTarget, options))
+                .error
+                ?.host,
+            CoordinationFault.deviceBusy,
+          );
+          expect(
+            dispatcher.send(const RefreshDevicePorts(2)).error?.host,
+            CoordinationFault.deviceBusy,
+          );
+          expect(
+            dispatcher.send(const CancelDeviceCheck(1)).value,
+            isA<Accepted>(),
+          );
+          expect(
+            dispatcher.worker.snapshot.operation!.cancelRequested,
+            isFalse,
+          );
+          expect(dispatcher.worker.snapshot.gate, DeviceGateState.occupied);
+          expect((enumerations, storage.resolves, storage.records), (0, 1, 1));
+          diagnosticClose.complete();
+          final recorded = await dispatcher.when(
+            (s) => s.gate == DeviceGateState.free,
+          );
+          expect(recorded.operation!.fullySuccessful, isTrue);
+          expect(recorded.lastDeviceInfo!.target, checkTarget);
+          expect(diagnosticTargets, [diagnosticTarget]);
+          expect(diagnosticTransport.closes, 1);
+        } finally {
+          if (!checkClose.isCompleted) checkClose.complete();
+          if (!diagnosticClose.isCompleted) diagnosticClose.complete();
+          await dispatcher.shutdown();
+        }
+      },
+    );
+  }
 
   test('each recorded factory starts after registration commits', () async {
     final fixture = Fixture();
@@ -269,7 +398,9 @@ void main() {
     for (final respond in [false, true]) {
       await inner.history.waitForMaintenance();
       final id = respond ? 2 : 1;
-      final target = UsbSerialTarget(portPath: path);
+      final target = respond
+          ? UsbSerialTarget(portPath: path)
+          : TcpTarget(host: 'Relay.Example.', port: 5000);
       final request = StartRecordedDiagnostic(
         id,
         target,
@@ -379,7 +510,7 @@ void main() {
               .send(
                 StartRecordedDiagnostic(
                   1,
-                  UsbSerialTarget(portPath: ' fixture '),
+                  TcpTarget(host: 'Relay.Example.', port: 5000),
                   diagnosticRequest(),
                 ),
               )
@@ -403,9 +534,11 @@ void main() {
           case 'cancel during resolve':
             expect(storage.records, 0);
             expect(operation.registration, isNull);
+            expect(operation.logical, isNull);
           case 'registration failure':
             expect(storage.records, 1);
             expect(operation.registration!.state, RecordingSaveState.failed);
+            expect(operation.logical, isNull);
             expect(
               operation.logicalSave!.state,
               RecordingSaveState.notAttempted,

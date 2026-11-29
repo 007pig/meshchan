@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart' show UsbSerialTarget;
+import 'package:meshcore_link/meshcore_link.dart' show ConnectionTarget;
 
 import '../device/model.dart';
 import '../profiles/preview.dart';
@@ -21,9 +21,9 @@ final class DiagnosticsModel extends ParameterPreview {
   bool starting = false;
   RuntimeFault? actionFailure;
   // Explicit local input context, separate from safe result snapshots.
-  String? frozenPort;
+  ConnectionTarget? frozenTarget;
   EffectiveParameterRequest? frozenRequest;
-  ({int id, String? port})? _previousResultPort;
+  ({int id, ConnectionTarget? target})? _previousResultTarget;
   int? cancelRequested;
   OperationSnapshot? get attempt {
     final observed = runtime.snapshot.operation;
@@ -32,11 +32,13 @@ final class DiagnosticsModel extends ParameterPreview {
     return starting && observed?.attemptId != handle?.id ? null : observed;
   }
 
-  String? get attemptPort {
+  ConnectionTarget? get attemptTarget {
     final id = runtime.snapshot.operation?.attemptId;
     if (id == null) return null;
-    if (id == handle?.id) return frozenPort;
-    return id == _previousResultPort?.id ? _previousResultPort?.port : null;
+    if (id == handle?.id) return frozenTarget;
+    return id == _previousResultTarget?.id
+        ? _previousResultTarget?.target
+        : null;
   }
 
   bool get locked =>
@@ -44,13 +46,9 @@ final class DiagnosticsModel extends ParameterPreview {
       (attempt != null &&
           !attempt!.done &&
           runtime.snapshot.phase != RuntimePhase.fault);
-  bool get canStart =>
-      !locked &&
-      device.canAccess &&
-      device.available &&
-      device.listed &&
-      !device.stale &&
-      !runtime.snapshot.stopReceived;
+  bool get _canAdmit =>
+      !locked && device.canAccess && !runtime.snapshot.stopReceived;
+  bool get canStart => _canAdmit && device.selectedTarget != null;
   bool allowChange() => !locked && !deferChangeForComposition();
 
   void changeOperation(DiagnosticOperation operation) {
@@ -67,18 +65,22 @@ final class DiagnosticsModel extends ParameterPreview {
   }
 
   Future<void> startDiagnostic() async {
-    if (!canStart || deferChangeForComposition()) return;
-    final UsbSerialTarget target;
-    try {
-      target = UsbSerialTarget(portPath: device.selected!);
-    } on ArgumentError {
-      actionFailure = const RuntimeFault(host: CoordinationFault.invalidState);
-      notify();
+    if (!_canAdmit || !device.allowAction() || deferChangeForComposition()) {
+      return;
+    }
+    final target = device.selectedTarget;
+    if (target == null) {
+      if (device.mode == DeviceConnectionMode.usb && device.usbReady) {
+        actionFailure = const RuntimeFault(
+          host: CoordinationFault.invalidState,
+        );
+        notify();
+      }
       return;
     }
     final observedId = runtime.snapshot.operation?.attemptId;
     if (observedId != null && observedId == handle?.id) {
-      _previousResultPort = (id: observedId, port: frozenPort);
+      _previousResultTarget = (id: observedId, target: frozenTarget);
     }
     try {
       final request = form.request(
@@ -89,13 +91,13 @@ final class DiagnosticsModel extends ParameterPreview {
       actionFailure = null;
       cancelRequested = null;
       final current = handle = runtime.startRecordedDiagnostic(target, request);
-      frozenPort = target.portPath;
+      frozenTarget = target;
       frozenRequest = request;
       notify();
       await current.accepted;
     } catch (e) {
       // A lost ACK does not prove rejection. Keep the latest Start identity and
-      // captured input; any retained older result uses its own port association.
+      // captured input; any retained older result keeps its own target.
       actionFailure = e is FormatException
           ? const RuntimeFault(core: CoreErrorCode.invalidInput)
           : RuntimeFault.from(e);
@@ -117,6 +119,7 @@ final class DiagnosticsModel extends ParameterPreview {
     try {
       await runtime.cancelRecordedDiagnostic(current);
     } catch (e) {
+      if (handle != current || cancelRequested != current.id) return;
       actionFailure = RuntimeFault.from(e);
       notify();
     }

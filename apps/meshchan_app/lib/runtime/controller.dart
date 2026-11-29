@@ -2,8 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart'
-    show ConnectionTarget, UsbSerialTarget;
+import 'package:meshcore_link/meshcore_link.dart' show ConnectionTarget;
 
 import 'protocol.dart';
 import 'worker.dart';
@@ -362,6 +361,11 @@ final class RuntimeController implements AppRuntime {
             const RuntimeFault(host: CoordinationFault.invalidState),
       );
     }
+    if (request is StartRecordedDiagnostic && !request.validInputs) {
+      return Future.error(
+        const RuntimeFault(host: CoordinationFault.invalidState),
+      );
+    }
     if (request is HistoryRequest && !ordinaryAdmissionOpen) {
       return Future.error(const RuntimeFault(host: CoordinationFault.stopped));
     }
@@ -423,6 +427,11 @@ final class RuntimeController implements AppRuntime {
             request is CreateFixtureDraft ||
             (request is WriteDraft && request.decision != _decision))) {
       return Future.error(const RuntimeFault(host: CoordinationFault.stopped));
+    }
+    if (request is StartDeviceCheck && !request.validInputs) {
+      return Future.error(
+        const RuntimeFault(host: CoordinationFault.invalidState),
+      );
     }
     final permit = switch (request) {
       WriteProfile() => request.decision,
@@ -486,17 +495,15 @@ final class RuntimeController implements AppRuntime {
         Future.error(const RuntimeFault(host: CoordinationFault.deviceBusy)),
       );
     }
-    if (parameters is! PingParameterRequest &&
-            parameters is! RespondParameterRequest ||
-        target is! UsbSerialTarget) {
+    final start = StartRecordedDiagnostic(id, target, parameters);
+    if (!start.validInputs) {
       return _diagnosticHandle(
         id,
         Future.error(const RuntimeFault(host: CoordinationFault.invalidState)),
       );
     }
     // request checks the other in-flight starts before this latch is installed.
-    final accepted = request(StartRecordedDiagnostic(id, target, parameters))
-        .then<void>((_) {});
+    final accepted = request(start).then<void>((_) {});
     _diagnosticStarting = true;
     final observed = accepted.whenComplete(() => _diagnosticStarting = false);
     return _diagnosticHandle(id, observed);

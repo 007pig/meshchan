@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -100,6 +101,79 @@ void main() {
     await t.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     await t.pumpAndSettle();
   }
+
+  testWidgets(
+    'live TCP Host and Port guard mouse navigation, Settings, and native Quit',
+    (t) async {
+      final r = DraftRuntime(), c = DesktopCommands();
+      final q = DraftQuitCoordinator(r);
+      final bridge = HostPlatformDispatch(q.requestQuit, commands: c);
+      t.view.physicalSize = const Size(900, 700);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      await t.pumpWidget(
+        MeshchanApp(
+          runtime: r,
+          quitCoordinator: q,
+          desktopCommands: c,
+          probe: (_) async => {},
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.tap(find.text('Device').first, kind: PointerDeviceKind.mouse);
+      await t.pumpAndSettle();
+      await t.tap(find.text('Connection: USB'), kind: PointerDeviceKind.mouse);
+      await t.pumpAndSettle();
+      await t.tap(find.text('TCP'));
+      await t.pumpAndSettle();
+      for (final (label, controller) in [
+        ('Host', q.device.host),
+        ('Port', q.device.port),
+      ]) {
+        final field = find.widgetWithText(TextField, label);
+        await t.tap(field, kind: PointerDeviceKind.mouse);
+        await t.showKeyboard(field);
+        const marked = TextEditingValue(
+          text: '1234',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange(start: 0, end: 4),
+        );
+        t.testTextInput.updateEditingValue(marked);
+        await t.pump();
+        final editable = t.widget<EditableText>(
+          find.descendant(of: field, matching: find.byType(EditableText)),
+        );
+        await t.tap(
+          find.text('Diagnostics').first,
+          kind: PointerDeviceKind.mouse,
+        );
+        await t.pumpAndSettle();
+        expect(find.text('Connection: TCP'), findsOneWidget);
+        expect(await c.invoke('settings'), false);
+        expect(await bridge.handle(const MethodCall('requestQuit')), false);
+        expect(r.begins, 0);
+        expect(r.shutdowns, 0);
+        expect(editable.focusNode.hasFocus, true);
+        expect(controller.value, marked);
+        t.testTextInput.updateEditingValue(
+          marked.copyWith(composing: TextRange.empty),
+        );
+        await t.pump();
+      }
+      await t.tap(
+        find.text('Diagnostics').first,
+        kind: PointerDeviceKind.mouse,
+      );
+      await t.pumpAndSettle();
+      expect(find.text('Selected connection: TCP'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+      q.disposeEditors();
+      c.dispose();
+      await r.states.close();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 
   Future<(_DelayedSettingsRuntime, DesktopCommands, DraftQuitCoordinator)>
   launchDelayedSettings(WidgetTester t) async {

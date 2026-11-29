@@ -120,6 +120,100 @@ void main() {
     model.initialization.text = '0';
     expect(model.options, null);
   });
+  test(
+    'TCP preserves host and port text and validates the whole input',
+    () async {
+      model.selectMode(DeviceConnectionMode.tcp);
+      model.port.text = '${'0' * 128}65535';
+      for (final host in [
+        'Example.TEST.',
+        'Local',
+        'xn--bcher-kva.example',
+        '127.0.0.1',
+        '2001:DB8::BAD',
+      ]) {
+        model.host.text = host;
+        expect(model.selectedTarget, TcpTarget(host: host, port: 65535));
+        expect(model.tcpInput.hostError, isNull);
+        expect(model.tcpInput.portError, isNull);
+      }
+      for (final host in [
+        '',
+        'https://example.test',
+        'user@example.test',
+        '[::1]',
+        'fe80::1%en0',
+        'bücher.example',
+        'example.test ',
+        'example.test\n',
+        'example\u0000.test',
+      ]) {
+        model.host.text = host;
+        expect(model.selectedTarget, isNull, reason: host);
+        expect(model.tcpInput.hostError, isNotNull);
+        expect(model.host.text, host);
+        await model.check();
+      }
+      model.host.text = 'Valid.TEST.';
+      for (final port in [
+        '',
+        '0',
+        '65536',
+        '+1',
+        '-1',
+        '0x50',
+        '1.0',
+        '80 ',
+        ' 80',
+        '80\r',
+        '80\n',
+        '１２',
+        '٩',
+        '9' * 128,
+      ]) {
+        model.port.text = port;
+        expect(model.selectedTarget, isNull, reason: port);
+        expect(model.tcpInput.portError, isNotNull);
+        expect(model.port.text, port);
+        await model.check();
+      }
+      expect(runtime.starts, 0);
+      expect(runtime.enumerations, 0);
+    },
+  );
+
+  test(
+    'TCP Check freezes inputs and starts independently of USB metadata',
+    () async {
+      model.selectMode(DeviceConnectionMode.tcp);
+      model.host.text = 'A.EXAMPLE.';
+      model.port.text = '00080';
+      runtime.ack = Completer<void>();
+      final started = model.check();
+      model.host.text = 'B.EXAMPLE.';
+      model.port.text = '81';
+      model.request.text = '9';
+      await model.cancel();
+      await model.check();
+      expect(runtime.enumerations, 0);
+      expect(runtime.starts, 1);
+      expect(runtime.cancels, [1]);
+      expect(runtime.capturedTarget, TcpTarget(host: 'A.EXAMPLE.', port: 80));
+      expect(runtime.capturedOptions!.requestSeconds, 5);
+      runtime.ack!.complete();
+      await started;
+      await model.refresh();
+      expect(model.ports, isEmpty);
+      await model.check();
+      runtime.failure = const DeviceFailure('enumerationFailed');
+      await model.refresh();
+      expect(model.stale, true);
+      await model.check();
+      expect(runtime.starts, 3);
+      expect(runtime.capturedTarget, TcpTarget(host: 'B.EXAMPLE.', port: 81));
+      expect(runtime.capturedOptions!.requestSeconds, 9);
+    },
+  );
   test('frozen A/options, B selection and cancel intent before ack', () async {
     runtime.ports = const [
       SerialPortDescription(path: ' A\t '),
@@ -273,6 +367,165 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
   testWidgets(
+    'TCP mode and Check respect marked inputs and keep layout usable',
+    (tester) async {
+      tester.view.physicalSize = const Size(440, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: model)),
+        ),
+      );
+      await tester.tap(
+        find.text('Connection: USB'),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('TCP'));
+      await tester.pumpAndSettle();
+      expect(find.text('Refresh'), findsNothing);
+      expect(
+        find.text('Enter a decimal port from 1 to 65535.'),
+        findsOneWidget,
+      );
+      final host = find.widgetWithText(TextField, 'Host');
+      final port = find.widgetWithText(TextField, 'Port');
+      await tester.enterText(host, '2001:DB8::1');
+      await tester.enterText(port, '434\n');
+      await tester.pump();
+      expect(model.port.text, '434\n');
+      expect(model.selectedTarget, isNull);
+      await tester.enterText(port, '00434');
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Selected target: TCP [2001:DB8::1]:434'),
+        findsOneWidget,
+      );
+      for (final (field, controller) in [
+        (host, model.host),
+        (port, model.port),
+      ]) {
+        await tester.tap(field, kind: PointerDeviceKind.mouse);
+        await tester.showKeyboard(field);
+        final original = controller.value;
+        final marked = original.copyWith(
+          composing: TextRange(start: 0, end: original.text.length),
+        );
+        tester.testTextInput.updateEditingValue(marked);
+        await tester.pump();
+        final editable = tester.widget<EditableText>(
+          find.descendant(of: field, matching: find.byType(EditableText)),
+        );
+        for (final button in ['Connection: TCP', 'Check device']) {
+          final pointer = await tester.startGesture(
+            tester.getCenter(find.text(button)),
+            kind: PointerDeviceKind.mouse,
+          );
+          expect(editable.focusNode.hasFocus, true);
+          expect(controller.value, marked);
+          await pointer.up();
+          await tester.pumpAndSettle();
+          expect(editable.focusNode.hasFocus, true);
+          expect(controller.value, marked);
+          expect(
+            find.byType(PopupMenuItem<DeviceConnectionMode>),
+            findsNothing,
+          );
+        }
+        tester.testTextInput.updateEditingValue(original);
+        await tester.pump();
+      }
+      expect(runtime.starts, 0);
+      expect(runtime.enumerations, 0);
+      await tester.tap(
+        find.text('Check device'),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(runtime.capturedTarget, TcpTarget(host: '2001:DB8::1', port: 434));
+      expect(runtime.starts, 1);
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+  testWidgets(
+    'TCP information stays visible through pending and failed cleanup',
+    (tester) async {
+      final captured = TcpTarget(host: '2001:DB8::42', port: 434);
+      final info = (await tester.runAsync(() async {
+        final session = MeshCoreSession(transport: DeviceFixtureTransport());
+        try {
+          return DeviceInformation(
+            await session.connect(),
+            captured,
+            DateTime.utc(2026, 11, 29),
+          );
+        } finally {
+          await session.close();
+        }
+      }))!;
+      void publish(DeviceCleanup cleanup) {
+        final failed = cleanup == DeviceCleanup.failed;
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.ready,
+          gate: failed ? DeviceGateState.quarantined : DeviceGateState.occupied,
+          lastDeviceInfo: info,
+          deviceCheck: DeviceCheckSnapshot(
+            id: 1,
+            target: captured,
+            info: info,
+            options: const DeviceCheckOptions(),
+            sessionCleanup: cleanup,
+            cleanupFailure: failed
+                ? const DeviceFailure('transportClose')
+                : null,
+            observerCleanup: DeviceCleanup.succeeded,
+            settled: failed,
+          ),
+        );
+        runtime.states.add(runtime.snapshot);
+      }
+
+      model.selectMode(DeviceConnectionMode.tcp);
+      model.host.text = 'B.EXAMPLE.';
+      model.port.text = '8080';
+      publish(DeviceCleanup.pending);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: model)),
+        ),
+      );
+      expect(find.text('Selected target: TCP B.EXAMPLE.:8080'), findsOneWidget);
+      expect(
+        find.textContaining('Check 1 · TCP [2001:DB8::42]:434'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Source target: TCP [2001:DB8::42]:434'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Session cleanup: pending'), findsOneWidget);
+      expect(find.text('Not connected'), findsNothing);
+      publish(DeviceCleanup.failed);
+      model.host.text = 'C.EXAMPLE.';
+      await tester.pump();
+      expect(
+        find.textContaining('Source target: TCP [2001:DB8::42]:434'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining(
+          'Session cleanup: transportClose (release unconfirmed)',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Not connected'), findsNothing);
+    },
+  );
+  testWidgets(
     'history keeps captured source/time and units after navigation/rebuild',
     (tester) async {
       final info = (await tester.runAsync(() async {
@@ -280,7 +533,7 @@ void main() {
         final session = MeshCoreSession(transport: t);
         final info = DeviceInformation(
           await session.connect(),
-          'A',
+          UsbSerialTarget(portPath: 'A'),
           DateTime.utc(2026, 11, 14),
         );
         await session.close();
@@ -290,10 +543,10 @@ void main() {
         generation: 1,
         phase: RuntimePhase.ready,
         lastDeviceInfo: info,
-        deviceCheck: const DeviceCheckSnapshot(
+        deviceCheck: DeviceCheckSnapshot(
           id: 1,
-          port: 'A',
-          options: DeviceCheckOptions(),
+          target: info.target,
+          options: const DeviceCheckOptions(),
           settled: true,
           state: MeshCoreSessionState.closed,
           sessionCleanup: DeviceCleanup.succeeded,

@@ -276,10 +276,7 @@ final class WorkerDispatcher {
       case StartRecordedDiagnostic():
         final target = request.target;
         try {
-          if (request.id <= _lastAttemptId ||
-              target is! UsbSerialTarget ||
-              (request.parameters is! PingParameterRequest &&
-                  request.parameters is! RespondParameterRequest)) {
+          if (request.id <= _lastAttemptId || !request.validInputs) {
             throw const RuntimeFault(host: CoordinationFault.invalidState);
           }
           _beginRecording(
@@ -356,9 +353,7 @@ final class WorkerDispatcher {
           );
           return;
         }
-        if (request.id <= _lastCheckId ||
-            target is! UsbSerialTarget ||
-            !request.options.valid) {
+        if (request.id <= _lastCheckId || !request.validInputs) {
           _reply(
             id,
             error: const RuntimeFault(host: CoordinationFault.invalidState),

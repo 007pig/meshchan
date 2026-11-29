@@ -8,7 +8,8 @@ import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart' show UsbSerialTarget;
+import 'package:meshcore_link/meshcore_link.dart'
+    show TcpTarget, UsbSerialTarget;
 
 import '../tool/device_fixture.dart';
 import '../tool/device_scenario.dart';
@@ -31,7 +32,9 @@ void main() {
         final commands = ((await ready) as DeviceFixtureReady).commands;
         port.close();
         final handle = runtime.startDeviceCheck(
-          UsbSerialTarget(portPath: 'A'),
+          target == EditorTarget.draft
+              ? TcpTarget(host: 'Relay.Example.', port: 5000)
+              : UsbSerialTarget(portPath: 'A'),
           const DeviceCheckOptions(),
         );
         await handle.accepted;
@@ -154,38 +157,111 @@ void main() {
     await storage.close();
     dir.deleteSync(recursive: true);
   });
-  test('lost start ack retains info/cleanup and terminal fault; late release closes normally', () async {
-    final dir = Directory.systemTemp.createTempSync('meshchan-device-unknown-');
-    final port = ReceivePort(), ready = Completer<DeviceFixtureReady>();
-    final subscription = port.listen(
-      (v) => ready.complete(v as DeviceFixtureReady),
-    );
+  test(
+    'lost TCP Start ACK retains info and cleanup; late release closes normally',
+    () async {
+      final dir = Directory.systemTemp.createTempSync(
+        'meshchan-device-unknown-',
+      );
+      final port = ReceivePort(), ready = Completer<DeviceFixtureReady>();
+      final subscription = port.listen(
+        (v) => ready.complete(v as DeviceFixtureReady),
+      );
+      final runtime = RuntimeController(
+        resolveDirectory: () async => dir.path,
+        entry: deviceFixtureEntry(port.sendPort, delayAck: true),
+        deadline: const Duration(seconds: 2),
+      );
+      await runtime.start();
+      final commands = (await ready.future).commands;
+      final target = TcpTarget(host: 'Relay.Example.', port: 5000);
+      const options = DeviceCheckOptions(requestSeconds: 7);
+      final handle = runtime.startDeviceCheck(target, options);
+      final rejected = expectLater(
+        handle.accepted,
+        throwsA(isA<RuntimeFault>()),
+      );
+      await deviceState(runtime, (s) => s.deviceCheck?.info != null);
+      final info = runtime.snapshot.lastDeviceInfo;
+      await rejected;
+      expect(runtime.snapshot.phase, RuntimePhase.fault);
+      expect(runtime.snapshot.lastDeviceInfo!.observedAt, info!.observedAt);
+      expect(runtime.snapshot.lastDeviceInfo!.target, target);
+      expect(runtime.snapshot.deviceCheck!.options.requestSeconds, 7);
+      expect(
+        runtime.snapshot.deviceCheck!.sessionCleanup,
+        DeviceCleanup.pending,
+      );
+      commands.send(DeviceFixtureControl.release);
+      await deviceState(runtime, (s) => s.deviceCheck?.released == true);
+      expect(runtime.snapshot.phase, RuntimePhase.fault);
+      expect(runtime.snapshot.admissionPaused, true);
+      expect(runtime.snapshot.lastDeviceInfo!.observedAt, info.observedAt);
+      expect((await runtime.shutdown()).canExit, true);
+      await subscription.cancel();
+      port.close();
+      dir.deleteSync(recursive: true);
+    },
+  );
+
+  test('Quit observation times out while TCP cleanup owns the gate', () async {
+    final dir = Directory.systemTemp.createTempSync('meshchan-tcp-quit-');
+    final port = ReceivePort();
+    final ready = port.first;
     final runtime = RuntimeController(
       resolveDirectory: () async => dir.path,
-      entry: deviceFixtureEntry(port.sendPort, delayAck: true),
+      entry: deviceFixtureEntry(port.sendPort),
       deadline: const Duration(seconds: 2),
     );
-    await runtime.start();
-    final commands = (await ready.future).commands;
-    final handle = runtime.startDeviceCheck(
-      UsbSerialTarget(portPath: 'A'),
-      const DeviceCheckOptions(),
-    );
-    final rejected = expectLater(handle.accepted, throwsA(isA<RuntimeFault>()));
-    await deviceState(runtime, (s) => s.deviceCheck?.info != null);
-    final info = runtime.snapshot.lastDeviceInfo;
-    await rejected;
-    expect(runtime.snapshot.phase, RuntimePhase.fault);
-    expect(runtime.snapshot.lastDeviceInfo!.observedAt, info!.observedAt);
-    expect(runtime.snapshot.deviceCheck!.sessionCleanup, DeviceCleanup.pending);
-    commands.send(DeviceFixtureControl.release);
-    await deviceState(runtime, (s) => s.deviceCheck?.released == true);
-    expect(runtime.snapshot.phase, RuntimePhase.fault);
-    expect(runtime.snapshot.admissionPaused, true);
-    expect(runtime.snapshot.lastDeviceInfo!.observedAt, info.observedAt);
-    expect((await runtime.shutdown()).canExit, true);
-    await subscription.cancel();
-    port.close();
-    dir.deleteSync(recursive: true);
+    SendPort? commands;
+    try {
+      await runtime.start();
+      commands = ((await ready.timeout(
+        const Duration(seconds: 10),
+      )) as DeviceFixtureReady).commands;
+      await runtime
+          .startDeviceCheck(
+            TcpTarget(host: 'Relay.Example.', port: 5000),
+            const DeviceCheckOptions(),
+          )
+          .accepted;
+      await deviceState(
+        runtime,
+        (s) =>
+            s.deviceCheck?.info != null &&
+            s.deviceCheck!.sessionCleanup == DeviceCleanup.pending,
+      );
+      final firstQuit = runtime.shutdown();
+      await deviceState(runtime, (s) => s.stopReceived);
+      final initial = await firstQuit;
+      expect(initial.canExit, isFalse);
+      expect(initial.resourcesReleased, isFalse);
+      expect(initial.workerExited, isFalse);
+      expect(runtime.snapshot.error?.host, CoordinationFault.requestUnknown);
+      expect(runtime.snapshot.gate, DeviceGateState.occupied);
+      expect(runtime.snapshot.deviceCheck!.released, isFalse);
+      expect(runtime.openPortCount, greaterThan(0));
+      commands.send(DeviceFixtureControl.release);
+      await deviceState(runtime, (s) => s.workerExited);
+      final later = await runtime.shutdown();
+      expect(later.canExit, isTrue);
+      expect(later.resourcesReleased, isTrue);
+      expect(later.workerExited, isTrue);
+      expect(initial.canExit, isFalse);
+      expect(runtime.snapshot.gate, DeviceGateState.free);
+      expect(runtime.pendingCount, 0);
+      expect(runtime.openPortCount, 0);
+      final reopened = await CoreStorage.open(dataDirectory: dir);
+      try {
+        expect((await reopened.history.query()).items, isEmpty);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      commands?.send(DeviceFixtureControl.release);
+      await runtime.shutdown();
+      port.close();
+      dir.deleteSync(recursive: true);
+    }
   });
 }

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Exercise the production App worker and independently reopen its TCP records."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+# Dart can print the progress banner on its own or prefix the product receipt.
+_HOOK_PROGRESS = re.compile(rb'(?m)^(?:Running build hooks\.\.\.[ \t]*)+')
+
+
+def run(dart, entry, mode, data_dir, evidence):
+    command = [str(dart), 'run', str(entry), mode, str(data_dir)]
+    # Drain both streams during protocol barriers. The watchdog reclaims only
+    # the isolated test process group and never produces a normal-close receipt.
+    child = subprocess.Popen(
+        command, cwd=evidence, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, err = child.communicate(timeout=90)
+    except BaseException as failure:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            out, err = child.communicate(timeout=10)
+        except subprocess.TimeoutExpired as cleanup:
+            out, err = cleanup.stdout or b'', cleanup.stderr or b''
+            failure.add_note('Test watchdog could not drain both output streams')
+        (evidence / f'{mode}.stdout.jsonl').write_bytes(out)
+        (evidence / f'{mode}.stderr.log').write_bytes(err)
+        raise
+    finally:
+        child.stdout.close()
+        child.stderr.close()
+    (evidence / f'{mode}.stdout.jsonl').write_bytes(out)
+    (evidence / f'{mode}.stderr.log').write_bytes(err)
+    if child.returncode != 0:
+        raise subprocess.CalledProcessError(child.returncode, command, out, err)
+    lines = _HOOK_PROGRESS.sub(b'', out).strip().splitlines()
+    report = json.loads(lines[-1]) if lines else {}
+    if report.get('passed') is not True or _HOOK_PROGRESS.sub(b'', err).strip():
+        raise RuntimeError(f'Missing clean {mode} receipt in {evidence}')
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dart', required=True, type=Path)
+    parser.add_argument('--evidence-root', required=True, type=Path)
+    args = parser.parse_args()
+    dart = args.dart.resolve(strict=True)
+    evidence = args.evidence_root.resolve()
+    evidence.mkdir(parents=True, exist_ok=False)
+    entry = Path(__file__).resolve().with_name('tcp_process.dart')
+    print(f'Evidence: {evidence}', file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix='data-', dir=evidence) as fixture:
+        data_dir = Path(fixture)
+        exercise = run(dart, entry, 'exercise', data_dir, evidence)
+        expected = {
+            'resourcesReleased': True,
+            'workerExited': True,
+            'pendingRequests': 0,
+            'receivePorts': 0,
+            'clientEof': 6,
+            'quitWhileCheckInitializing': True,
+        }
+        if any(exercise.get(key) != value for key, value in expected.items()):
+            raise RuntimeError(f'Missing actual release or EOF evidence in {evidence}')
+        inspected = run(dart, entry, 'inspect', data_dir, evidence)
+        exercise_results = sorted(zip(exercise['runIds'], exercise['diagnosticReasons'], strict=True))
+        reopened_results = sorted(zip(inspected['runIds'], inspected['diagnosticReasons'], strict=True))
+        if exercise_results != reopened_results:
+            raise RuntimeError(f'Independent database results differ in {evidence}')
+        exported_results = sorted(
+            (run['runId'], run['result']['reason']) for run in inspected['safeExport']['runs']
+        )
+        if exported_results != reopened_results:
+            raise RuntimeError(f'Safe export differs from reopened History in {evidence}')
+    print(json.dumps({**exercise, 'independentReopen': True, 'runs': len(inspected['runIds'])}))
+
+
+if __name__ == '__main__':
+    main()

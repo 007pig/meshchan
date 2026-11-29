@@ -6,8 +6,9 @@ Phase 2B.1 defines the production contract and first deployment acceptance
 for explicit direct TCP. Phase 2B.2 implements the shared Link adapter and
 default factory and validates them with owned loopback and controlled I/O.
 Phase 2B.3 connects the product CLI to the shared adapter through explicit
-TCP arguments. The macOS App currently opens USB. The openHop development
-tools have a separate TCP path.
+TCP arguments. Phase 2B.4 connects the macOS App's Device Check and recorded
+diagnostics to the same adapter. The openHop development tools have a
+separate TCP path.
 Phase 2B covers initialization, binary commands and bounded tasks, and basic
 disconnect, cancellation and release. CLI Watch retains its optional duration
 and otherwise observes until stopped or failed.
@@ -27,7 +28,8 @@ preserves the evidence status of each deployment claim.
 [2A delivery](../releases/phase-2a-delivery.md) ·
 [2B.1 validation record](../validation/phase-2b1-tcp-contract.md) ·
 [2B.2 implementation and validation](../validation/phase-2b2-tcp-transport.md) ·
-[2B.3 CLI integration and validation](../validation/phase-2b3-cli-tcp.md)
+[2B.3 CLI integration and validation](../validation/phase-2b3-cli-tcp.md) ·
+[2B.4 App integration and validation](../validation/phase-2b4-app-tcp.md)
 
 The design uses the public Link contracts, the serial framing codec, and the
 existing Session and task contracts. The development TCP adapter and loopback
@@ -372,35 +374,31 @@ cleanup and observer settlement.
 {"schemaVersion":1,"command":"watch","event":"end","reason":"failure","exitCode":69,"cleanup":"succeeded"}
 ```
 
-## Planned macOS App contract
+## macOS App contract
 
 - Device offers explicit USB and TCP choices, with separate Host and Port
   fields for TCP. Only USB Check/Diagnostic readiness depends on selected
   path, listed presence and a fresh USB enumeration. Switching the form mode,
   editing it, opening the App, and navigating are offline. Refresh remains a
   USB enumeration action.
-- Enable TCP Check and Diagnostic Start when there is a valid selected TCP
-  target and the existing options, runtime, gate, IME composition, and task
-  admission checks pass. Freeze an immutable target and options on each
-  explicit Check or Diagnostic Start. Preserve the frozen target by attempt
-  ID through edits, delayed Start acknowledgments, result updates, and
-  cleanup. Use the same Device selection for Check and Diagnostics, including
-  when the latest Check is absent or belongs to another attempt.
-- Extend both Start paths through model, controller validation and pending
-  latch, worker admission, Check runner, and result projection. The requests
-  already carry `ConnectionTarget`. Use one gate for USB and TCP, including
-  existing USB Refresh admission. Retain request/lease generation checks and
-  local cleanup barriers. Device Check does bounded query/start and closes.
+- TCP Check and Diagnostic Start require a valid explicit TCP target and
+  pass the existing runtime, gate, IME composition, and operation admission
+  checks. Check options apply only to Check. Diagnostics use their own
+  parameters and can start without a successful Check. Each Start captures
+  the shared Device selection and its own operation inputs. The attempt keeps
+  its target through edits, delayed Start acknowledgments, and cleanup.
+- Both Start paths carry `ConnectionTarget` through controller validation,
+  pending admission, and worker admission. One gate covers USB Refresh and
+  USB or TCP work. Request/lease generations and cleanup barriers continue to
+  apply. Device Check does bounded query/start and closes. TCP sends one
+  DEVICE_QUERY and one APP_START and uses no USB completion queries.
   Its UTC-timestamped result is historical and can be visible while cleanup
   is pending. It carries no ongoing online status.
-- Use typed target in the local `DeviceInformation` and `DeviceCheckSnapshot`
-  in place of their path-only `port` values. Use attempt-scoped local target
-  values in place of Diagnostics `frozenPort` and `attemptPort`, including
-  the previous-attempt fallback. Display the exact selected endpoint in
-  Device and its explicit Info/Check projection. Diagnostics may show the
-  TCP kind and captured attempt ID, with the address only in the explicit
-  Device/Info view. Preserve the current local USB path display. Never label
-  an endpoint from the current form as a prior attempt's endpoint.
+- `DeviceInformation` and `DeviceCheckSnapshot` hold their own typed target.
+  The Diagnostics model keeps the target of the latest Start and the fallback
+  for a retained previous result, keyed by attempt ID. Device displays exact
+  endpoints for the current form and explicit Info/Check. Diagnostics shows
+  the TCP kind and observed attempt ID, or the exact local USB path.
 - Diagnostics reuse Ping/Responder, recording, History, Cancel and the
   existing Quit contract. Recorded operation parameters and snapshots for
   History still exclude the connection target.
@@ -409,10 +407,9 @@ The project does not currently enable App Sandbox. Debug/Profile entitlements
 enable JIT and the development network server. Release's entitlements are
 empty. The project uses its existing signing setup and local ad hoc policy.
 The 2B implementation requires no anticipatory `network.client` entitlement
-change. Verify the actual signed build's outbound connection under the
-intended macOS configuration and record effective entitlements, signing, and
-any applicable OS/network permission outcome. Sandbox or distribution
-configuration changes require their own review.
+change. The 2B.4 validation record tracks the signed Release app's effective
+entitlements, local outbound connection, and applicable OS/network outcomes.
+Sandbox or distribution configuration changes require their own review.
 [Debug/Profile entitlements](../../apps/meshchan_app/macos/Runner/DebugProfile.entitlements) ·
 [Release entitlements](../../apps/meshchan_app/macos/Runner/Release.entitlements) ·
 [Host signing baseline](../architecture/flutter-host.md)
@@ -546,10 +543,11 @@ claimed. Automatic recovery remains 2E work.
 
 2B.2 delivers the adapter, factory branch, and local transport, Session,
 task, and ownership verification. 2B.3 delivers product CLI integration,
-including the recording and finalization paths. Later 2B work extends App
-selection, worker ownership, admission, Cancel, Quit, local display, and
-recording verification. Controlled deployment checks start from the first
+including the recording and finalization paths. 2B.4 delivers App selection,
+worker admission, and local TCP projections through Check and recorded
+diagnostics. Controlled deployment checks start from the first
 deployment verification ledger.
 [2B.2 implementation and handoff](../validation/phase-2b2-tcp-transport.md#handoff) ·
 [2B.3 CLI validation](../validation/phase-2b3-cli-tcp.md) ·
+[2B.4 App validation](../validation/phase-2b4-app-tcp.md) ·
 [First deployment ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification)

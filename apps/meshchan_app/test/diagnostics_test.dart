@@ -14,7 +14,7 @@ import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show ConnectionTarget, SerialPortDescription, UsbSerialTarget;
+    show ConnectionTarget, SerialPortDescription, TcpTarget, UsbSerialTarget;
 
 import 'device_widget_test.dart' show DeviceRuntime;
 import 'support/draft_runtime.dart' show DraftRuntime;
@@ -70,6 +70,19 @@ void main() {
     d.select(' exact ');
   }
 
+  void selectTarget(ConnectionTarget target) {
+    if (target is TcpTarget) {
+      d.selectMode(DeviceConnectionMode.tcp);
+      d.host.text = target.host;
+      d.port.text = '${target.port}';
+    } else if (target is UsbSerialTarget) {
+      d.selectMode(DeviceConnectionMode.usb);
+      d.ports = [SerialPortDescription(path: target.portPath)];
+      d.listed = true;
+      d.select(target.portPath);
+    }
+  }
+
   test('PING/respond invocation presence, lexical input and byte counts', () {
     expect(m.form.operation, DiagnosticOperation.ping);
     expect((m.form.request() as PingParameterRequest).content, null);
@@ -123,7 +136,7 @@ void main() {
     r.accepted.complete();
     await start;
     await duplicate;
-    expect(m.frozenPort, ' exact ');
+    expect(m.frozenTarget, UsbSerialTarget(portPath: ' exact '));
     r.snapshot = const RuntimeSnapshot(
       generation: 1,
       phase: RuntimePhase.fault,
@@ -147,7 +160,7 @@ void main() {
       expect(m.actionFailure?.host, CoordinationFault.invalidState);
       expect(m.starting, false);
       expect(m.handle, isNull);
-      expect(m.frozenPort, isNull);
+      expect(m.frozenTarget, isNull);
       expect(r.diagnosticStarts, 0);
     }
     d.select('valid');
@@ -167,8 +180,47 @@ void main() {
     expect(r.diagnosticStarts, 1);
     expect(m.handle, same(previousHandle));
     expect(m.attempt?.attemptId, previousHandle!.id);
-    expect(m.attemptPort, 'valid');
+    expect(m.attemptTarget, UsbSerialTarget(portPath: 'valid'));
   });
+  test(
+    'TCP Check and Diagnostic share the target and keep separate budgets',
+    () async {
+      final target = TcpTarget(host: 'A.EXAMPLE.', port: 8400);
+      selectTarget(target);
+      r.failure = const DeviceFailure('enumerationFailed');
+      await d.refresh();
+      expect(d.listed, false);
+      d.request.text = '-1';
+      await d.check();
+      expect(r.starts, 0);
+      expect(m.canStart, true);
+      final original = d.host.value;
+      d.host.value = original.copyWith(
+        composing: const TextRange(start: 0, end: 2),
+      );
+      await m.startDiagnostic();
+      expect(r.diagnosticStarts, 0);
+      d.host.value = original;
+      m.form.explicit.add(ParameterField.requestTimeoutSeconds);
+      m.form.inputs[ParameterField.requestTimeoutSeconds]!.text = '3';
+      r.accepted.complete();
+      await m.startDiagnostic();
+      expect(r.diagnosticStarts, 1);
+      expect(r.capturedTarget, target);
+      expect(
+        (r.request as PingParameterRequest)
+            .overrides
+            .budgets
+            .requestTimeoutSeconds,
+        3,
+      );
+      d.request.text = '9';
+      await d.check();
+      expect(r.starts, 1);
+      expect(r.capturedTarget, target);
+      expect(r.capturedOptions!.requestSeconds, 9);
+    },
+  );
   test('edited preview cannot replace newer invocation; preview has no device effects', () async {
     m.mode = ContentMode.text;
     final old = m.preview();
@@ -191,60 +243,114 @@ void main() {
     expect(r.diagnosticStarts, 0);
     expect(r.enumerations, 0);
   });
-  for (final observed in [false, true]) {
-    test(
-      'late admission failure preserves matching input identity, observed=$observed',
-      () async {
-        select();
-        m.mode = ContentMode.text;
-        m.content.text = 'first';
-        final first = m.startDiagnostic();
-        final previousRequest = m.frozenRequest;
-        r.snapshot = const RuntimeSnapshot(
-          generation: 1,
-          phase: RuntimePhase.ready,
-          operation: OperationSnapshot(generation: 1, attemptId: 1, done: true),
-        );
-        r.accepted.complete();
-        await first;
-        final previousResult = m.attempt;
-        d.ports = const [SerialPortDescription(path: ' next\texplicit ')];
-        d.select(' next\texplicit ');
-        m.content.text = 'second';
-        r.accepted = Completer<void>();
-        final next = m.startDiagnostic();
-        expect(m.attempt, null); // Old results are not shown with the new port.
-        r.snapshot = RuntimeSnapshot(
-          generation: 1,
-          phase: RuntimePhase.fault,
-          operation: observed
-              ? const OperationSnapshot(generation: 2, attemptId: 2)
-              : previousResult,
-        );
-        r.accepted.completeError(
-          const RuntimeFault(host: CoordinationFault.requestUnknown),
-        );
-        await next;
-        expect(m.handle!.id, 2);
-        expect(m.frozenPort, ' next\texplicit ');
-        expect(r.capturedTarget, UsbSerialTarget(portPath: ' next\texplicit '));
-        expect(m.frozenRequest, isNot(same(previousRequest)));
-        expect(m.attemptPort, observed ? ' next\texplicit ' : ' exact ');
-        if (observed) {
-          expect(m.attempt!.attemptId, 2);
-        } else {
-          expect(m.attempt, same(previousResult));
-        }
-        m.content.text = 'third';
-        expect(m.canStart, false);
-        expect(
-          (m.frozenRequest as PingParameterRequest).content,
-          'second'.codeUnits,
-        );
-        expect(m.actionFailure!.host, CoordinationFault.requestUnknown);
-      },
-    );
+  final usb = UsbSerialTarget(portPath: ' exact ');
+  final tcpA = TcpTarget(host: 'A.EXAMPLE.', port: 8001);
+  final tcpB = TcpTarget(host: 'B.EXAMPLE.', port: 8002);
+  for (final (firstTarget, nextTarget) in [
+    (usb, tcpA),
+    (tcpA, usb),
+    (tcpA, tcpB),
+  ]) {
+    for (final observed in [false, true]) {
+      test(
+        'late admission preserves identity ${firstTarget.kind}/${nextTarget.kind}, observed=$observed',
+        () async {
+          selectTarget(firstTarget);
+          m.mode = ContentMode.text;
+          m.content.text = 'first';
+          final first = m.startDiagnostic();
+          final previousRequest = m.frozenRequest;
+          r.snapshot = const RuntimeSnapshot(
+            generation: 1,
+            phase: RuntimePhase.ready,
+            operation: OperationSnapshot(
+              generation: 1,
+              attemptId: 1,
+              done: true,
+            ),
+          );
+          r.accepted.complete();
+          await first;
+          final previousResult = m.attempt;
+          selectTarget(nextTarget);
+          m.content.text = 'second';
+          r.accepted = Completer<void>();
+          final next = m.startDiagnostic();
+          expect(m.attempt, null);
+          expect(m.attemptTarget, firstTarget);
+          selectTarget(TcpTarget(host: 'C.EXAMPLE.', port: 8003));
+          await m.cancelDiagnostic();
+          expect(r.cancels, [2]);
+          r.snapshot = RuntimeSnapshot(
+            generation: 1,
+            phase: RuntimePhase.fault,
+            operation: observed
+                ? const OperationSnapshot(generation: 2, attemptId: 2)
+                : previousResult,
+          );
+          r.accepted.completeError(
+            const RuntimeFault(host: CoordinationFault.requestUnknown),
+          );
+          await next;
+          expect(m.handle!.id, 2);
+          expect(m.frozenTarget, nextTarget);
+          expect(r.capturedTarget, nextTarget);
+          expect(m.frozenRequest, isNot(same(previousRequest)));
+          expect(m.attemptTarget, observed ? nextTarget : firstTarget);
+          if (observed) {
+            expect(m.attempt!.attemptId, 2);
+          } else {
+            expect(m.attempt, same(previousResult));
+          }
+          m.content.text = 'third';
+          expect(m.canStart, false);
+          expect(
+            (m.frozenRequest as PingParameterRequest).content,
+            'second'.codeUnits,
+          );
+          expect(m.actionFailure!.host, CoordinationFault.requestUnknown);
+        },
+      );
+    }
   }
+  testWidgets('TCP diagnostic shows its kind and attempt without an address', (
+    tester,
+  ) async {
+    selectTarget(tcpA);
+    await tester.runAsync(() async {
+      r.accepted = Completer<void>();
+      final first = m.startDiagnostic();
+      r.snapshot = const RuntimeSnapshot(
+        generation: 1,
+        phase: RuntimePhase.ready,
+        operation: OperationSnapshot(generation: 1, attemptId: 1, done: true),
+      );
+      r.accepted.complete();
+      await first;
+    });
+    final profiles = ProfilesEditor(r, invalidatePreview: () {});
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DiagnosticsView(
+            model: m,
+            profiles: profiles,
+            chooseDevice: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Selected connection: TCP'), findsOneWidget);
+    expect(find.text('Captured connection for attempt 1: TCP'), findsOneWidget);
+    expect(find.textContaining(tcpA.host), findsNothing);
+    expect(find.textContaining('${tcpA.port}'), findsNothing);
+    selectTarget(usb);
+    await tester.pump();
+    expect(find.text('Selected session port:  exact '), findsOneWidget);
+    expect(find.text('Captured connection for attempt 1: TCP'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    profiles.dispose();
+  });
   testWidgets(
     'real mouse pointer-down preserves marked content before Start and menus',
     (tester) async {

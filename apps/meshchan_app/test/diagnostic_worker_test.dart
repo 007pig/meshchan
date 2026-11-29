@@ -10,7 +10,12 @@ import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show CompanionTransportKind, ConnectionTarget, TcpTarget, UsbSerialTarget;
+    show
+        BleTarget,
+        CompanionTransportKind,
+        ConnectionTarget,
+        TcpTarget,
+        UsbSerialTarget;
 
 import '../tool/diagnostic_fixture.dart';
 import '../tool/device_scenario.dart' show deviceState;
@@ -20,11 +25,11 @@ void main() {
     final observer = ReceivePort();
     final control = Completer<SendPort>();
     final firstSeen = Completer<void>();
-    final counts = <int>[];
+    final observed = <StartRecordedDiagnostic>[];
     final subscription = observer.listen((message) {
       if (message is SendPort) control.complete(message);
-      if (message is int) {
-        counts.add(message);
+      if (message is StartRecordedDiagnostic) {
+        observed.add(message);
         if (!firstSeen.isCompleted) firstSeen.complete();
       }
     });
@@ -38,10 +43,8 @@ void main() {
       observer.close();
     });
     await runtime.start();
-    final first = runtime.startRecordedDiagnostic(
-      UsbSerialTarget(portPath: ' explicit fixture '),
-      diagnosticRequest(),
-    );
+    final tcp = TcpTarget(host: 'fixture.invalid', port: 5000);
+    final first = runtime.startRecordedDiagnostic(tcp, diagnosticRequest());
     final duplicate = runtime.startRecordedDiagnostic(
       UsbSerialTarget(portPath: ' explicit fixture '),
       diagnosticRequest(),
@@ -54,33 +57,54 @@ void main() {
       CoordinationFault.deviceBusy,
     );
     await expectLater(duplicate.accepted, throwsA(busy));
-    final third = runtime.startRecordedDiagnostic(
-      TcpTarget(host: 'fixture.invalid', port: 5000),
-      SendParameterRequest(),
+    await expectLater(
+      runtime.startDeviceCheck(tcp, const DeviceCheckOptions()).accepted,
+      throwsA(busy),
     );
+    final third = runtime.startRecordedDiagnostic(tcp, SendParameterRequest());
     final thirdObserved = expectLater(third.accepted, throwsA(busy));
     expect(runtime.pendingCount, 1);
     await thirdObserved;
     // The bridge is still usable, although no occupied snapshot or ACK arrived.
     await runtime.request(const GetStatus());
     await firstSeen.future;
-    expect(counts, [1]);
+    expect(observed, hasLength(1));
+    expect(observed.single.target, tcp);
+    expect(observed.single.parameters, isA<PingParameterRequest>());
     (await control.future).send(true);
     await first.accepted;
-    final invalid = runtime.startRecordedDiagnostic(
-      TcpTarget(host: 'fixture.invalid', port: 5000),
-      diagnosticRequest(),
-    );
-    await expectLater(
-      invalid.accepted,
-      throwsA(
-        isA<RuntimeFault>().having(
-          (e) => e.host,
-          'unsupported product target',
-          CoordinationFault.invalidState,
-        ),
+    final ble = BleTarget(selectionId: 'test-selection');
+    final invalidInput = throwsA(
+      isA<RuntimeFault>().having(
+        (e) => e.host,
+        'invalid Start input',
+        CoordinationFault.invalidState,
       ),
     );
+    await expectLater(
+      runtime.startRecordedDiagnostic(ble, diagnosticRequest()).accepted,
+      invalidInput,
+    );
+    await expectLater(
+      runtime.startDeviceCheck(ble, const DeviceCheckOptions()).accepted,
+      invalidInput,
+    );
+    await expectLater(
+      runtime.request(
+        StartDeviceCheck(
+          3,
+          tcp,
+          const DeviceCheckOptions(initializationSeconds: 0),
+        ),
+      ),
+      invalidInput,
+    );
+    await expectLater(
+      runtime.request(StartRecordedDiagnostic(4, tcp, SendParameterRequest())),
+      invalidInput,
+    );
+    await runtime.request(const GetStatus());
+    expect(observed, hasLength(1));
     expect(runtime.pendingCount, 0);
     expect((await runtime.shutdown()).canExit, true);
   });
@@ -171,7 +195,10 @@ void main() {
             s.operation!.done &&
             s.gate == DeviceGateState.free,
       );
-      expect(diagnostics.attemptPort, diagnosticPath);
+      expect(
+        diagnostics.attemptTarget,
+        UsbSerialTarget(portPath: diagnosticPath),
+      );
       final op = runtime.snapshot.operation!;
       expect(op.runId, isNotNull);
       expect(op.resourcesReleased, true);
@@ -206,8 +233,9 @@ void main() {
             s.deviceCheck!.released &&
             s.gate == DeviceGateState.free,
       );
-      expect(runtime.snapshot.deviceCheck!.port, diagnosticFixtureCheckPath);
-      expect(runtime.snapshot.lastDeviceInfo!.port, diagnosticFixtureCheckPath);
+      final checkTarget = UsbSerialTarget(portPath: diagnosticFixtureCheckPath);
+      expect(runtime.snapshot.deviceCheck!.target, checkTarget);
+      expect(runtime.snapshot.lastDeviceInfo!.target, checkTarget);
     }
     await factoriesObserved.future;
     expect(observedTargets, everyElement(isA<UsbSerialTarget>()));
@@ -253,7 +281,6 @@ void main() {
 void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
   final commands = ReceivePort();
   final held = <RequestEnvelope>[];
-  var starts = 0;
   void releaseStarts() {
     for (final message in held) {
       b.events.send(
@@ -281,9 +308,9 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
     } else if (message == true) {
       releaseStarts();
     } else if (message is RequestEnvelope) {
-      if (message.request is StartRecordedDiagnostic) {
+      if (message.request case final StartRecordedDiagnostic start) {
         held.add(message);
-        observer.send(++starts);
+        observer.send(start);
       } else if (message.request is ShutdownRuntime) {
         releaseStarts();
         b.events.send(

@@ -1,7 +1,7 @@
 import 'dart:isolate';
 
 import 'package:meshcore_link/meshcore_link.dart'
-    show ConnectionTarget, SerialPortDescription;
+    show ConnectionTarget, SerialPortDescription, TcpTarget, UsbSerialTarget;
 
 import 'device_protocol.dart';
 export 'device_protocol.dart';
@@ -547,11 +547,15 @@ final class DevicePortsValue extends ReplyValue {
   final DeviceFailure? failure;
 }
 
+bool _supportedDeviceTarget(ConnectionTarget target) =>
+    target is UsbSerialTarget || target is TcpTarget;
+
 final class StartDeviceCheck extends RuntimeRequest {
   StartDeviceCheck(this.id, this.target, this.options);
   final int id;
   final ConnectionTarget target;
   final DeviceCheckOptions options;
+  bool get validInputs => _supportedDeviceTarget(target) && options.valid;
 }
 
 final class CancelDeviceCheck extends RuntimeRequest {
@@ -567,6 +571,10 @@ final class StartRecordedDiagnostic extends RuntimeRequest {
   final int id;
   final ConnectionTarget target;
   final EffectiveParameterRequest parameters;
+  bool get validInputs =>
+      _supportedDeviceTarget(target) &&
+      (parameters is PingParameterRequest ||
+          parameters is RespondParameterRequest);
 }
 
 final class CancelRecordedDiagnostic extends RuntimeRequest {

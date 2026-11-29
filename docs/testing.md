@@ -1,5 +1,11 @@
 # Hardware-free testing
 
+The Link suite discovers the Phase 2B.2 TCP adapter, Session, finite task,
+and reply ownership tests. The network fixtures bind IPv4 loopback on
+system-assigned ports. Deterministic tests control backpressure and the
+resource-release barriers. See the [2B.2 validation record](validation/phase-2b2-tcp-transport.md)
+for commands, server-side disconnect evidence, and deployment limits.
+
 The source-only openHop peer has explicit bounded delayed-OK compatibility via
 `session.sendConfirmationSeconds`; it does not change USB defaults or require
 remote service changes. See the [client validation](validation/phase-1d11-delayed-ok-client.md)

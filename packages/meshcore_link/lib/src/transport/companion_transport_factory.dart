@@ -1,6 +1,7 @@
 import '../connection_target.dart';
 import 'companion_transport.dart';
 import 'serial_transport.dart' show createUsbCompanionTransport;
+import 'tcp_transport.dart';
 
 /// Creates a fresh, unopened transport for one explicit [ConnectionTarget].
 ///
@@ -23,12 +24,12 @@ final class UnsupportedCompanionTransportException implements Exception {
       'This factory has no ${kind.name} adapter.';
 }
 
-/// Returns a factory that uses the existing USB initialization transport.
+/// Returns a factory for USB initialization and direct TCP.
 ///
 /// The host selects [appCompletionQueries] for USB initialization. The
 /// factory forwards each USB path verbatim and returns a new wrapper.
-/// TCP and BLE targets throw [UnsupportedCompanionTransportException]
-/// synchronously, before any connection work.
+/// A TCP target returns a fresh adapter. BLE targets throw
+/// [UnsupportedCompanionTransportException] synchronously.
 CompanionTransportFactory createCompanionTransportFactory({
   required bool appCompletionQueries,
 }) => companionTransportFactoryWithUsbBuilder(
@@ -51,6 +52,6 @@ CompanionTransportFactory companionTransportFactoryWithUsbBuilder({
         portPath,
         appCompletionQueries: appCompletionQueries,
       ),
-      TcpTarget() ||
+      TcpTarget() => TcpTransport(target),
       BleTarget() => throw UnsupportedCompanionTransportException(target.kind),
     };

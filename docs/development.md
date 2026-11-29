@@ -20,6 +20,14 @@ For Phase 2B, use the [direct TCP contract](protocol/tcp-transport.md), the
 [2B.2 implementation and validation](validation/phase-2b2-tcp-transport.md), and
 the [2B.1 deployment ledger](validation/phase-2b1-tcp-contract.md#first-deployment-qualification).
 
+The [2B.3 CLI integration record](validation/phase-2b3-cli-tcp.md) covers the
+shared selector, registration-before-transport boundary, default factory
+loopback tests, and product entry points. Build the product from `apps/meshctl`
+with `dart build cli --target=lib/src/meshctl.dart`, then keep its full bundle
+for `tool/smoke_cli.py`. The script runs the TCP scenarios with owned IPv4
+loopback and a separate recorded data directory. See the
+[software test instructions](testing.md#product-cli-tcp-2b3).
+
 ## Release tooling
 
 For new candidates, use [`tool/build_release.py`](../tool/build_release.py) to

@@ -69,6 +69,14 @@ List<String> replace(List<String> source, String option, String? value) => [
   if (value != null) '--$option=$value',
 ];
 
+const tcpDatagramHost = 'Private-Companion.Example.';
+const tcpDatagramPort = 49731;
+List<String> tcpArgs(String operation, {String host = tcpDatagramHost}) => [
+  ...replace(args(operation), 'port', null),
+  '--tcp-host=$host',
+  '--tcp-port=00$tcpDatagramPort',
+];
+
 final class Harness {
   Harness(
     this.clock,

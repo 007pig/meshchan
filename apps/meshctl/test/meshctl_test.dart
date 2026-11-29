@@ -152,7 +152,10 @@ void main() {
         for (final operation in ['send', 'listen', 'ping', 'respond'])
           ['datagram', operation],
       ]) ...[
-        (command, invalidPort),
+        (
+          command,
+          command.first == 'port-check' ? invalidPort : 'Select a connection with (--port <path> | --tcp-host <host> --tcp-port <port>).',
+        ),
         ([...command, '--port'], invalidSyntax),
         ([...command, '--port='], invalidPort),
         ([...command, '--port', ' \t '], invalidPort),

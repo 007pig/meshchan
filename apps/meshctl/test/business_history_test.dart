@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart' show TcpTarget;
 import 'package:meshctl/meshctl.dart';
 import 'package:meshctl/src/process_io.dart';
 import 'package:test/test.dart';
 
 import '../../../packages/meshchan_core/test/history/support.dart' as f;
-import 'datagram_cli_test.dart' show args, ImmediateSignal;
+import 'datagram_cli_test.dart'
+    show args, ImmediateSignal, tcpArgs, tcpDatagramHost, tcpDatagramPort;
 import 'session_cli_test.dart' show ControlledSink;
 import 'support/audited_storage.dart';
 
@@ -285,7 +287,7 @@ void main() {
     },
   );
 
-  test('post-done unpin maintenance failure is observed through close and never causes another send', () async {
+  test('TCP post-done unpin maintenance failure is observed through close and never causes another send', () async {
     final control = f.HistoryControl();
     final inner = await fixture.open(
       control: control,
@@ -311,16 +313,22 @@ void main() {
     };
     final out = StringBuffer(), err = StringBuffer();
     final code = await runCli(
-      ['--data-dir', fixture.directory.path, ...args('send'), '--record'],
+      ['--data-dir', fixture.directory.path, ...tcpArgs('send'), '--record'],
       output: out,
       error: err,
       openStorage: (_) async => s,
-      createTransport: (_) => t,
+      createTransport: (target) {
+        expect(target, TcpTarget(host: tcpDatagramHost, port: tcpDatagramPort));
+        return t;
+      },
     );
     expect(code, 74);
     final data = jsonDecode('$out');
     expect(data['recording']['fullySuccessful'], true);
     expect(data['result']['reason'], 'completed');
+    expect(data['result']['send']['deviceAcceptanceConfirmed'], true);
+    expect(data['cleanup']['aggregate'], 'succeeded');
+    expect(data['reason'], 'storage_finalization_failure');
     expect(data['maintenance']['unacknowledgedFailure']['state'], 'failed');
     expect(data['storageClose']['state'], 'closed');
     expect(t.sent.where((b) => b[0] == 0x3e), hasLength(1));
@@ -676,14 +684,4 @@ void main() {
     await a.close();
     await b.close();
   });
-}
-
-class CloseBarrier extends f.HistoryControl {
-  final entered = Completer<void>(), release = Completer<void>();
-  @override
-  Future<void> close(inner) async {
-    entered.complete();
-    await release.future;
-    await inner.close();
-  }
 }

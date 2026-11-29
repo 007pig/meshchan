@@ -259,6 +259,102 @@ void main() {
     },
   );
 
+  for (final command in ['info', 'watch']) {
+    test(
+      '$command projects only TCP connection fields in the USB snapshot',
+      () {
+        fakeAsync((clock) {
+          const host = 'Companion.Example.';
+          final common = [
+            command,
+            '--json',
+            '--verbose',
+            if (command == 'watch') '--duration=1',
+          ];
+          final close = Completer<void>();
+          final tcp = Harness([
+            ...common,
+            '--tcp-host=$host',
+            '--tcp-port=05050',
+          ]);
+          tcp.transport.closing = () => close.future;
+          final usb = Harness([...common, '--port= exact USB path ']);
+          clock.flushMicrotasks();
+          clock.elapse(second);
+          expect(tcp.targets, [TcpTarget(host: host, port: 5050)]);
+          expect(tcp.transport.sent, [
+            [0x16, 3],
+            encodeAppStart(),
+          ]);
+          expect(tcp.transport.closes, 1);
+          expect(tcp.stopCancels, 0);
+          expect(tcp.result.done, isFalse);
+          if (command == 'info') {
+            expect(tcp.out.toString(), isEmpty);
+          } else {
+            expect(
+              tcp.lines.map((line) => line['event']),
+              isNot(contains('end')),
+            );
+          }
+          close.complete();
+          clock.flushMicrotasks();
+          expect(tcp.result.value, 0);
+          expect(tcp.stopCancels, 1);
+          expect(usb.result.value, 0);
+
+          Map<String, dynamic> snapshot(Harness harness) => command == 'info'
+              ? harness.lines.single
+              : harness.lines.singleWhere((line) => line['event'] == 'ready');
+          final usbSnapshot = {...snapshot(usb)};
+          expect(usbSnapshot.remove('port'), ' exact USB path ');
+          final tcpSnapshot = {...snapshot(tcp)};
+          expect(tcpSnapshot.remove('connection'), {
+            'kind': 'tcp',
+            'host': host,
+            'port': 5050,
+          });
+          expect(tcpSnapshot['sessionClosed'], command == 'info');
+          expect(tcpSnapshot, usbSnapshot);
+          expect(tcp.err.toString(), usb.err.toString());
+          if (command == 'watch') {
+            expect(
+              tcp.lines.where((line) => line['event'] != 'ready'),
+              usb.lines.where((line) => line['event'] != 'ready'),
+            );
+          }
+        });
+      },
+    );
+  }
+
+  test('TCP Info text groups bare IPv6 and waits for signal cleanup', () {
+    fakeAsync((clock) {
+      final signalCleanup = Completer<void>();
+      final harness = Harness([
+        'info',
+        '--tcp-host=2001:db8::25',
+        '--tcp-port=5050',
+      ])..stopCancellation = () => signalCleanup.future;
+      clock.flushMicrotasks();
+      expect(harness.transport.closes, 1);
+      expect(harness.stopCancels, 1);
+      expect(harness.result.done, isFalse);
+      expect(harness.out.toString(), isEmpty);
+      signalCleanup.complete();
+      clock.flushMicrotasks();
+      expect(harness.result.value, 0);
+      expect(harness.out.toString().split('\n').take(6), [
+        'connection:',
+        '  kind: tcp',
+        '  host: 2001:db8::25',
+        '  port: 5050',
+        'initializationCompleted: true',
+        'sessionClosed: true',
+      ]);
+    });
+  });
+
   test(
     'classified initialization failures report once before pending cleanup',
     () {
@@ -309,7 +405,14 @@ void main() {
     () {
       for (final primary in ['success', 'failure', 'signal', 'stop-cancel']) {
         fakeAsync((clock) {
-          final h = Harness(['info', '--port=synthetic']);
+          final h = Harness([
+            'info',
+            if (primary == 'success') ...[
+              '--tcp-host=companion.example',
+              '--tcp-port=5050',
+            ] else
+              '--port=synthetic',
+          ]);
           h.transport.autoRespond = primary == 'success';
           h.transport.closing = () =>
               Future.error(StateError('CLEANUP_SECRET'));
@@ -771,7 +874,7 @@ final class Harness {
         if (stopCancellationFailure != null) {
           return Future<void>.error(stopCancellationFailure!);
         }
-        return Future<void>.value();
+        return stopCancellation?.call() ?? Future<void>.value();
       },
     );
     // Configure gates before the command begins, inside the fakeAsync zone.
@@ -798,6 +901,7 @@ final class Harness {
   late final StreamController<CliStopRequest> stops;
   late final Outcome<int> result;
   int stopCancels = 0;
+  Future<void> Function()? stopCancellation;
   Object? stopCancellationFailure;
   List<Map<String, dynamic>> get lines => const LineSplitter()
       .convert(out.toString())

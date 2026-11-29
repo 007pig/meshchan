@@ -96,6 +96,8 @@ final class OpenHopPeerConfig {
         (s) =>
             const {
               '--port',
+              '--tcp-host',
+              '--tcp-port',
               '--profile',
               '--record',
               '--all-data-types',
@@ -104,7 +106,7 @@ final class OpenHopPeerConfig {
             s == '-h',
       )) {
         throw const FormatException(
-          'Product business options, port overrides and help are not peer configuration.',
+          'Product business options, connection overrides and help are not peer configuration.',
         );
       }
       final parsed = datagramParser().parse([
@@ -422,11 +424,10 @@ Future<int> runOpenHopPeer(
       timer = Timer(config.taskTimeout, () => stop('taskTimeout', 69));
       await session.connect();
       if (config.operation == 'info') {
-        final fields = infoFields(
-          config.endpointLabel,
-          session.info!,
-          closed: false,
-        );
+        final fields = {
+          'port': config.endpointLabel,
+          ...sessionInfoFields(session.info!, closed: false),
+        };
         // Device-controlled display strings are not evidence of deployment versions.
         (fields['self'] as Map).remove('nodeName');
         result = {'session': fields, 'rest': preflight};

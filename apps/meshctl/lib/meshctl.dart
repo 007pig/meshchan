@@ -145,8 +145,13 @@ Future<int> _run(
   }
   if (command?.flag('help') ?? false) {
     final name = command!.name!;
+    final selection = switch (name) {
+      'ports' => '',
+      'port-check' => ' --port <path>',
+      _ => ' $connectionUsage',
+    };
     io.out(
-      'Usage: meshctl $name${name == 'ports' ? '' : ' --port <path>'} [options]\n\n${parser.commands[name]!.usage}',
+      'Usage: meshctl $name$selection [options]\n\n${parser.commands[name]!.usage}',
     );
     if (name == 'port-check') {
       io.out(
@@ -154,7 +159,7 @@ Future<int> _run(
       );
     } else if (name == 'info' || name == 'watch') {
       io.out(
-        '\nInitializes with DEVICE_QUERY and APP_START. Heltec V4.3 USB compatibility adds one completion query.\nThese may change device session state; this is not passive observation.\nOpening/configuring a port may reset some boards. No retry or reconnect.\n--timeout is per initialization request; it does not bound cleanup or watch.\nStartup delay is diagnostic and is not an established USB delivery fix.',
+        '\nInitializes with DEVICE_QUERY and APP_START. Heltec V4.3 USB compatibility adds one completion query.\nThese may change device session state; this is not passive observation.\nOpening/configuring USB may reset some boards. No retry or reconnect.\n--timeout is per initialization request; it does not bound cleanup or watch.\n--init-timeout includes transport open. Startup delay is diagnostic.',
       );
     }
     return 0;
@@ -239,6 +244,7 @@ Future<int> _run(
   try {
     checkedPort = name == 'port-check' ? requiredPortOption(command) : null;
     if (name == 'info' || name == 'watch') {
+      final target = requiredConnectionTarget(command);
       final request = _number(command, 'timeout', 1, 86400)!;
       final initialization = _number(command, 'init-timeout', 1, 86400)!;
       final startup = _number(command, 'startup-delay', 0, 86399999)!;
@@ -252,7 +258,7 @@ Future<int> _run(
           : null;
       sessionOptions = SessionOptions(
         command: name,
-        target: requiredUsbTarget(command),
+        target: target,
         json: command.flag('json'),
         verbose: command.flag('verbose'),
         requestTimeout: Duration(seconds: request),
@@ -370,8 +376,7 @@ ArgParser _businessParser() => _helpParser()
     help: 'Write JSON (watch: NDJSON) to stdout.',
   );
 
-ArgParser _sessionParser() => _businessParser()
-  ..addOption('port', help: 'Exact, explicitly selected serial port path.')
+ArgParser _sessionParser() => addConnectionOptions(_businessParser())
   ..addFlag(
     'verbose',
     abbr: 'v',

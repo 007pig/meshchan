@@ -20,14 +20,31 @@ String safeText(Object? value) {
 }
 
 Map<String, Object?> infoFields(
-  String port,
+  ConnectionTarget target,
+  MeshCoreSessionInfo info, {
+  required bool closed,
+}) => {
+  ...switch (target) {
+    UsbSerialTarget(:final portPath) => {'port': portPath},
+    TcpTarget(:final host, :final port) => {
+      'connection': <String, Object?>{
+        'kind': 'tcp',
+        'host': host,
+        'port': port,
+      },
+    },
+    BleTarget() => throw StateError('Unsupported CLI connection target.'),
+  },
+  ...sessionInfoFields(info, closed: closed),
+};
+
+Map<String, Object?> sessionInfoFields(
   MeshCoreSessionInfo info, {
   required bool closed,
 }) {
   final device = info.deviceInfo;
   final self = info.selfInfo;
   return {
-    'port': port,
     'initializationCompleted': true,
     'sessionClosed': closed,
     'appTargetVersion': info.appTargetVersion,

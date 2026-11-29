@@ -1,5 +1,21 @@
+import 'dart:async';
+
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart' show CompanionTransport;
+
+import '../../../../packages/meshchan_core/test/history/support.dart' as f;
+
+/// Holds the actual SQLite executor close until the test releases it.
+final class CloseBarrier extends f.HistoryControl {
+  final entered = Completer<void>(), release = Completer<void>();
+
+  @override
+  Future<void> close(inner) async {
+    entered.complete();
+    await release.future;
+    await inner.close();
+  }
+}
 
 /// Delegates every operation to real storage, recording only host boundaries.
 final class AuditedStorage implements CoreStorage {

@@ -13,7 +13,8 @@ the CLI and App entry points. Step 9 recorded integration evidence, and the
 [Step 10 delivery](../releases/phase-2a-delivery.md) closes the 2A source and
 architecture scope. Phase 2B.1 defines the production TCP contract and first
 deployment acceptance. Phase 2B.2 delivers the shared Link TCP adapter and
-factory branch. The product CLI and App still open USB only.
+factory branch. Phase 2B.3 adds explicit TCP selection to the product CLI.
+The App currently accepts USB targets.
 Production BLE belongs to 2C, and saved connections and database migration
 belong to 2D. [TCP transport specification](../protocol/tcp-transport.md)
 
@@ -47,16 +48,18 @@ decision in the applicable later step.
 ### CLI
 
 [`runCli`](../../apps/meshctl/lib/meshctl.dart) dispatches the product commands.
-The session and datagram parsers construct a `UsbSerialTarget` from the
-invocation's explicit `--port`, preserving the exact string. Their injectable
-`CompanionTransportFactory` defaults to the public factory configured with
-`appCompletionQueries: false`. Constructing the target and configuring the
-factory perform no device I/O. [CLI guide](../cli.md)
+The session and datagram parsers share connection selection. They construct
+a `UsbSerialTarget` for the invocation's exact `--port` or a `TcpTarget` for
+its exact `--tcp-host` and ASCII decimal `--tcp-port`. Target validation
+precedes storage selection, signal registration, and device access. The
+injectable `CompanionTransportFactory` defaults to the public factory with
+`appCompletionQueries: false`. Serial compatibility policy applies to USB.
+[CLI guide](../cli.md#connection-selection)
 
 | Command family | Current path and responsibilities |
 | --- | --- |
 | `ports` and `port-check` | `runCli` dispatches to `SerialPorts.listPorts` (sorted metadata) or `SerialPorts.checkPort` (open and close the selected path). These native diagnostics have no storage, `MeshCoreSession`, or protocol exchange. [Dispatch](../../apps/meshctl/lib/meshctl.dart) · [Serial port API](../../packages/meshcore_link/lib/src/serial_ports.dart) |
-| `info` and `watch` | `runSessionCommand` passes `SessionOptions.target` to the factory for a fresh USB transport and creates one `MeshCoreSession`. Info emits an initialized snapshot after confirmed close. Watch observes state and unassociated response summaries without reading the inbox. Its optional duration starts at ready, and JSON watch uses NDJSON. Both settle session and observer cleanup. Info and watch ready continue to display the target's exact `portPath` as `port`. [Session command](../../apps/meshctl/lib/src/session_command.dart) |
+| `info` and `watch` | `runSessionCommand` passes `SessionOptions.target` to the factory for a fresh USB or TCP transport and creates one `MeshCoreSession`. Both send DEVICE_QUERY and APP_START. Info emits an initialized snapshot after confirmed close. Watch observes state and unassociated response summaries without reading the inbox. Its optional duration starts at ready, and JSON watch uses NDJSON. Both settle session and observer cleanup. The Info and Watch ready views display the exact USB `port` or the typed TCP `connection` projection. [Session command](../../apps/meshctl/lib/src/session_command.dart) |
 | `datagram send/listen/ping/respond` admission | `DatagramInput.target` carries the invocation's explicit selection. `runStoredDatagram` owns the signal source, opens `BusinessStorage`, and calls `CoreStorage.resolveParameters` before admitting either mode. Presets supply parameters, and `DatagramOptions.effective` carries the same target into the unrecorded runner. [Options](../../apps/meshctl/lib/src/datagram_options.dart) · [Storage dispatch](../../apps/meshctl/lib/src/stored_datagram_command.dart) |
 | Unrecorded datagrams | `runDatagramCommand` invokes the factory with `DatagramOptions.target` and creates one session. Its raw runner does one send or one bounded reception, and its task runner delegates to `MeshchanPingTask` or `MeshchanResponderTask`. Unrecorded JSON listen streams datagram summaries and a final result. The command settles actual device, storage, and signal-source cleanup. [Datagram command](../../apps/meshctl/lib/src/datagram_command.dart) |
 | Recorded datagrams | `runRecordedDatagram` gives `CoreStorage.record` a zero-argument closure over `DatagramInput.target`. Core commits registration and checks cancellation before invoking the closure, then owns the session and either a raw send/listen operation or a Ping/Responder task. It observes logical and cleanup saves separately. The CLI finalizes storage and its signal source before the final envelope. Recorded listen reports its bounded end summary. [Recorded command](../../apps/meshctl/lib/src/recorded_datagram_command.dart) · [Recording](../../packages/meshchan_core/lib/src/recording/recording.dart) · [Raw operation](../../packages/meshchan_core/lib/src/recording/raw_operation.dart) |
@@ -143,7 +146,7 @@ handling confined to the USB adapter.
 
 | Concept | Responsibility | Status |
 | --- | --- | --- |
-| Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI passes a `UsbSerialTarget` from `meshcore_link`. App Check and Diagnostic Start requests carry `ConnectionTarget` values, and their worker admission accepts USB only. |
+| Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI passes a `UsbSerialTarget` or `TcpTarget` from `meshcore_link`. App Check and Diagnostic Start requests carry `ConnectionTarget` values, and their worker admission accepts USB only. |
 | Transport factory | Create a fresh unopened transport for an explicit target using the host's policy. | The default `meshcore_link` factory supports USB. [Factory contract](#step-6-factory-handoff) |
 | Transport | Own one local connection's lifecycle and exchange complete Companion frames. | Existing `CompanionTransport` boundary. |
 | Session | Own Companion initialization, command association, deadlines, and inbox access. | Existing `MeshCoreSession` boundary. |
@@ -246,8 +249,8 @@ continue to use their existing allowlists.
 `ConnectionProfile` remains an operation preset with an optional `portHint`.
 The resolver supplies parameters, and the invocation supplies the explicit
 selection. Saved selection configuration and its schema belong to 2D.
-The product CLI accepts USB paths through `--port` and constructs the typed
-value during parsing. The App constructs a typed target from the selected USB
+The product CLI constructs the typed USB or TCP target during parsing. The
+App constructs a typed target from the selected USB
 path at Start and passes it through the controller and request to the worker.
 UI selection and local display continue to use path strings. The shared
 TCP adapter belongs to 2B, and production BLE belongs to 2C.
@@ -334,10 +337,12 @@ resolves it through an injected proxy factory.
 ### TCP and BLE adapter handoff
 
 Phase 2B.2 implements the shared adapter and default TCP factory branch. The
-current App admits USB targets only. Later 2B steps extend CLI selection,
-App admission and display, and verify host ownership through teardown.
+CLI uses that branch for all six connection commands as of 2B.3. The App
+admits USB targets only. Later 2B work extends App selection, worker admission
+and display, and verifies ownership through Cancel, Quit, and teardown.
 [TCP contract](../protocol/tcp-transport.md) ·
-[2B.2 adapter verification and handoff](../validation/phase-2b2-tcp-transport.md)
+[2B.2 adapter verification](../validation/phase-2b2-tcp-transport.md) ·
+[2B.3 CLI validation and handoff](../validation/phase-2b3-cli-tcp.md)
 
 In 2C, the factory can construct a fresh worker-local BLE proxy
 synchronously. Its asynchronous `open()` can ask the Flutter root isolate to
@@ -352,7 +357,7 @@ tokens and bridge protocol are private to the probe.
 
 | Area | Compatibility requirement |
 | --- | --- |
-| Offline and explicit selection | Normal App startup supports offline storage and editing without touching a device. Device Check and diagnostics use the selected path. The CLI requires its invocation's `--port`, including when a preset/default supplies parameters. `portHint` is optional local metadata and grants no device access. [App selection](flutter-host.md#explicit-device-selection-and-finite-checks) · [Profile model](../../packages/meshchan_core/lib/src/models/connection_profile.dart) |
+| Offline and explicit selection | Normal App startup supports offline storage and editing without touching a device. Device Check and diagnostics use the selected path. The CLI requires an explicit USB path or TCP host and port even when a preset/default supplies parameters. `portHint` is optional local metadata and grants no device access. [App selection](flutter-host.md#explicit-device-selection-and-finite-checks) · [Profile model](../../packages/meshchan_core/lib/src/models/connection_profile.dart) |
 | Ownership and deadlines | Keep one App device lease, one transport reader per session, one pending request, one bounded FIFO, and one explicit inbox consumption path. Preserve task, initialization, command and reception limits and the absence of implicit retry or reconnect. Development peer send timing is separately opted in. [Session deadlines](../protocol/companion-session.md#deadlines-cancellation-and-cleanup) · [Reception](../protocol/companion-session.md#explicit-bounded-reception-1b4) |
 | Delivery evidence | Local write completion proves the adapter's local write boundary. Companion OK associated with a successful local write confirms device acceptance. A correlated exact-content PONG establishes the application round trip when the task also confirms local acceptance. RTT covers the end-to-end application timing. Success and cleanup remain separate. [Result types](../../packages/meshcore_link/lib/src/diagnostics/diagnostic_results.dart) · [Task results](../protocol/diagnostic-tasks.md#results-and-actual-cleanup) |
 | Cancel, Quit, and uncertain release | Keep the first logical outcome, wait for actual device and observer cleanup, and settle admitted storage work. Release confirmation controls lease reuse and normal Quit. An uncertain native serial handle or database owner remains quarantined. Cancellation does not undo an accepted or remotely deferred send. [Serial cleanup](../../packages/meshcore_link/lib/src/transport/serial_transport.dart) · [App Quit](flutter-host.md#normal-quit-and-desktop-behavior) · [Storage close](../../packages/meshchan_core/lib/src/storage/storage.dart) |
@@ -387,11 +392,12 @@ place. A server-deferred send can outlive client close.
 | USB A on macOS arm64 | Heltec V4.3 OLED, reported firmware `v1.18.0-81dbae5`, protocol code `14`. Build 10 covered Check, recorded RF with the peer, Cancel, Quit, and closed History. [Build 10 host record](../validation/phase-1e12-publication.md#same-image-host-hardware-verification) | Confirm current availability and select representative additional USB targets if needed. |
 | Controlled openHop B, direct TCP | Historically selected port `5050`. Build 5 and Build 10 recorded finite Direct RF with the selected peer. Earlier reported installation versions were Repeater `1.1.5.dev231` and Core `1.1.4.dev9`. Reviewed upstream source pins are separate. [Deployment observations](../openhop-acceptance.md#observed-deployment-differences) · [Build 5 matrix](../validation/phase-1d11-rf-matrix-completion.md#actual-host-matrix) · [Build 10 host record](../validation/phase-1e12-publication.md#same-image-host-hardware-verification) | Confirm B's current deployment version and state, physical modem identity and firmware, and compatibility targets beyond this deployment. |
 | Controlled openHop B, binary WebSocket | Historical bounded initialization and a later passive-window failure preceded a separately selected TCP run. A virtual Companion has one client slot and a shared inbox. [Development acceptance](../openhop-acceptance.md) · [November 15 follow-up](../validation/phase-1d8-hardware-2026-11-15.md#explicit-tcp-continuation-and-real-rf) | Confirm current deployment and transport behavior separately from direct TCP. |
-| BLE candidate | The private probe demonstrated paired query/start and release on the selected Heltec V4.3 and worker cooperation in the earlier real Case A. Product device access is USB-only. [Step 3 ledger](../validation/phase-2a3-ble-host.md#real-ble-scenario-ledger) · [Step 4 ledger](../validation/phase-2a4-ble-worker.md#real-ble-scenarios) | Qualify production permissions and backend integration, real same-process follow-on and disconnect/cancel cases, maximum write and complete notification sizes, and additional hardware and firmware. |
+| BLE candidate | The private probe demonstrated paired query/start and release on the selected Heltec V4.3 and worker cooperation in the earlier real Case A. Production BLE remains a later phase. [Step 3 ledger](../validation/phase-2a3-ble-host.md#real-ble-scenario-ledger) · [Step 4 ledger](../validation/phase-2a4-ble-worker.md#real-ble-scenarios) | Qualify production permissions and backend integration, real same-process follow-on and disconnect/cancel cases, maximum write and complete notification sizes, and additional hardware and firmware. |
 
-The App and shipped CLI have no TCP/BLE connection entry or saved target
-configuration. The openHop evidence applies to the recorded peer, mode, and
-scenario. Support for other TCP Companion implementations awaits validation.
+The historical Build 10 App and CLI used USB. The source CLI now has explicit
+TCP selection, with software evidence from owned fixtures. The historical
+openHop evidence applies to the recorded peer, mode, and scenario. Product TCP
+deployment qualification is pending.
 
 The [Step 2 transport baseline](companion-transport-baseline.md) records the
 shared inner-frame contract, USB/TCP serial envelopes and firmware-specific

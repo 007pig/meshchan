@@ -9,6 +9,7 @@ import 'package:meshcore_link/meshcore_link.dart'
         ConnectionTarget,
         DiagnosticKind,
         MeshchanDiagnosticMessage,
+        TcpTarget,
         UsbSerialTarget,
         decodeDiagnosticPayload,
         encodeDiagnosticPayload;
@@ -18,9 +19,19 @@ import 'package:test/test.dart';
 
 import '../../../packages/meshchan_core/test/history/support.dart' as f;
 import 'datagram_cli_test.dart'
-    show args, datagram, incomingPing, ImmediateSignal, replace;
+    show
+        args,
+        datagram,
+        incomingPing,
+        ImmediateSignal,
+        replace,
+        tcpArgs,
+        tcpDatagramHost,
+        tcpDatagramPort;
 import 'session_cli_test.dart' show ControlledSink;
 import 'support/audited_storage.dart';
+
+const _watchdog = Duration(seconds: 10);
 
 void main() {
   late f.Fixture fixture;
@@ -29,7 +40,10 @@ void main() {
   });
   tearDown(() => fixture.close());
 
-  Future<({int code, Map<String, dynamic> json, String err})> execute(
+  Future<
+    ({int code, Map<String, dynamic> json, String err, List<String> lines})
+  >
+  execute(
     List<String> arguments, {
     AuditedStorage? storage,
     f.FakeCompanionTransport? transport,
@@ -56,6 +70,7 @@ void main() {
           ? <String, dynamic>{}
           : jsonDecode(lines.last) as Map<String, dynamic>,
       err: err.toString(),
+      lines: lines,
     );
   }
 
@@ -104,23 +119,35 @@ void main() {
     await s.history.waitForMaintenance();
   }
 
-  for (final (operation, portPath) in [
-    ('send', 'tcp://radio.example:4000'),
-    ('listen', 'radio.example'),
-    ('ping', '2001:db8::7'),
-    ('respond', ' 1A:2B:3C:4D:5E:6F\t '),
-  ]) {
-    final expectedTarget = isA<UsbSerialTarget>().having(
-      (target) => target.portPath,
-      'portPath',
-      portPath,
+  void expectNoEndpoint(String output, String host) {
+    expect(output, isNot(contains(host)));
+    expect(
+      output,
+      isNot(contains(RegExp(r'"(?:connection|host|port|target)"\s*:'))),
     );
+  }
+
+  for (final (operation, portPath, host, useTcp) in [
+    for (final (operation, portPath, host) in [
+      ('send', 'tcp://radio.example:4000', tcpDatagramHost),
+      ('listen', 'radio.example', '192.0.2.25'),
+      ('ping', '2001:db8::7', '2001:db8::25'),
+      ('respond', ' 1A:2B:3C:4D:5E:6F\t ', 'XN--BCHER-KVA'),
+    ])
+      for (final useTcp in [false, true]) (operation, portPath, host, useTcp),
+  ]) {
+    final mode = useTcp ? 'TCP' : 'USB';
+    final expectedTarget = useTcp
+        ? TcpTarget(host: host, port: tcpDatagramPort)
+        : UsbSerialTarget(portPath: portPath);
     final arguments = [
-      ...replace(args(operation), 'port', portPath),
+      ...(useTcp
+          ? tcpArgs(operation, host: host)
+          : replace(args(operation), 'port', portPath)),
       if (operation == 'listen') '--max-entries=1',
     ];
     test(
-      '$operation without record uses resolver and retains legacy final output with zero history rows',
+      '$mode $operation without record uses resolver and retains legacy final output with zero history rows',
       () async {
         final s = await open();
         final t = auto(operation);
@@ -134,17 +161,21 @@ void main() {
           },
         );
         expect(r.code, 0, reason: r.err);
+        expect(r.lines, hasLength(operation == 'listen' ? 2 : 1));
+        final result = r.json;
+        if (useTcp) expectNoEndpoint('${r.lines.join('\n')}${r.err}', host);
         expect(targets, [expectedTarget]);
         expect(s.events.first, 'resolve');
         expect(s.operation, null);
         expect(s.closes, 1);
         expect(s.state, StorageState.closed);
-        expect(r.json.containsKey('recording'), false);
-        expect(r.json.containsKey('storageClose'), false);
-        expect(r.json['cleanup']['state'], 'succeeded');
+        expect(result.containsKey('recording'), false);
+        expect(result.containsKey('storageClose'), false);
+        expect(result['cleanup']['state'], 'succeeded');
         if (operation == 'listen') {
-          expect(r.json['event'], 'end');
-          expect(r.json['result']['matchingDatagrams'], 1);
+          expect((jsonDecode(r.lines.first) as Map)['event'], 'datagram');
+          expect(result['event'], 'end');
+          expect(result['result']['matchingDatagrams'], 1);
         }
         final parsed = datagramParser().parse(arguments.skip(1)).command!;
         final input = DatagramInput(parsed);
@@ -159,7 +190,7 @@ void main() {
       },
     );
     test(
-      '$operation records once, commits required phases, closes, and persists actual version and safe facts',
+      '$mode $operation records once, commits required phases, closes, and persists actual version and safe facts',
       () async {
         final control = f.HistoryControl();
         final s = AuditedStorage(await fixture.open(control: control));
@@ -182,30 +213,52 @@ void main() {
           },
         );
         expect(r.code, 0, reason: r.err);
+        expect(r.lines, hasLength(1));
+        final result = r.json;
+        if (useTcp) expectNoEndpoint('${r.lines.single}${r.err}', host);
         expect(targets, [expectedTarget]);
         expect(s.transportFactories, 1);
         expect(t.openCount, 1);
         expect(t.closeCount, 1);
         expect(s.closes, 1);
-        expect(r.json['recording']['fullySuccessful'], true);
+        expect(result['recording']['fullySuccessful'], true);
         for (final phase in ['registration', 'logical', 'cleanup']) {
-          expect(r.json['recording'][phase]['state'], 'committed');
+          expect(result['recording'][phase]['state'], 'committed');
         }
-        expect(r.json['recording']['cleanup']['finalCleanup'], true);
-        expect(r.json['storageClose']['state'], 'closed');
+        expect(result['recording']['cleanup']['finalCleanup'], true);
+        expect(result['storageClose']['state'], 'closed');
         if (operation == 'listen') {
-          expect(r.json['event'], 'end');
+          expect(result['event'], 'end');
         }
+        final runId = result['recording']['runId'] as String;
         final reopened = await fixture.open();
-        final run = await reopened.history.read(
-          LocalId(r.json['recording']['runId'] as String),
-        );
+        final run = await reopened.history.read(LocalId(runId));
         expect(run.appVersion, '0.1.0-rc.1');
         expect(run.operation.code, operation);
         expect(run.result!.reason, LogicalReason.completed);
         expect(s.events.where((e) => e == 'record'), hasLength(1));
         expect(s.events.contains('maintain'), false);
         expect(s.events.indexOf('wait'), lessThan(s.events.indexOf('close')));
+        await reopened.close();
+        if (useTcp && operation == 'send') {
+          final history = await execute([
+            'history',
+            'show',
+            '--id=$runId',
+            '--json',
+          ]);
+          expect(history.code, 0, reason: history.err);
+          expect(history.json['run']['runId'], runId);
+          expect(history.json['run']['result']['reason'], 'completed');
+          expectNoEndpoint(jsonEncode(history.json), host);
+          final exports = await execute(['history', 'export']);
+          expect(exports.code, 0, reason: exports.err);
+          expect(exports.json['diagnosticSummaryFormatVersion'], 1);
+          final exportedRun = (exports.json['runs'] as List).single as Map;
+          expect(exportedRun['runId'], runId);
+          expect(exportedRun['result']['reason'], 'completed');
+          expectNoEndpoint(jsonEncode(exports.json), host);
+        }
       },
     );
   }
@@ -271,7 +324,7 @@ void main() {
     }
   });
 
-  test('default send preset supplies missing fields and parser defaults remain absent', () async {
+  test('TCP default send preset supplies missing business fields and keeps the explicit target', () async {
     final s = await open();
     await seedProfile(
       s,
@@ -289,7 +342,14 @@ void main() {
     final t = auto('send');
     final targets = <ConnectionTarget>[];
     final r = await execute(
-      ['datagram', 'send', '--port= exact path ', '--payload-hex=', '--json'],
+      [
+        'datagram',
+        'send',
+        '--tcp-host=$tcpDatagramHost',
+        '--tcp-port=$tcpDatagramPort',
+        '--payload-hex=',
+        '--json',
+      ],
       storage: s,
       createTransport: (target) {
         targets.add(target);
@@ -297,7 +357,8 @@ void main() {
       },
     );
     expect(r.code, 0, reason: r.err);
-    expect(targets, [UsbSerialTarget(portPath: ' exact path ')]);
+    expect(targets, [TcpTarget(host: tcpDatagramHost, port: tcpDatagramPort)]);
+    expect(s.effective!.profileId, isNotNull);
     final p = s.effective!.parameters as SendProfileParameters;
     expect(p.budgets.requestTimeoutSeconds, 9);
     expect(p.budgets.initializationTimeoutSeconds, 18);
@@ -310,11 +371,12 @@ void main() {
     expect(t.sent.last, [0x3e, 0, 0, 123, 0]);
   });
 
-  test('explicit values including zero, empty route path and content override selected profile independently', () async {
+  test('explicit TCP target and business overrides take precedence over the selected profile', () async {
     final s = await open();
     final profile = await s.profiles.save(
       ProfileContent(
         name: 'p',
+        portHint: 'hint.example:1234',
         parameters: SendProfileParameters(
           budgets: const ProfileBudgets(
             taskTimeoutSeconds: 3,
@@ -327,12 +389,14 @@ void main() {
       ),
     );
     final t = auto('send');
+    final targets = <ConnectionTarget>[];
     final r = await execute(
       [
         'datagram',
         'send',
         '--profile=${profile.id.value}',
-        '--port=exact',
+        '--tcp-host=$tcpDatagramHost',
+        '--tcp-port=$tcpDatagramPort',
         '--send-channel=0',
         '--route-descriptor=0',
         '--path-hex=',
@@ -341,9 +405,14 @@ void main() {
         '--json',
       ],
       storage: s,
-      transport: t,
+      createTransport: (target) {
+        targets.add(target);
+        return t;
+      },
     );
     expect(r.code, 0, reason: r.err);
+    expect(targets, [TcpTarget(host: tcpDatagramHost, port: tcpDatagramPort)]);
+    expect(s.effective!.profileId, profile.id);
     final p = s.effective!.parameters as SendProfileParameters;
     expect(p.sendChannelIndex, 0);
     expect(p.route.path, isEmpty);
@@ -425,8 +494,15 @@ void main() {
     }
   });
 
-  test('merged capacity and inherited path are validated before factory; hint never authorizes a port', () async {
-    for (final mode in ['path', 'capacity', 'port', 'mismatch', 'missing']) {
+  test('merged capacity and inherited path are validated before factory; a hint never supplies a target', () async {
+    for (final mode in [
+      'path',
+      'capacity',
+      'none',
+      'partial',
+      'mismatch',
+      'missing',
+    ]) {
       final s = await open();
       final profile = await s.profiles.save(
         ProfileContent(
@@ -447,7 +523,9 @@ void main() {
         [
           'datagram',
           mode == 'mismatch' ? 'listen' : 'send',
-          if (mode != 'port') '--port=x',
+          if (mode != 'none') '--tcp-host=$tcpDatagramHost',
+          if (mode != 'none' && mode != 'partial')
+            '--tcp-port=$tcpDatagramPort',
           '--json',
           if (mode != 'mismatch')
             '--payload-hex=${mode == 'capacity' ? '00' * 172 : ''}',
@@ -464,7 +542,7 @@ void main() {
       expect(targets, isEmpty);
       expect(t.openCount, 0);
       expect(t.sent, isEmpty);
-      if (mode == 'port') {
+      if (mode == 'none' || mode == 'partial') {
         expect(s.events, isEmpty);
         await s.close();
       } else {
@@ -474,7 +552,7 @@ void main() {
     }
   });
 
-  test('registration fault starts neither transport nor subscription plan and reports notAttempted saves', () async {
+  test('TCP registration fault starts neither transport nor subscription plan and reports notAttempted saves', () async {
     final control = f.HistoryControl();
     final inner = await fixture.open(control: control);
     final s = AuditedStorage(inner);
@@ -492,7 +570,7 @@ void main() {
     );
     final out = StringBuffer(), err = StringBuffer();
     final code = await runCli(
-      ['--data-dir', fixture.directory.path, ...args('send'), '--record'],
+      ['--data-dir', fixture.directory.path, ...tcpArgs('send'), '--record'],
       output: out,
       error: err,
       openStorage: (_) async => s,
@@ -501,7 +579,7 @@ void main() {
         throw StateError('unexpected');
       },
       stopRequests: stream.stream,
-    );
+    ).timeout(_watchdog);
     expect(code, 74);
     expect(device, 0);
     expect(s.planFactories, 0);
@@ -522,7 +600,7 @@ void main() {
 
   for (final phase in ['logical', 'cleanup']) {
     test(
-      '$phase commit fault preserves actual success facts, cleanup and one send',
+      'TCP $phase commit fault preserves actual success facts, cleanup and one send',
       () async {
         final control = f.HistoryControl();
         final s = AuditedStorage(await fixture.open(control: control));
@@ -543,7 +621,7 @@ void main() {
           };
         }
         final r = await execute(
-          [...args('send'), '--record'],
+          [...tcpArgs('send'), '--record'],
           storage: s,
           transport: t,
         );
@@ -558,7 +636,7 @@ void main() {
     );
   }
 
-  test('logical result is observable before native cleanup and storage remains busy until real release', () async {
+  test('TCP logical result is observable before native cleanup and storage remains busy until real release', () async {
     final s = await open();
     final t = auto('send');
     final release = Completer<void>();
@@ -567,7 +645,7 @@ void main() {
     var ended = false;
     final pending =
         execute(
-          [...args('send'), '--record'],
+          [...tcpArgs('send'), '--record'],
           storage: s,
           transport: t,
           output: out,
@@ -576,18 +654,27 @@ void main() {
           ended = true;
           return r;
         });
-    await f.until(() => s.operation != null);
-    await s.operation!.logicalSaved;
-    expect('$err', contains('"reason":"completed"'));
-    expect('$out', isEmpty);
-    expect(ended, false);
-    await expectLater(
-      CoreStorage.open(dataDirectory: fixture.directory),
-      throwsA(f.coreError(CoreErrorCode.dataDirectoryBusy)),
-    );
-    release.complete();
-    expect((await pending).code, 0);
+    try {
+      await f.until(() => s.operation != null);
+      await s.operation!.logicalSaved.timeout(_watchdog);
+      await f.until(() => t.closeCount == 1);
+      expect('$err', contains('"reason":"completed"'));
+      expect('$out', isEmpty);
+      expect(ended, false);
+      expect(s.closes, 0);
+      await expectLater(
+        fixture.open().timeout(_watchdog),
+        throwsA(f.coreError(CoreErrorCode.dataDirectoryBusy)),
+      );
+    } finally {
+      release.complete();
+      await pending.timeout(_watchdog);
+    }
+    expect((await pending).code, 0, reason: '$err');
+    expect(const LineSplitter().convert('$out'), hasLength(1));
     expect(s.state, StorageState.closed);
+    final reopened = await fixture.open().timeout(_watchdog);
+    expect(await fixture.count(reopened), 1);
   });
 
   for (final signal in CliStopRequest.values) {
@@ -665,17 +752,18 @@ void main() {
     await source.close();
   });
 
-  test('logical success with actual cleanup failure is independent from saves and returns 69', () async {
+  test('TCP logical success with actual cleanup failure is independent from saves and returns 69', () async {
     final s = await open();
     final t = auto('ping')
       ..closing = () async => throw StateError('SECRET_CLOSE');
     final r = await execute(
-      [...args('ping'), '--record'],
+      [...tcpArgs('ping'), '--record'],
       storage: s,
       transport: t,
     );
     expect(r.code, 69, reason: r.err);
     expect(r.json['result']['roundTripSucceeded'], true);
+    expect(r.json['result']['send']['deviceAcceptanceConfirmed'], true);
     expect(r.json['cleanup']['core']['state'], 'failed');
     expect(r.json['recording']['cleanup']['state'], 'committed');
     expect(r.err, isNot(contains('SECRET_CLOSE')));
@@ -745,7 +833,7 @@ void main() {
     );
   }
 
-  test('signal during prepared commit is latched before any transport or plan factory', () async {
+  test('signal during TCP registration commit leaves saved cancellation before any device admission', () async {
     final control = f.HistoryControl();
     final s = AuditedStorage(await fixture.open(control: control));
     final entered = Completer<void>(), release = Completer<void>();
@@ -758,30 +846,51 @@ void main() {
     final source = StreamController<CliStopRequest>(sync: true);
     final t = auto('send');
     var factories = 0;
+    final out = StringBuffer();
     final pending = execute(
-      [...args('send'), '--record'],
+      [...tcpArgs('send'), '--record'],
       storage: s,
+      output: out,
       createTransport: (_) {
         factories++;
         return t;
       },
       stops: source.stream,
     );
-    await entered.future;
-    source.add(CliStopRequest.sigterm);
-    expect(factories, 0);
-    expect(t.openCount, 0);
-    release.complete();
-    final r = await pending;
-    expect(r.code, 143);
-    expect(r.json['result']['reason'], 'canceled');
-    expect(r.json['recording']['registration']['state'], 'committed');
-    expect(factories, 0);
-    expect(s.transportFactories, 0);
-    expect(s.planFactories, 0);
-    expect(s.closes, 1);
-    expect(s.state, StorageState.closed);
-    await source.close();
+    try {
+      await entered.future.timeout(_watchdog);
+      source.add(CliStopRequest.sigterm);
+      expect(factories, 0);
+      expect(t.openCount, 0);
+      expect(out.toString(), isEmpty);
+      release.complete();
+      final r = await pending.timeout(_watchdog);
+      expect(r.code, 143);
+      final result = jsonDecode(out.toString());
+      expect(result['result']['reason'], 'canceled');
+      expect(result['result']['send'], isNull);
+      expect(result['cleanup']['core']['state'], CleanupState.notRequired.code);
+      for (final phase in ['registration', 'logical', 'cleanup']) {
+        expect(result['recording'][phase]['state'], 'committed');
+      }
+      expect(factories, 0);
+      expect(s.transportFactories, 0);
+      expect(s.planFactories, 0);
+      expect(s.closes, 1);
+      expect(s.state, StorageState.closed);
+      expect(t.sent, isEmpty);
+      final reopened = await fixture.open().timeout(_watchdog);
+      final saved = (await reopened.history.query()).items.single;
+      expect(saved.runId.value, result['recording']['runId']);
+      expect(saved.result!.reason, LogicalReason.canceled);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      try {
+        await pending.timeout(_watchdog);
+      } finally {
+        await source.close().timeout(_watchdog);
+      }
+    }
   });
 
   test('invocation signal cancellation failure does not rewrite successful core cleanup', () async {

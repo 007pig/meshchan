@@ -267,8 +267,9 @@ current support claim.
 
 ## BLE backends for the macOS App
 
-The following is an order for feasibility checks. Production dependency and
-execution location decisions follow Steps 3 and 4.
+Step 2 defined the following order for feasibility checks. Step 4 later adopted
+the [execution location](#step-4-result). Production dependency selection
+belongs to 2C.
 
 ### Reviewed release sets
 
@@ -434,13 +435,14 @@ under this mechanism. The current worker bootstrap has no plugin messenger
 handoff. The guide is rolling documentation and identified Flutter 3.50 when
 reviewed on November 24, 2026.
 
-The working hypothesis is that the Flutter host owns the plugin, native event
-subscriptions and local BLE connection lifecycle. A sendable boundary would
-carry owned complete frames, state changes and operation results to the
-existing worker. The worker would continue to own `MeshCoreSession`, its sole
-inbox lease, the device gate, storage and recording. Steps 3 and 4 must show
-that this layout preserves the following contracts before choosing an execution
-location.
+Step 2's working hypothesis was that the Flutter host would own the plugin,
+native event subscriptions, and local BLE connection lifecycle. A sendable
+boundary would carry owned complete frames, state changes, and operation
+results to the existing worker. The worker would own `MeshCoreSession`, its sole
+inbox lease, the device gate, storage and recording. Step 2 defined the
+following checks for Steps 3 and 4 before selecting the execution location.
+The [Step 4 result](#step-4-result) records the adopted split and its evidence
+limits.
 
 - Preserve frame boundaries and delivery order within a connection, including
   when a response notification arrives before a GATT write result. Correlate
@@ -551,12 +553,12 @@ These are adjustable planning values.
 | Exercise one occupied gate, cancel or deadline, then delayed write/notification/disconnect. Use synthetic control for timing that is unsafe or unreliable to force on hardware. | Check single admission, one logical settlement, no stale effects on the first outcome or next task, and no implicit retry or reconnect. | Stop if stale state reaches a new operation, a duplicate command is dispatched, or a missed callback leaves ownership unclear. |
 | Correlate task outcome, native disconnect, observer/notification disposal, actual transport close, storage release, worker release/ack and observed exit. Inject withheld release or worker loss in a fixture. | Separate every fact. The gate and normal Quit remain held when release is unknown. After confirmed release, an explicit new attempt is admissible. | Stop with isolated ownership if any required proof is missing. Do not report normal success from a canceled Future or from worker exit alone. |
 
-Choose an execution location only when the real and synthetic evidence together
-shows ordered event delivery, generation isolation, compatible admission and
-deadline semantics, and release proof. Record failure attribution before
-considering the [conditional fallback](#verification-order). This feasibility
-work leaves the full channel RF, production TCP/BLE, saved targets, recovery
-and combined real-device matrix to their respective phases.
+The Step 2 decision criteria combined real and synthetic evidence for ordered
+event delivery, generation isolation, compatible admission and deadline
+semantics, and release proof. The plan called for failure attribution before
+considering the [conditional fallback](#verification-order). The feasibility
+scope deferred full channel RF, production TCP/BLE, saved targets, recovery,
+and the combined real-device matrix to their respective phases.
 
 ### Step 4 result
 
@@ -571,4 +573,5 @@ paired target. The final review-fix build passed software checks and guest
 Quit and reopen with the fake backend. The hardware receipt and final
 software evidence belong to their respective executable hashes.
 [Case A receipt](../validation/phase-2a4-ble-worker.md#case-a-receipt-and-release) ·
+[Execution location decision](../validation/phase-2a4-ble-worker.md#execution-location-decision) ·
 [Final build checks](../validation/phase-2a4-ble-worker.md#pre-pr-validation)

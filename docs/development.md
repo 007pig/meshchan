@@ -7,6 +7,15 @@ validation for the final changes before opening a PR. In a full repository
 checkout, use the [testing guide](testing.md#review-fixes-and-pre-pr-validation)
 for test selection and reporting.
 
+## Companion connection development
+
+The [Phase 2A delivery](releases/phase-2a-delivery.md) indexes the migrated USB
+entry points, their evidence, and the handoff to production TCP in 2B. Use the
+[Companion architecture](architecture/companion-connections.md) for target,
+factory, session, and host responsibilities, the [transport baseline](architecture/companion-transport-baseline.md)
+for protocol and backend qualification, and the [Step 9 validation record](validation/phase-2a9-integration-regression.md)
+for exact integration inputs and results.
+
 ## Release tooling
 
 For new candidates, use [`tool/build_release.py`](../tool/build_release.py) to

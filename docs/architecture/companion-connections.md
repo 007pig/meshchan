@@ -5,10 +5,14 @@
 Phase 2 aims to unify access to Companion devices over USB, TCP, and BLE.
 Phase 2A establishes technical feasibility, the connection target model, and
 the adapter boundary, then migrates the existing USB entry points internally.
-Step 1 established the source review and documentation baseline. Step 5 added
-the pure Dart target model, and Step 6 added a typed factory for the existing
-USB transport. Step 7 uses both in the CLI. Production TCP belongs to 2B,
-production BLE to 2C, and saved connections and database migration to 2D.
+Steps 1 and 2 established the source, protocol, and backend baselines. Steps 3
+and 4 provided limited BLE feasibility evidence and established the root/worker
+ownership split for later design. Steps 5 and 6 added pure Dart targets and a
+synchronous factory for the existing USB transport. Steps 7 and 8 migrated
+the CLI and App entry points. Step 9 recorded integration evidence, and the
+[Step 10 delivery](../releases/phase-2a-delivery.md) closes the 2A source and
+architecture scope. Production TCP is next in 2B, production BLE belongs to
+2C, and saved connections and database migration belong to 2D.
 
 The baseline is macOS arm64, an explicitly selected device per operation, and
 finite device checks and diagnostic tasks. CLI watch is a session observer
@@ -30,6 +34,9 @@ decision in the applicable later step.
 | Step 5 changes | The public link API adds typed USB serial, TCP, and BLE target values. [Step 5 validation record](../validation/phase-2a5-connection-targets.md) |
 | Step 6 changes | The public link API adds synchronous transport creation from a typed target. The default factory supplies the existing USB wrapper and rejects TCP and BLE at creation. [Step 6 validation record](../validation/phase-2a6-transport-factory.md) |
 | Step 7 changes | Companion commands parse the invocation's explicit USB path into a typed target and pass it to the public factory after admission. [Step 7 validation record](../validation/phase-2a7-cli-connection-targets.md) |
+| Step 8 changes | App Check and Diagnostic freeze the explicit USB selection in typed Start requests and use independent worker-local factories. [Step 8 validation record](../validation/phase-2a8-app-connection-targets.md) |
+| Step 9 changes | The integration record maps prior checks to their inputs and identifies the new local CLI builds, App signature and identity checks, and App worker/CLI AOT handoff. [Step 9 validation record](../validation/phase-2a9-integration-regression.md) |
+| Step 10 changes | The delivery record brings together the current source scope, evidence and limits, and the work assigned to 2B through 2F. [2A delivery record](../releases/phase-2a-delivery.md) |
 | Planned changes and open questions | The [proposed responsibilities](#responsibilities-and-future-seams), [compatibility inventory](#compatibility-inventory), and [handoffs](#phase-and-step-handoffs) identify the future work and the evidence it still needs. |
 
 ## Current call paths
@@ -133,7 +140,7 @@ handling confined to the USB adapter.
 
 | Concept | Responsibility | Status |
 | --- | --- | --- |
-| Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI passes a `UsbSerialTarget` from `meshcore_link`. App requests still carry the selected USB path as a string. |
+| Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI passes a `UsbSerialTarget` from `meshcore_link`. App Check and Diagnostic Start requests carry `ConnectionTarget` values, and their worker admission accepts USB only. |
 | Transport factory | Create a fresh unopened transport for an explicit target using the host's policy. | The default `meshcore_link` factory supports USB. [Factory contract](#step-6-factory-handoff) |
 | Transport | Own one local connection's lifecycle and exchange complete Companion frames. | Existing `CompanionTransport` boundary. |
 | Session | Own Companion initialization, command association, deadlines, and inbox access. | Existing `MeshCoreSession` boundary. |
@@ -237,9 +244,10 @@ continue to use their existing allowlists.
 The resolver supplies parameters, and the invocation supplies the explicit
 selection. Saved selection configuration and its schema belong to 2D.
 The product CLI accepts USB paths through `--port` and constructs the typed
-value during parsing. The App still carries USB path strings through its
-requests and worker. Product TCP and BLE adapters belong to 2B and 2C,
-respectively.
+value during parsing. The App constructs a typed target from the selected USB
+path at Start and passes it through the controller and request to the worker.
+UI selection and local display continue to use path strings. Product TCP and
+BLE adapters belong to 2B and 2C, respectively.
 
 ### Step 6 factory handoff
 
@@ -377,7 +385,7 @@ place. A server-deferred send can outlive client close.
 | USB A on macOS arm64 | Heltec V4.3 OLED, reported firmware `v1.18.0-81dbae5`, protocol code `14`. Build 10 covered Check, recorded RF with the peer, Cancel, Quit, and closed History. [Build 10 host record](../validation/phase-1e12-publication.md#same-image-host-hardware-verification) | Confirm current availability and select representative additional USB targets if needed. |
 | Controlled openHop B, direct TCP | Historically selected port `5050`. Build 5 and Build 10 recorded finite Direct RF with the selected peer. Earlier reported installation versions were Repeater `1.1.5.dev231` and Core `1.1.4.dev9`. Reviewed upstream source pins are separate. [Deployment observations](../openhop-acceptance.md#observed-deployment-differences) · [Build 5 matrix](../validation/phase-1d11-rf-matrix-completion.md#actual-host-matrix) · [Build 10 host record](../validation/phase-1e12-publication.md#same-image-host-hardware-verification) | Confirm B's current deployment version and state, physical modem identity and firmware, and compatibility targets beyond this deployment. |
 | Controlled openHop B, binary WebSocket | Historical bounded initialization and a later passive-window failure preceded a separately selected TCP run. A virtual Companion has one client slot and a shared inbox. [Development acceptance](../openhop-acceptance.md) · [November 15 follow-up](../validation/phase-1d8-hardware-2026-11-15.md#explicit-tcp-continuation-and-real-rf) | Confirm current deployment and transport behavior separately from direct TCP. |
-| BLE candidate | Product device access is USB-only. BLE feasibility remains open. [App device baseline](../../apps/meshchan_app/README.md#explicit-finite-device-checks-1d6) | Identify hardware and firmware, then verify macOS permissions, explicit selection, GATT services and characteristics, frame boundaries, notification/write semantics, errors, disconnect and actual release, and isolate compatibility. |
+| BLE candidate | The private probe demonstrated paired query/start and release on the selected Heltec V4.3 and worker cooperation in the earlier real Case A. Product device access is USB-only. [Step 3 ledger](../validation/phase-2a3-ble-host.md#real-ble-scenario-ledger) · [Step 4 ledger](../validation/phase-2a4-ble-worker.md#real-ble-scenarios) | Qualify production permissions and backend integration, real same-process follow-on and disconnect/cancel cases, maximum write and complete notification sizes, and additional hardware and firmware. |
 
 The App and shipped CLI have no TCP/BLE connection entry or saved target
 configuration. The openHop evidence applies to the recorded peer, mode, and
@@ -385,13 +393,16 @@ scenario. Support for other TCP Companion implementations awaits validation.
 
 The [Step 2 transport baseline](companion-transport-baseline.md) records the
 shared inner-frame contract, USB/TCP serial envelopes and firmware-specific
-BLE characteristic boundaries. It places `bluetooth_low_energy` 6.2.1 first
-for the minimal macOS host and leaves plugin execution location open for
-worker cooperation tests. The first host attempt on a Heltec V4.3 timed out
+BLE characteristic boundaries. Step 2 prioritized `bluetooth_low_energy`
+6.2.1 for the minimal macOS host and deferred plugin placement to worker
+cooperation tests. The first host attempt on a Heltec V4.3 timed out
 on the query and confirmed release. The [separately authorized paired
 retest](../validation/phase-2a3-ble-host.md#paired-host-retest) completed both
 commands, verified native notifications and expected lengths, and confirmed
-release on the same target.
+release on the same target. [Step 4 adopted the root/worker split](../validation/phase-2a4-ble-worker.md#execution-location-decision)
+for subsequent design, with native BLE ownership on the root isolate and a
+proxy and session on the worker. The production bridge and broader physical
+coverage remain follow-up work.
 
 ## Phase and step handoffs
 
@@ -415,4 +426,4 @@ release on the same target.
 | 7 | Completed | The [CLI session and datagram entry points](#step-7-cli-handoff) pass exact USB targets to the typed factory. [Validation record](../validation/phase-2a7-cli-connection-targets.md) |
 | 8 | Completed | [App Check and Diagnostic requests and worker factories](#step-8-app-handoff) use typed targets. [Validation record](../validation/phase-2a8-app-connection-targets.md) |
 | 9 | Completed | The [integration regression record](../validation/phase-2a9-integration-regression.md) covers the migrated entry points, workspace tests, local builds and runtime, App worker and CLI AOT handoff, and private BLE probe software. |
-| 10 | Planned | Record 2A delivery and hand off later-phase work. |
+| 10 | Completed within the documented source and architecture scope | The [2A delivery record](../releases/phase-2a-delivery.md) summarizes the evidence, limits, and [2B–2F handoff](../releases/phase-2a-delivery.md#handoff-to-2b-through-2f). |

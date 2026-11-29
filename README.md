@@ -13,6 +13,14 @@ and license materials. [Engineering guide](https://github.com/007pig/meshchan/re
 The privacy audit, independent Safari first install, and installed App and
 CLI replacement runtime passed. [1E.12 publication and validation](docs/releases/phase-1e12-publication.md)
 
+**Current source.** Phase 2A delivers typed Companion targets, a USB transport
+factory, and internal USB migration in the App and CLI. The BLE probe informed
+the future App design, and production TCP is next in 2B. The source still uses
+the Build 10 version numbers. The downloadable Build 10 was built from the
+frozen product commit and predates the 2A changes.
+[2A delivery](docs/releases/phase-2a-delivery.md) ·
+[Companion architecture](docs/architecture/companion-connections.md)
+
 The [Build 9 user guide](docs/releases/rc1-engineering-guide.md),
 [release notes](docs/releases/rc1-engineering-release-notes.md), and
 [source and license index](docs/releases/rc1-engineering-source-materials.md)

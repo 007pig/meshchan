@@ -10,19 +10,19 @@ import '../tool/device_fixture.dart';
 Future<void> turn() => Future<void>.delayed(Duration.zero);
 void main() {
   test('fresh real sessions publish info before actual close; only initialization pair', () async {
-    const portPath = ' exact\tpath ';
-    for (var n = 1; n <= 2; n++) {
+    for (final input in [
+      UsbSerialTarget(portPath: ' exact\tpath '),
+      TcpTarget(host: 'Relay.Example.', port: 5000),
+    ]) {
       final release = Completer<void>();
       final transport = DeviceFixtureTransport(closeBarrier: release);
       final seen = <DeviceCheckSnapshot>[];
       final check = FiniteDeviceCheck(
-        n,
-        UsbSerialTarget(portPath: portPath),
+        1,
+        input,
         const DeviceCheckOptions(),
         createTransport: (target) {
-          expect(target, isA<UsbSerialTarget>());
-          expect(target.kind, CompanionTransportKind.usbSerial);
-          expect((target as UsbSerialTarget).portPath, portPath);
+          expect(target, same(input));
           return transport;
         },
         publish: seen.add,
@@ -31,8 +31,8 @@ void main() {
       await transport.closing.future;
       expect(check.snapshot.info, isNotNull);
       final info = check.snapshot.info!;
-      expect(info.port, portPath);
-      expect(check.snapshot.port, portPath);
+      expect(info.target, input);
+      expect(check.snapshot.target, input);
       expect(info.observedAt.isUtc, true);
       expect(info.protocolVersion, 14);
       expect(info.appTargetVersion, 3);
@@ -72,7 +72,7 @@ void main() {
       var constructed = 0;
       final check = FiniteDeviceCheck(
         1,
-        UsbSerialTarget(portPath: 'A'),
+        TcpTarget(host: 'Relay.Example.', port: 5000),
         DeviceCheckOptions(startupMilliseconds: stage == 'startup' ? 5000 : 0),
         createTransport: (_) {
           constructed++;
@@ -127,15 +127,16 @@ void main() {
     },
   );
   test('successful information survives close failure', () async {
+    final target = TcpTarget(host: 'Relay.Example.', port: 5000);
     final check = FiniteDeviceCheck(
       1,
-      UsbSerialTarget(portPath: 'A'),
+      target,
       const DeviceCheckOptions(),
       createTransport: (_) => DeviceFixtureTransport(failClose: true),
       publish: (_) {},
     );
     await check.run();
-    expect(check.snapshot.info, isNotNull);
+    expect(check.snapshot.info?.target, target);
     expect(check.snapshot.failure, null);
     expect(check.snapshot.cleanupFailure!.kind, 'cleanup');
     expect(check.snapshot.sessionCleanup, DeviceCleanup.failed);
@@ -182,7 +183,7 @@ void main() {
       final observerEntered = Completer<void>(), release = Completer<void>();
       final check = FiniteDeviceCheck(
         1,
-        UsbSerialTarget(portPath: 'A'),
+        TcpTarget(host: 'Relay.Example.', port: 5000),
         const DeviceCheckOptions(),
         createTransport: (_) => DeviceFixtureTransport(),
         cancelObserver: (s) async {

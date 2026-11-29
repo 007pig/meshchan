@@ -182,7 +182,8 @@ Future<void> runDeviceScenario(
   require(runtime.snapshot.deviceCheck!.released, 'device released');
   if (!delayedAck) {
     require(
-      runtime.snapshot.lastDeviceInfo?.port == ' fixture A ',
+      runtime.snapshot.lastDeviceInfo?.target ==
+          UsbSerialTarget(portPath: ' fixture A '),
       'historical source',
     );
   }

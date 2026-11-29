@@ -47,7 +47,7 @@ final class DeviceFailure {
 
 /// Historical display data only. Deliberately excludes the public key.
 final class DeviceInformation {
-  DeviceInformation(MeshCoreSessionInfo info, this.port, this.observedAt)
+  DeviceInformation(MeshCoreSessionInfo info, this.target, this.observedAt)
     : nodeName = info.selfInfo.nodeName,
       hardwareModel = info.deviceInfo.hardwareModel,
       firmwareVersion = info.deviceInfo.firmwareVersion,
@@ -65,11 +65,8 @@ final class DeviceInformation {
       radioBandwidthHz = info.selfInfo.radioBandwidthHz,
       radioSpreadingFactor = info.selfInfo.radioSpreadingFactor,
       radioCodingRate = info.selfInfo.radioCodingRate;
-  final String port,
-      nodeName,
-      hardwareModel,
-      firmwareVersion,
-      firmwareBuildDate;
+  final ConnectionTarget target;
+  final String nodeName, hardwareModel, firmwareVersion, firmwareBuildDate;
   final DateTime observedAt;
   final int protocolVersion,
       appTargetVersion,
@@ -89,7 +86,7 @@ final class DeviceInformation {
 final class DeviceCheckSnapshot {
   const DeviceCheckSnapshot({
     required this.id,
-    required this.port,
+    required this.target,
     required this.options,
     this.state = MeshCoreSessionState.idle,
     this.cancelApplied = false,
@@ -102,7 +99,7 @@ final class DeviceCheckSnapshot {
     this.settled = false,
   });
   final int id;
-  final String port;
+  final ConnectionTarget target;
   final DeviceCheckOptions options;
   final MeshCoreSessionState state;
   final bool cancelApplied, settled;

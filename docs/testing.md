@@ -529,6 +529,36 @@ ownership, shared inbox behavior on the deployment, and RF remain part of
 the [first deployment qualification](validation/phase-2b1-tcp-contract.md#first-deployment-qualification).
 [2B.3 validation commands and results](validation/phase-2b3-cli-tcp.md)
 
+## macOS App TCP (2B.4)
+
+Run the App tests with the installed Flutter SDK and no hardware. The focused
+Device, Diagnostics, desktop, worker admission, and Quit tests use controlled
+fixtures to cover attempt identity, IME, and the shared gate. Run the new
+production-factory process check from the root with a new evidence directory:
+
+```sh
+/opt/homebrew/bin/python3 apps/meshchan_app/tool/check_tcp_process.py \
+  --dart /opt/homebrew/share/flutter/bin/cache/dart-sdk/bin/dart \
+  --evidence-root "$(mktemp -d)/app-tcp"
+```
+
+The process starts the App's production worker and uses both default TCP
+factories, owned loopback peers, and a separate SQLite directory. It observes
+Check, bounded Ping and Responder, delayed acceptance, safe initialization
+failure, and normal release. It verifies recorded History and safe export
+from an independent process after shutdown. The process check and the
+injected USB and fault harnesses cover different boundaries.
+
+Verify a complete signed Release App in the configured VM. Use normal Device
+and Diagnostics controls and a guest loopback service, inspect the actual
+bundle signature and effective entitlements, and keep separate proof of
+client EOF, Quit receipt, and database reopen. Record Pinyin, dirty-draft
+decisions, and any blocked GUI steps in the
+[2B.4 evidence](validation/phase-2b4-app-tcp.md). The controlled endpoint
+exercises local behavior. The
+[deployment ledger](validation/phase-2b1-tcp-contract.md#first-deployment-qualification)
+tracks real openHop, shared inbox, response ownership, and RF separately.
+
 ## Shared smoke contract and CI
 
 `python3 tool/smoke_cli.py --help` describes the four required paths. Paths are
@@ -1496,7 +1526,7 @@ actual current counts, limitations and toolchain receipts.
 A bridge regression withholds both the occupied snapshot and Start ACK, rejects
 repeated Starts locally, and verifies the earlier pending latch and responsive
 control channel. Model regressions preserve an unknown Start's host identity and
-frozen request while keeping any retained prior result's port association intact.
+frozen request while keeping any retained prior result's target association intact.
 
 Extend VM product `scenario.py preedit/defer/commit diagnostic` for actual Pinyin
 in PING content; each commit still requires separate original-image/focus review.

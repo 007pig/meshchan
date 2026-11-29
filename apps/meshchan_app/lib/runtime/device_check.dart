@@ -33,7 +33,7 @@ final class FiniteDeviceCheck {
     StreamSubscription<MeshCoreSessionEvent> subscription,
   ) => subscription.cancel();
   final int id;
-  final UsbSerialTarget target;
+  final ConnectionTarget target;
   final DeviceCheckOptions options;
   final CompanionTransportFactory createTransport;
   final MeshCoreSession Function(CompanionTransport, DeviceCheckOptions)
@@ -51,7 +51,7 @@ final class FiniteDeviceCheck {
   DeviceInformation? _info;
   DeviceCheckSnapshot get snapshot => DeviceCheckSnapshot(
     id: id,
-    port: target.portPath,
+    target: target,
     options: options,
     state: _state,
     cancelApplied: _cancel,
@@ -117,11 +117,7 @@ final class FiniteDeviceCheck {
       if (_cancel) return;
       try {
         final info = await session.connect();
-        _info = DeviceInformation(
-          info,
-          target.portPath,
-          DateTime.now().toUtc(),
-        );
+        _info = DeviceInformation(info, target, DateTime.now().toUtc());
         _state = session.state;
         _emit(); // Information is visible even if close never settles.
       } catch (e) {

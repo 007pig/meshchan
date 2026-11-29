@@ -57,7 +57,7 @@ final class _WorkerPeer {
             case SnapshotEvent(
               snapshot: RuntimeSnapshot(deviceCheck: final check?),
             )
-            when check.info != null && _active?.token == check.port) {
+            when check.info != null && _active?.checkId == check.id) {
           _active!._initializedMicros ??= Timeline.now;
         }
         if (event is ReleaseReport) {
@@ -110,7 +110,11 @@ final class _WorkerPeer {
         _active?.released == false) {
       throw const _SafeBridgeError(WorkerBridgeFailure.protocol);
     }
-    return _active = _Proxy(this, target.portPath);
+    return _active = _Proxy(
+      this,
+      target.portPath,
+      _dispatcher.snapshot.deviceCheck!.id,
+    );
   }
 
   void _receive(Object? message) {
@@ -204,7 +208,7 @@ final class _ProxyRequest {
 
 /// One CompanionTransport instance for one actual worker session.
 final class _Proxy implements CompanionTransport {
-  _Proxy(this.peer, this.token) {
+  _Proxy(this.peer, this.token, this.checkId) {
     _frames = StreamController<Uint8List>(
       sync: true,
       onPause: () => peer.failProtocol(this),
@@ -213,6 +217,7 @@ final class _Proxy implements CompanionTransport {
 
   final _WorkerPeer peer;
   final String token;
+  final int checkId;
   late final StreamController<Uint8List> _frames;
   _ProxyRequest? _work, _closeRequest;
   Future<void>? _closing;

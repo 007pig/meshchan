@@ -14,7 +14,7 @@ the CLI and App entry points. Step 9 recorded integration evidence, and the
 architecture scope. Phase 2B.1 defines the production TCP contract and first
 deployment acceptance. Phase 2B.2 delivers the shared Link TCP adapter and
 factory branch. Phase 2B.3 adds explicit TCP selection to the product CLI.
-The App currently accepts USB targets.
+Phase 2B.4 adds it to macOS App Check and recorded diagnostics.
 Production BLE belongs to 2C, and saved connections and database migration
 belong to 2D. [TCP transport specification](../protocol/tcp-transport.md)
 
@@ -75,8 +75,8 @@ retain their own evidence under the existing exit precedence.
 ### macOS App
 
 `RuntimeController` sends `ConnectionTarget` values in Start requests to a
-long-lived worker isolate. The App constructs a `UsbSerialTarget` from the
-current explicit selection for each Start. The worker uses one `DeviceGate`
+long-lived worker isolate. The App captures a `UsbSerialTarget` or `TcpTarget`
+from the current explicit selection for each Start. The worker uses one `DeviceGate`
 for Refresh, Check, and recorded diagnostics, with separate
 `CompanionTransportFactory` injection points for Check and diagnostics.
 [Controller](../../apps/meshchan_app/lib/runtime/controller.dart) ·
@@ -86,9 +86,9 @@ for Refresh, Check, and recorded diagnostics, with separate
 | Entry | Current path and responsibilities |
 | --- | --- |
 | Offline startup | The worker opens one `CoreStorage` handle and serves offline Drafts, Profiles, Settings, and History. Enumeration and port open occur on explicit device actions. [Worker](../../apps/meshchan_app/lib/runtime/worker.dart) · [App startup and shutdown](../../apps/meshchan_app/README.md#runtime-startup-and-shutdown-1d3) |
-| Device Refresh and selection | `DeviceModel.refresh` → `refreshDevicePorts` → `RefreshDevicePorts`. The worker briefly holds the gate while listing port metadata. `DeviceModel.select` accepts an observed exact path. Failed refresh makes the prior list stale, and successful refresh clears a selection when the port is absent. [Device model](../../apps/meshchan_app/lib/device/model.dart) |
-| Device Check | `DeviceModel.check` → `startDeviceCheck(target, options)` → `StartDeviceCheck` → worker admission and lease → `FiniteDeviceCheck.run` → a fresh USB transport and `MeshCoreSession`. Check can publish timestamped device information while session and observer cleanup are pending. It does no inbox reads, RF sends, or run recording. [Check runner](../../apps/meshchan_app/lib/runtime/device_check.dart) · [Check projections](../../apps/meshchan_app/lib/runtime/device_protocol.dart) |
-| Recorded Ping/Responder | `DiagnosticsModel.startDiagnostic` freezes a USB target and parameter request → `startRecordedDiagnostic` → `StartRecordedDiagnostic`. The worker claims the gate before parameter resolution and gives `CoreStorage.record` a zero-argument closure that creates a transport for the captured target. Core invokes it after registration commits and cancellation is checked. `RecordingAdapter` observes task, save, and cleanup facts and settles App subscriptions. [Diagnostics model](../../apps/meshchan_app/lib/diagnostics/model.dart) · [Worker](../../apps/meshchan_app/lib/runtime/worker.dart) · [Recording adapter](../../apps/meshchan_app/lib/runtime/recording_adapter.dart) |
+| Device Refresh and selection | `DeviceModel.refresh` → `refreshDevicePorts` → `RefreshDevicePorts`. The worker briefly holds the gate while listing USB port metadata. USB selection requires an explicit exact path in a fresh list. A TCP selection uses separate raw Host and Port fields and validates without enumeration or network access. [Device model](../../apps/meshchan_app/lib/device/model.dart) |
+| Device Check | `DeviceModel.check` → `startDeviceCheck(target, options)` → `StartDeviceCheck` → worker admission and lease → `FiniteDeviceCheck.run` → a fresh transport and `MeshCoreSession`. Check can publish timestamped device information and its captured target while session and observer cleanup are pending. It does no inbox reads, RF sends, or run recording. [Check runner](../../apps/meshchan_app/lib/runtime/device_check.dart) · [Check projections](../../apps/meshchan_app/lib/runtime/device_protocol.dart) |
+| Recorded Ping/Responder | `DiagnosticsModel.startDiagnostic` freezes the current Device target and its own parameter request → `startRecordedDiagnostic` → `StartRecordedDiagnostic`. The worker claims the gate before parameter resolution and gives `CoreStorage.record` a zero-argument closure that creates a transport for the captured target. Core invokes it after registration commits and cancellation is checked. `RecordingAdapter` observes task, save, and cleanup facts and settles App subscriptions. [Diagnostics model](../../apps/meshchan_app/lib/diagnostics/model.dart) · [Worker](../../apps/meshchan_app/lib/runtime/worker.dart) · [Recording adapter](../../apps/meshchan_app/lib/runtime/recording_adapter.dart) |
 | Cancel and normal Quit | Attempt-scoped Cancel acknowledges intent. The device gate waits for actual cleanup. Normal Quit also settles the draft decision, admitted storage work, recording saves, and maintenance. The controller requires affirmative release plus observed worker exit when a worker was started. Pending release keeps the gate occupied. Failed or unknown release is held in a faulted or quarantined state and can veto Quit. [Controller](../../apps/meshchan_app/lib/runtime/controller.dart) · [Worker](../../apps/meshchan_app/lib/runtime/worker.dart) · [Quit contract](flutter-host.md#normal-quit-and-desktop-behavior) |
 
 ### Shared transport and session
@@ -146,7 +146,7 @@ handling confined to the USB adapter.
 
 | Concept | Responsibility | Status |
 | --- | --- | --- |
-| Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI passes a `UsbSerialTarget` or `TcpTarget` from `meshcore_link`. App Check and Diagnostic Start requests carry `ConnectionTarget` values, and their worker admission accepts USB only. |
+| Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI and App pass a `UsbSerialTarget` or `TcpTarget` from `meshcore_link`. App worker admission validates both supported kinds before leasing the device gate. |
 | Transport factory | Create a fresh unopened transport for an explicit target using the host's policy. | The default `meshcore_link` factory supports USB. [Factory contract](#step-6-factory-handoff) |
 | Transport | Own one local connection's lifecycle and exchange complete Companion frames. | Existing `CompanionTransport` boundary. |
 | Session | Own Companion initialization, command association, deadlines, and inbox access. | Existing `MeshCoreSession` boundary. |
@@ -250,10 +250,10 @@ continue to use their existing allowlists.
 The resolver supplies parameters, and the invocation supplies the explicit
 selection. Saved selection configuration and its schema belong to 2D.
 The product CLI constructs the typed USB or TCP target during parsing. The
-App constructs a typed target from the selected USB
-path at Start and passes it through the controller and request to the worker.
-UI selection and local display continue to use path strings. The shared
-TCP adapter belongs to 2B, and production BLE belongs to 2C.
+App captures the target from its Device form at Start and passes it through
+the controller and request to the worker. Device's local information carries
+the exact captured target. Recorded results keep their local attempt
+association and show only the TCP kind or USB path. Production BLE belongs to 2C.
 
 ### Step 6 factory handoff
 
@@ -317,32 +317,27 @@ creation after recording registration.
 
 ### Step 8 App handoff
 
-Check and Diagnostic carry the frozen target through the request envelope to
-their independent worker-local factories. Both admission paths require a
-`UsbSerialTarget` before acquiring a lease. Envelope validation runs first.
-Check tests whether admission is stopped before validating the Start input.
-Diagnostic validates the Start input before `_beginRecording` checks whether
-admission is stopped. Refresh remains a port metadata operation.
-
-Check projects `portPath` into its existing local display fields. Diagnostics
-associates the original path with the local attempt ID, including when the
-Start acknowledgment is delayed or lost. The target is excluded from persisted
-parameters and safe Operation, History, and export projections. A Check's
-device information and actual cleanup are independently observable. The probe
-wraps its existing private token at the typed Check harness boundary and
-resolves it through an injected proxy factory.
+Step 8 carried the frozen USB target through the request envelope to the
+independent worker-local factories and associated each local result with its
+attempt. Envelope validation runs first. Check tests whether admission is
+stopped before validating the Start input. Diagnostic validates the Start
+input before `_beginRecording` checks whether admission is stopped. The probe
+wraps its private token at the typed Check harness boundary and resolves it
+through an injected proxy factory.
 [App call paths](#macos-app) ·
 [Step 8 validation](../validation/phase-2a8-app-connection-targets.md)
 
 ### TCP and BLE adapter handoff
 
 Phase 2B.2 implements the shared adapter and default TCP factory branch. The
-CLI uses that branch for all six connection commands as of 2B.3. The App
-admits USB targets only. Later 2B work extends App selection, worker admission
-and display, and verifies ownership through Cancel, Quit, and teardown.
+CLI uses that branch for all six connection commands as of 2B.3. The App uses
+it for explicit Check and recorded diagnostics as of 2B.4. Both App factories
+keep the USB completion policy. TCP initialization uses the fixed query/start
+pair. The App's single gate and resource settlement cover both transports.
 [TCP contract](../protocol/tcp-transport.md) ·
 [2B.2 adapter verification](../validation/phase-2b2-tcp-transport.md) ·
-[2B.3 CLI validation and handoff](../validation/phase-2b3-cli-tcp.md)
+[2B.3 CLI validation and handoff](../validation/phase-2b3-cli-tcp.md) ·
+[2B.4 App validation and handoff](../validation/phase-2b4-app-tcp.md)
 
 In 2C, the factory can construct a fresh worker-local BLE proxy
 synchronously. Its asynchronous `open()` can ask the Flutter root isolate to
@@ -357,7 +352,7 @@ tokens and bridge protocol are private to the probe.
 
 | Area | Compatibility requirement |
 | --- | --- |
-| Offline and explicit selection | Normal App startup supports offline storage and editing without touching a device. Device Check and diagnostics use the selected path. The CLI requires an explicit USB path or TCP host and port even when a preset/default supplies parameters. `portHint` is optional local metadata and grants no device access. [App selection](flutter-host.md#explicit-device-selection-and-finite-checks) · [Profile model](../../packages/meshchan_core/lib/src/models/connection_profile.dart) |
+| Offline and explicit selection | Normal App startup supports offline storage and editing without touching a device. Device Check and diagnostics use the same explicit Device selection. The CLI requires an explicit USB path or TCP host and port even when a preset/default supplies parameters. `portHint` is optional local metadata and grants no device access. [App selection](../../apps/meshchan_app/README.md#explicit-finite-device-checks-1d6) · [Profile model](../../packages/meshchan_core/lib/src/models/connection_profile.dart) |
 | Ownership and deadlines | Keep one App device lease, one transport reader per session, one pending request, one bounded FIFO, and one explicit inbox consumption path. Preserve task, initialization, command and reception limits and the absence of implicit retry or reconnect. Development peer send timing is separately opted in. [Session deadlines](../protocol/companion-session.md#deadlines-cancellation-and-cleanup) · [Reception](../protocol/companion-session.md#explicit-bounded-reception-1b4) |
 | Delivery evidence | Local write completion proves the adapter's local write boundary. Companion OK associated with a successful local write confirms device acceptance. A correlated exact-content PONG establishes the application round trip when the task also confirms local acceptance. RTT covers the end-to-end application timing. Success and cleanup remain separate. [Result types](../../packages/meshcore_link/lib/src/diagnostics/diagnostic_results.dart) · [Task results](../protocol/diagnostic-tasks.md#results-and-actual-cleanup) |
 | Cancel, Quit, and uncertain release | Keep the first logical outcome, wait for actual device and observer cleanup, and settle admitted storage work. Release confirmation controls lease reuse and normal Quit. An uncertain native serial handle or database owner remains quarantined. Cancellation does not undo an accepted or remotely deferred send. [Serial cleanup](../../packages/meshcore_link/lib/src/transport/serial_transport.dart) · [App Quit](flutter-host.md#normal-quit-and-desktop-behavior) · [Storage close](../../packages/meshchan_core/lib/src/storage/storage.dart) |

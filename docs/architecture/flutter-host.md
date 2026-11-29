@@ -264,18 +264,18 @@ and the existing next-open recovery contract can be relied on.
 
 ## Explicit device selection and finite checks
 
-The Device flow is **select port -> create and initialize a finite check
-session -> read info -> await actual close**. It uses the public
-`SerialPorts.listPorts()`, `SerialTransport`, and `MeshCoreSession` APIs from
-[meshcore_link](../../packages/meshcore_link/lib/meshcore_link.dart), with
-`connect()` returning the existing info snapshot. It is not an indefinitely
-connected dashboard and does not enable inbox reception for an info check.
+Device captures an explicitly selected USB path or TCP host and port, then
+initializes a finite check session, reads information, and awaits actual close.
+USB Refresh uses `SerialPorts.listPorts()`. The worker uses the public
+Companion transport factory and `MeshCoreSession` from
+[meshcore_link](../../packages/meshcore_link/lib/meshcore_link.dart).
+Check uses no inbox reads and produces historical information.
 
 Keep these independent display values:
 
 | Value | Meaning |
 | --- | --- |
-| Selected port | Exact path explicitly selected by the user during this application session; changing selection does not retarget active work. |
+| Selected target | An exact USB path from a fresh list or an explicit valid TCP host and port in this App session. An edit applies to the next Start. |
 | Current check state | Actual opening/initializing/ready/closing/failure and cleanup facts, observed from the owned session. Failed does not prove release. |
 | Last-check info and time | Immutable historical snapshot with its observation time and source selection, retained after close or a later failure; it is not evidence of a live connection. |
 
@@ -283,20 +283,22 @@ After confirmed finite close, show **Not connected**, retaining the dated
 snapshot. If cleanup is pending/failed/unconfirmed, show that real state rather
 than pretending a normal disconnect. Cancel or Disconnect requests session
 close during the check and waits for its actual cleanup. A stale check result
-cannot relabel another selected port's state or snapshot as current.
+cannot relabel another target's state or snapshot as current.
 
-Before a diagnostic, the old check must have released its resources. Each
-diagnostic uses a fresh, unused transport/session exclusively owned by the
+Diagnostics require a free device gate and use their own parameters. They
+can start without a previous Check. Each diagnostic uses a fresh transport
+and session exclusively owned by the
 existing task/recording coordinator. Pass a lazy transport factory to
 `CoreStorage.record()`; do not preconstruct or reuse the check transport or a
 closed session. After the diagnostic there is no automatic check reconnection.
 
 `portHint`, a default profile, history, or a last-launch selection never grants
-device access at startup. A user's explicit port selection in the current app
+device access at startup. A user's explicit target selection in the current app
 session can serve later actively requested checks/diagnostics without repeated
 confirmation dialogs. Do not auto-select the first enumerated port or treat its
-path as stable device identity. Require explicit refresh/selection when needed;
-no automatic reconnect, resend, enlarged budget, or radio reconfiguration.
+path as stable device identity. Require explicit Refresh only for USB and
+explicit selection for either mode. The finite task budgets and existing
+initialization policy continue to apply.
 
 `ready` means the existing initialization completed, not authenticated identity
 or a verified wireless round trip. Initialization timeout is distinct from

@@ -71,11 +71,14 @@ Widget dispose only removes UI observers. Save/maintenance errors do not invent 
 unknown cleanup/close or worker loss remains a visible fault and vetoes quit.
 Forced termination/crashes cannot guarantee saves or cleanup.
 
-The device gate acquires synchronously before parameter reads. Cancellation and
-logical completion do not release it. Final core/host/aggregate cleanup must all
-be `succeeded`/`notRequired`, and adapter observation must be sound, before release.
+One device gate covers USB Refresh and both USB and TCP operations. The worker
+creates each transport and session. The device gate acquires synchronously
+before parameter reads. Cancellation and logical completion leave it held.
+Final core/host/aggregate cleanup must all be `succeeded`/`notRequired`, and
+adapter observation must be sound, before release.
 `done` repairs missed broadcast events; final core unpin/drain still belongs to
-`CoreStorage.close()`. Pending/unconfirmed/failed release quarantines the gate.
+`CoreStorage.close()`. Pending cleanup holds the gate. Failed or unknown
+release keeps it quarantined.
 The 1D.3 checkpoint exposed no product start-record or metadata button;
 1D.6 adds the explicit metadata and finite-check flow described below. Test-only
 worker entries construct fake transports inside the worker and use the same
@@ -443,27 +446,32 @@ the user's latest intended mode and do not change keyboard preferences. See the
 
 ## Explicit finite device checks (1D.6)
 
-Device is now a product flow: **Refresh → explicitly select an exact port →
-Check device → await actual close**. Startup, page navigation, presets, defaults,
-port hints and offline preview perform no serial enumeration or access. Refresh
-runs public `SerialPorts.listPorts()` in the existing worker under a short device
-lease. Empty results, per-item metadata warnings, a failed refresh and stale
-previous metadata have separate presentations. No first port is selected.
-Selecting a path grants only session-local permission for a later explicit Check;
-paths and USB metadata do not establish stable or authenticated device identity.
+Device defaults to **USB**. Click **Refresh** to list local USB port metadata,
+then select an exact path from the fresh list. The worker runs public
+`SerialPorts.listPorts()` under a short device lease. Empty results, per-item
+warnings, failed refresh, and stale metadata have separate presentations.
+
+For a direct TCP connection, select **TCP** and enter **Host** and **Port**.
+Host accepts ASCII DNS, IPv4, and bare IPv6. Port requires decimal digits and a
+value from 1 to 65535. Host spelling and unfinished input are preserved. TCP
+requires no USB Refresh. Startup, form edits, mode changes, navigation, and
+presets perform no device I/O. Selection stays in the current App session and
+requires explicit action. A path or endpoint supplies connection input without
+establishing device identity.
 
 The session-local options default to request **5 seconds**, initialization
 **15 seconds**, startup **0 milliseconds**. Request/initialization accept decimal
 integers 1–86400; startup accepts 0–86399999 and must be strictly less than the
 initialization budget in milliseconds. Raw invalid input is retained. Check
-freezes a `UsbSerialTarget` with the exact selected path, together with the
-options. Edits and selection changes affect only the next check.
+freezes the selected `UsbSerialTarget` or `TcpTarget` together with the options.
+Edits and selection changes affect only the next check.
 These values are neither profile fields nor settings and require no final Save.
 
-Each Check constructs a fresh `MeshCoreSession` and opens its App-owned USB
+Each Check constructs a fresh `MeshCoreSession` and opens the worker-owned
 transport once after subscribing to session events. The session requests
-DEVICE_QUERY (app target 3) and APP_START (`Meshchan`). The App sends a
-completion query after each command. On macOS, the shared USB transport
+DEVICE_QUERY (app target 3) and APP_START (`Meshchan`). TCP sends this pair
+once. The App's USB transport adds a completion query after each command.
+On macOS, the shared USB transport
 recognizes Heltec V4.3 OLED by its USB VID/PID and a decoded DEVICE_INFO. It
 can synchronize past a bounded startup prefix and advance after a single
 valid DEVICE_INFO. It completes initialization after SELF_INFO and a
@@ -479,9 +487,10 @@ Start acknowledges admission quickly. Cancel targets that check's host ID and
 acknowledges intent separately from worker application and resource release.
 Synchronous native calls cannot be immediately preempted. Cancellation does not
 stop offline CRUD. After complete information is observed, it is published with
-a fixed UTC time and source path, followed immediately by close. The UI displays
-local time with a timezone, signed dBm, kHz frequency, Hz bandwidth and raw
-protocol/coding-rate/mode codes. No public key, BLE PIN or frame crosses the app
+a fixed UTC time and captured source target, followed immediately by close. The
+result can appear while cleanup is pending. Device displays the exact source
+path or TCP endpoint, local time with a timezone, signed dBm, kHz frequency,
+Hz bandwidth, and raw protocol/coding-rate/mode codes. No public key, BLE PIN or frame crosses the app
 bridge. Last successful information remains historical after close or a later
 failure; selection, current/last attempt and history are independent.
 
@@ -508,25 +517,29 @@ the [validation follow-up](../../docs/validation/phase-1d6-device-check.md#unloc
 
 ## Recorded diagnostics (1D.7)
 
-Diagnostics supports one explicit PING or finite Responder at a time. Refresh
-and select an available exact path on Device in this application session, then
+Diagnostics supports one explicit PING or finite Responder at a time. Select
+a fresh USB path or a valid TCP target on Device in this application session, then
 choose the diagnostic operation, saved/default preset, presence-sensitive field
 overrides and (for PING only) invocation content. No successful device check is
 required. Preview resolves saved parameters without accessing hardware. Click
-**Start and record** to capture the parameter request and a `UsbSerialTarget`
-with the exact selected path. The worker resolves again, freezes the effective
-parameters and calls public `CoreStorage.record()`. Core commits registration
-and checks cancellation before invoking the worker's factory for that target.
+**Start and record** to capture the parameter request and the current typed
+target. Device Check options apply only to Check. The worker resolves again,
+freezes the effective parameters, and calls public `CoreStorage.record()`.
+Core commits registration and checks cancellation before invoking the worker's
+factory for that target.
 The current source records `0.1.0-rc.1+10`, using the source identity checked
 against manifests and raw native build inputs, including direct Dart processes.
 Historical runs retain their original app/build version.
 
-Recorded diagnostics use the same App USB initialization wrapper as Check, a
+USB diagnostics use the same App USB initialization wrapper as Check, a
 compatibility sequence introduced in Beta build 4 and retained in RC build 8.
 After initialization normal commands pass through once without additional
 queries. The historical Beta validation records preserve their tested cuts and
 outcomes. See the [host hardware workflow](../../docs/testing.md#finite-device-checks-1d6)
-for current checks.
+for current checks. TCP diagnostics use the shared direct TCP adapter without
+USB completion queries. Diagnostics displays the TCP kind and captured attempt
+ID. The endpoint stays in Device and its Check information, outside recorded
+parameters, History, and safe export.
 
 Cancel requests cancellation of that attempt only. It does not pause offline
 editing, retract transmission or release the device gate. Navigation retains the
@@ -544,7 +557,8 @@ retry RF or erase in-memory results. Unconfirmed cleanup quarantines device work
 
 The current/latest snapshot remains session memory, separate from the persisted
 History page described below. See the
-[implementation and validation record](../../docs/validation/phase-1d7-recorded-diagnostics.md).
+[implementation and validation record](../../docs/validation/phase-1d7-recorded-diagnostics.md)
+and [2B.4 TCP validation](../../docs/validation/phase-2b4-app-tcp.md).
 
 ### Diagnostic history and one-page export (1D.8)
 

@@ -3,7 +3,10 @@ import 'package:material_ui/material_ui.dart';
 import '../widgets/selectable_label.dart';
 
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart'
+    show TcpTarget, UsbSerialTarget;
 
+import '../device/model.dart';
 import '../profiles/choice.dart';
 import '../profiles/editor.dart';
 import '../profiles/parameter_form.dart';
@@ -44,6 +47,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
     builder: (context, _) {
       final m = widget.model;
       final a = m.attempt;
+      final tcp = m.device.mode == DeviceConnectionMode.tcp;
       String bytesLabel() {
         try {
           return m.bytes == null
@@ -61,16 +65,25 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             const Text(
               'PING sends diagnostic data and waits for a response. Responder receives within a finite window and may send PONG. Both save safe diagnostic summaries.',
             ),
-            SelectableLabel(
-              'Selected session port: ${m.device.selected ?? 'None'}',
-            ),
-            if (m.device.stale)
+            if (tcp)
+              Text(
+                m.device.selectedTarget == null
+                    ? 'Selected connection: TCP (enter a valid target on Device)'
+                    : 'Selected connection: TCP',
+              )
+            else
+              SelectableLabel(
+                'Selected session port: ${m.device.selected ?? 'None'}',
+              ),
+            if (!tcp && m.device.stale)
               const Text(
                 'Port metadata is stale. Refresh on Device before starting.',
               ),
             TextButton(
               onPressed: () {
-                if (!m.deferChangeForComposition()) widget.chooseDevice();
+                if (m.device.allowAction() && !m.deferChangeForComposition()) {
+                  widget.chooseDevice();
+                }
               },
               child: const Text('Choose or refresh on Device'),
             ),
@@ -247,9 +260,15 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
               ),
             ],
             if (a != null) ...[
-              SelectableLabel(
-                'Captured attempt port (local session context): ${m.attemptPort ?? 'Unavailable'}',
-              ),
+              switch (m.attemptTarget) {
+                TcpTarget() => Text(
+                  'Captured connection for attempt ${a.attemptId}: TCP',
+                ),
+                UsbSerialTarget(:final portPath) => SelectableLabel(
+                  'Captured attempt port (local session context): $portPath',
+                ),
+                _ => const Text('Captured connection: Unavailable'),
+              },
               DiagnosticOutcomes(value: a),
             ],
             if (m.runtime.snapshot.maintenance case final h?)

@@ -2,10 +2,12 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show SerialPortDescription, UsbSerialTarget;
+    show ConnectionTarget, SerialPortDescription, TcpTarget, UsbSerialTarget;
 
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
+
+enum DeviceConnectionMode { usb, tcp }
 
 /// Application-session selection and raw inputs. Widgets own no check lifetime.
 final class DeviceModel extends ChangeNotifier {
@@ -24,10 +26,19 @@ final class DeviceModel extends ChangeNotifier {
   final request = TextEditingController(text: '5');
   final initialization = TextEditingController(text: '15');
   final startup = TextEditingController(text: '0');
-  List<TextEditingController> get inputs => [request, initialization, startup];
+  final host = TextEditingController();
+  final port = TextEditingController();
+  List<TextEditingController> get inputs => [
+    request,
+    initialization,
+    startup,
+    host,
+    port,
+  ];
   late final StreamSubscription<RuntimeSnapshot> _states;
   List<SerialPortDescription> ports = const [];
   String? selected;
+  DeviceConnectionMode mode = DeviceConnectionMode.usb;
   DeviceFailure? refreshFailure;
   RuntimeFault? actionFailure;
   bool refreshing = false, listed = false, stale = false, starting = false;
@@ -40,18 +51,44 @@ final class DeviceModel extends ChangeNotifier {
   );
   bool get available =>
       selected != null && ports.any((p) => p.path == selected);
+  bool get usbReady => listed && available && !stale;
+  ConnectionTarget? get selectedTarget {
+    if (mode == DeviceConnectionMode.tcp) return tcpInput.target;
+    if (!usbReady) return null;
+    try {
+      return UsbSerialTarget(portPath: selected!);
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  ({TcpTarget? target, String? hostError, String? portError}) get tcpInput {
+    final number = _decimal(port.text);
+    final validPort = number != null && number >= 1 && number <= 65535;
+    TcpTarget? parsed;
+    String? hostError;
+    try {
+      // Check the host even while the port field is incomplete.
+      parsed = TcpTarget(host: host.text, port: validPort ? number : 1);
+    } on ArgumentError {
+      hostError = 'Enter an ASCII DNS name, IPv4, or bare IPv6 address.';
+    }
+    return (
+      target: validPort ? parsed : null,
+      hostError: hostError,
+      portError: validPort ? null : 'Enter a decimal port from 1 to 65535.',
+    );
+  }
+
   bool get canAccess =>
       snapshot.phase == RuntimePhase.ready &&
       !snapshot.admissionPaused &&
       snapshot.gate == DeviceGateState.free &&
       !refreshing &&
       !starting;
+  static final _nonDecimal = RegExp(r'[^0-9]');
   static int? _decimal(String value) =>
-      !value.contains('\n') &&
-          !value.contains('\r') &&
-          RegExp(r'^[0-9]+$').hasMatch(value)
-      ? int.tryParse(value)
-      : null;
+      value.isEmpty || _nonDecimal.hasMatch(value) ? null : int.tryParse(value);
   DeviceCheckOptions? get options {
     final r = _decimal(request.text),
         i = _decimal(initialization.text),
@@ -70,6 +107,12 @@ final class DeviceModel extends ChangeNotifier {
       : null;
   void _changed() => _notify();
   bool allowAction() => !composing;
+  void selectMode(DeviceConnectionMode value) {
+    if (!allowAction() || value == mode) return;
+    mode = value;
+    _notify();
+  }
+
   void select(String path) {
     if (!allowAction() || !ports.any((p) => p.path == path)) return;
     selected = path;
@@ -102,18 +145,17 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   Future<void> check() async {
-    final path = selected;
-    if (!canAccess || !allowAction() || path == null || !available || stale) {
-      return;
-    }
+    if (!canAccess || !allowAction()) return;
     final checkOptions = options;
     if (checkOptions == null) return;
-    final UsbSerialTarget target;
-    try {
-      target = UsbSerialTarget(portPath: path);
-    } on ArgumentError {
-      actionFailure = const RuntimeFault(host: CoordinationFault.invalidState);
-      _notify();
+    final target = selectedTarget;
+    if (target == null) {
+      if (mode == DeviceConnectionMode.usb && usbReady) {
+        actionFailure = const RuntimeFault(
+          host: CoordinationFault.invalidState,
+        );
+        _notify();
+      }
       return;
     }
     starting = true;
@@ -122,11 +164,9 @@ final class DeviceModel extends ChangeNotifier {
     try {
       final next = handle = runtime.startDeviceCheck(target, checkOptions);
       _notify();
-      try {
-        await next.accepted;
-      } catch (e) {
-        actionFailure = RuntimeFault.from(e);
-      }
+      await next.accepted;
+    } catch (e) {
+      actionFailure = RuntimeFault.from(e);
     } finally {
       starting = false;
       _notify();
@@ -135,12 +175,13 @@ final class DeviceModel extends ChangeNotifier {
 
   Future<void> cancel() async {
     final id = starting ? handle?.id : snapshot.deviceCheck?.id;
-    if (id == null || !allowAction()) return;
+    if (id == null || !allowAction() || cancelRequested == id) return;
     cancelRequested = id;
     _notify();
     try {
       await runtime.cancelDeviceCheck(id);
     } catch (e) {
+      if (cancelRequested != id) return;
       actionFailure = RuntimeFault.from(e);
       _notify();
     }

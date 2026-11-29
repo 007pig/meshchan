@@ -28,6 +28,14 @@ for `tool/smoke_cli.py`. The script runs the TCP scenarios with owned IPv4
 loopback and a separate recorded data directory. See the
 [software test instructions](testing.md#product-cli-tcp-2b3).
 
+The [2B.4 App integration record](validation/phase-2b4-app-tcp.md) covers
+the shared Device form, worker admission, local result projections, and
+release and exit observations. Run the App default-factory process check
+against its owned loopback fixture, then use the complete signed Release App
+in the configured macOS VM for the product flow. Keep the endpoint in the
+guest and use a separate data directory. See the
+[App TCP software and GUI checks](testing.md#macos-app-tcp-2b4).
+
 ## Release tooling
 
 For new candidates, use [`tool/build_release.py`](../tool/build_release.py) to

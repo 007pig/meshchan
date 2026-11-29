@@ -5,8 +5,9 @@
 Phase 2B.1 defines the production contract and first deployment acceptance
 for explicit direct TCP. Phase 2B.2 implements the shared Link adapter and
 default factory and validates them with owned loopback and controlled I/O.
-The current product CLI and macOS App still open USB only. The openHop
-development tools have a separate TCP path.
+Phase 2B.3 connects the product CLI to the shared adapter through explicit
+TCP arguments. The macOS App currently opens USB. The openHop development
+tools have a separate TCP path.
 Phase 2B covers initialization, binary commands and bounded tasks, and basic
 disconnect, cancellation and release. CLI Watch retains its optional duration
 and otherwise observes until stopped or failed.
@@ -25,7 +26,8 @@ migrated USB entry points. The 2B.1 record maps the existing call paths and
 preserves the evidence status of each deployment claim.
 [2A delivery](../releases/phase-2a-delivery.md) ·
 [2B.1 validation record](../validation/phase-2b1-tcp-contract.md) ·
-[2B.2 implementation and validation](../validation/phase-2b2-tcp-transport.md)
+[2B.2 implementation and validation](../validation/phase-2b2-tcp-transport.md) ·
+[2B.3 CLI integration and validation](../validation/phase-2b3-cli-tcp.md)
 
 The design uses the public Link contracts, the serial framing codec, and the
 existing Session and task contracts. The development TCP adapter and loopback
@@ -277,28 +279,31 @@ still fail during finalization.
 [CLI finalization](../cli.md#independent-finalization-output-and-exit-codes) ·
 [Datagram failure precedence](../cli.md#new-machine-schema-and-exit-precedence)
 
-## Planned CLI contract
+## Product CLI contract
 
 `info`, `watch`, and `datagram send/listen/ping/respond` require exactly one
 selection mode. USB uses `--port <usb-path>`. TCP uses both
-`--tcp-host <host>` and `--tcp-port <port>`. Reject missing or mixed flags and
-invalid values before network actions, storage admission or recording. Share
-the parser between these callers and change `SessionOptions.target` to
-`ConnectionTarget`. `ports` and `port-check` remain native serial diagnostics.
+`--tcp-host <host>` and `--tcp-port <port>`, each once. Reject missing or mixed
+flags, repeated TCP options, and invalid values before data directory
+selection, signal registration, device access, storage admission, or recording.
+All six callers use the same parser and pass its typed `ConnectionTarget`
+to the existing runner. `ports` and
+`port-check` remain native serial diagnostics.
 Datagram content, route, channel and profile resolution keep their existing
 validation boundaries. In recorded mode Core commits registration and
 checks cancellation before invoking the zero-argument closure over the
 explicit target.
 
-Planned CLI commands, with documentation addresses:
+CLI commands using documentation addresses. The [CLI guide](../cli.md#connection-selection)
+also shows complete examples for the four datagram operations.
 
 ```sh
 meshctl info --tcp-host companion.example --tcp-port 5050 --json
 meshctl watch --tcp-host 2001:db8::25 --tcp-port 5050 --duration 10 --json
 ```
 
-Keep `schemaVersion: 1` and the existing USB Info and Watch-ready shape
-exactly, including the top-level string `port`. In the TCP Info and
+The CLI uses `schemaVersion: 1` and preserves the USB Info and Watch-ready
+shape, including the top-level string `port`. In the TCP Info and
 Watch-ready alternative, omit `port` and require
 `"connection":{"kind":"tcp","host":"companion.example","port":5050}`.
 The nested port is an integer. Consumers distinguish TCP by the presence of
@@ -309,7 +314,7 @@ Watch state, unassociated response, failure and end records retain their
 existing address-free shape. Datagram result envelopes stay address-free.
 CLI schemaVersion and SQLite schema version are independent.
 
-Planned Info JSON after confirmed cleanup, using synthetic fields:
+Info JSON after confirmed cleanup, using synthetic fields:
 
 ```json
 {
@@ -324,7 +329,7 @@ Planned Info JSON after confirmed cleanup, using synthetic fields:
 }
 ```
 
-Planned text uses the existing Info fields and escaping. The following shows
+Text uses the existing Info fields and escaping. The following shows
 the connection and status portion of a Watch-ready record. Info prints the
 same projection without the `ready:` heading and with `sessionClosed: true`
 after cleanup.
@@ -340,7 +345,7 @@ sessionClosed: false
 appTargetVersion: 3
 ```
 
-Planned successful Watch NDJSON examples, showing selected lines. The
+Successful Watch NDJSON example, showing selected lines. The
 `ready` record represents a snapshot at that moment.
 
 ```ndjson
@@ -349,7 +354,7 @@ Planned successful Watch NDJSON examples, showing selected lines. The
 {"schemaVersion":1,"command":"watch","event":"end","reason":"duration","exitCode":0,"cleanup":"succeeded"}
 ```
 
-Planned failure examples. A missing TCP port prints
+Failure examples. A missing TCP port prints
 `Error: --tcp-host and --tcp-port must be supplied together.` on stderr and
 exits 64 with no result. Connection failure before initialization gives Info
 empty stdout and exit 69, with a safe stderr diagnosis such as:
@@ -540,9 +545,11 @@ claimed. Automatic recovery remains 2E work.
 ## Handoff
 
 2B.2 delivers the adapter, factory branch, and local transport, Session,
-task, and ownership verification. Later 2B work extends the product CLI
-and App entry points and exercises admission, lifecycle handling, safe
-output, recording and offline regressions in those hosts. Controlled
-deployment checks start from the first deployment verification ledger.
+task, and ownership verification. 2B.3 delivers product CLI integration,
+including the recording and finalization paths. Later 2B work extends App
+selection, worker ownership, admission, Cancel, Quit, local display, and
+recording verification. Controlled deployment checks start from the first
+deployment verification ledger.
 [2B.2 implementation and handoff](../validation/phase-2b2-tcp-transport.md#handoff) ·
+[2B.3 CLI validation](../validation/phase-2b3-cli-tcp.md) ·
 [First deployment ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification)

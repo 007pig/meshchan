@@ -99,7 +99,7 @@ not supported.
 | `draft update` | `--id ID --expected-revision N`; at least one explicit title/body source; omitted fields retain saved text |
 | `draft delete` | `--id ID --expected-revision N` |
 | `draft list` | Page options below; list omits large bodies |
-| `profile create` | `--name NAME --operation send|listen|ping|respond`, a complete operation preset, optional `--port-hint PATH` |
+| `profile create` | `--name NAME --operation send\|listen\|ping\|respond`, a complete operation preset, optional `--port-hint PATH` |
 | `profile show`, `profile delete` | `--id ID` |
 | `profile update` | `--id ID --name NAME --operation OP` and complete replacement preset |
 | `profile list` | Page options below; list omits preset details |
@@ -184,10 +184,10 @@ path until explicit `--path-hex=` clears it. Listen inherits its filter when
 omitted; `--data-type 0` filters 0, and listen-only `--all-data-types` clears the
 filter (mutually exclusive with `--data-type`).
 
-Every invocation still needs an explicit nonblank `--port`; its original
-characters reach the transport factory. Hints, environment, defaults and history
-never authorize a port, and no enumeration supplies one. Send/ping also require
-exactly one explicit content source, including explicit empty content. Full
+Every invocation needs an [explicit connection selection](#connection-selection).
+The selected target reaches the transport factory unchanged. Profile hints,
+settings, environment, history, and enumeration supply no selection. Send/ping
+also require exactly one explicit content source, including explicit empty content. Full
 merged route/capacity validation precedes transport construction. Task/session
 budgets and no-retry semantics are unchanged. For example:
 
@@ -397,8 +397,8 @@ queues and independent subscription cancellation Futures remain in use.
 ```text
 meshctl ports [--json]
 meshctl port-check --port <path> [--json]
-meshctl info --port <path> [options]
-meshctl watch --port <path> [options]
+meshctl info (--port <path> | --tcp-host <host> --tcp-port <port>) [options]
+meshctl watch (--port <path> | --tcp-host <host> --tcp-port <port>) [options]
 meshctl --help
 meshctl --version
 ```
@@ -420,8 +420,8 @@ disconnect. Notifications such as `0x83` cause no additional queries and are not
 labeled as chat messages. There is no heartbeat, idle timeout, polling, retry,
 automatic reconnect, or radio round-trip test.
 
-**Both info and watch send DEVICE_QUERY and APP_START.** On macOS, a verified
-Heltec V4.3 OLED on the supported USB interface also receives one completion
+**Both info and watch send DEVICE_QUERY and APP_START.** For USB on macOS, a
+verified Heltec V4.3 OLED on the supported interface also receives one completion
 query after APP_START. These commands can change device session state.
 Opening/configuring a port can also reset some boards through driver behavior.
 The session retains its fixed app target 3 and application name `Meshchan`.
@@ -431,11 +431,12 @@ Put options after their subcommand:
 
 | Option | Commands | Default and input policy |
 | --- | --- | --- |
-| `--port <path>` | port-check, info, watch | Required, explicitly selected nonblank path without NUL. Forward the exact path unchanged. |
+| `--port <path>` | port-check, info, watch | Exact serial path. Required for `port-check`, or one of the two connection modes for `info` and `watch`. |
+| `--tcp-host <host>`, `--tcp-port <port>` | info, watch | Explicit TCP connection pair. |
 | `--json` | All four | Off. One JSON object for ports, port-check, info; NDJSON for watch. |
 | `--verbose`, `-v` | info, watch | Off. Structural diagnostics on stderr; no raw logging. |
 | `--timeout <seconds>` | info, watch | 5; decimal integer 1..86400, per initialization request. |
-| `--init-timeout <seconds>` | info, watch | 15; decimal integer 1..86400, covering open, delay, and both requests. Earlier request/total deadline wins. |
+| `--init-timeout <seconds>` | info, watch | 15; decimal integer 1..86400, covering open (including TCP connect), delay, and initialization requests. Earlier request/total deadline wins. |
 | `--startup-delay <milliseconds>` | info, watch | 0; decimal integer 0..86399999, strictly less than the selected total initialization budget in milliseconds. Explicit diagnostic setting. |
 | `--duration <seconds>` | watch | Unlimited if omitted; decimal integer 1..86400, starting only after successful ready. |
 | `--help`, `-h` | Top level and all commands | Help without diagnostics or session creation. |
@@ -445,9 +446,49 @@ These are CLI input limits, not radio protocol limits. Request/total budgets do
 not limit cleanup or ready-state observation. No app-target, baud, or retry option
 is exposed. Syntax and extra positionals are checked first, including with help
 or version. Then top-level help, subcommand help, and version take precedence
-in that order; only business execution requires a port or valid numeric values.
+in that order. Execution requires a connection selection and valid numeric values
+where applicable.
 For example, `info --help` and `--version info` do not touch hardware, while
 `--help --unknown` returns 64. No arguments show help. Help remains text with JSON.
+
+### Connection selection
+
+`info`, `watch`, and all four `datagram` leaves require exactly one mode. Use
+`--port <path>` for USB, or `--tcp-host <host>` together with `--tcp-port <port>`
+for TCP. Supply each TCP option exactly once. A serial path must be nonblank
+and contain no NUL. The CLI preserves its exact characters, including spaces
+in a nonblank value. URL-shaped serial paths still select USB.
+
+Use an ASCII DNS name (including single labels, Punycode, and a final dot), an
+IPv4 literal, or a bare IPv6 literal. The host preserves its original spelling.
+URLs, credentials, brackets, zone IDs, native Unicode names, and whitespace
+are invalid. The TCP port has no default and must contain only ASCII decimal
+digits with a value in `1..65535`. Leading zeros are allowed. Missing, partial,
+mixed, empty, or invalid selections return 64 with empty stdout before data
+directory selection, storage, signal registration, or device access.
+
+These examples use documentation addresses. Substitute your controlled endpoint
+and confirm the local channels, routes, and diagnostic IDs before use.
+
+```sh
+meshctl info --tcp-host companion.example --tcp-port 5050 --json
+meshctl watch --tcp-host 2001:db8::25 --tcp-port 5050 --duration 5 --json
+meshctl datagram send --tcp-host companion.example --tcp-port 5050 \
+  --send-channel 3 --route-descriptor 0xFF --data-type 42 --text 'test' \
+  --task-timeout 20 --json
+meshctl datagram listen --tcp-host 2001:db8::25 --tcp-port 5050 \
+  --receive-channel 2 --duration 5 --task-timeout 20 --json
+meshctl datagram ping --tcp-host companion.example --tcp-port 5050 \
+  --send-channel 3 --route-descriptor 0xFF --receive-channel 2 \
+  --local-id 1 --peer-id 2 --text 'test' --response-timeout 4 --task-timeout 20 --record --json
+meshctl datagram respond --tcp-host 2001:db8::25 --tcp-port 5050 \
+  --send-channel 3 --route-descriptor 0xFF --receive-channel 2 \
+  --local-id 2 --peer-id 1 --duration 10 --max-responses 1 --task-timeout 25 --json
+```
+
+Use direct TCP on a controlled network. The adapter exchanges raw Companion
+frames and relies on deployment access controls. See the [direct TCP contract](protocol/tcp-transport.md)
+for security, reply ownership, and qualification boundaries.
 
 ## Structured output and privacy
 
@@ -467,7 +508,7 @@ The info object has these fields:
 
 | Group | Fields |
 | --- | --- |
-| Top level | `schemaVersion`, `command: "info"`, exact `port`, `initializationCompleted: true`, `sessionClosed: true`, `appTargetVersion: 3` |
+| Top level | `schemaVersion`, `command: "info"`, the USB `port` or TCP `connection`, `initializationCompleted: true`, `sessionClosed: true`, `appTargetVersion: 3` |
 | `device` | `protocolVersion`, `firmwareVersion`, `firmwareBuildDate`, `hardwareModel`, `maxContacts`, `maxChannels`, `repeatEnabled`, `pathHashMode` |
 | `self` | `nodeName`, `advertType`, `txPowerDbm`, `maxTxPowerDbm`, `radioFrequencyKhz`, `radioBandwidthHz`, `radioSpreadingFactor`, `radioCodingRate`, `publicKeyPrefix` |
 
@@ -476,6 +517,16 @@ is kHz and bandwidth is Hz. `publicKeyPrefix` is only the first eight reported
 public-key bytes, encoded as 16 lowercase hex characters. It is not an
 authenticated identity or a full fingerprint. Text info uses the same field
 names (including units), with `-` for null.
+
+USB Info and Watch ready keep the exact top-level string `port`. TCP Info
+and Watch ready use `connection` with `kind: "tcp"`, the original `host`, and
+integer `port`, and omit the top-level `port`. TCP text groups the same fields
+under `connection:` and keeps IPv6 bare in its separate host field. Endpoints
+appear only in these TCP projections. Watch state, response, failure and end
+events, datagram results, structural diagnostics, and persisted records and
+safe exports carry no TCP endpoint fields. An expected TCP connection or
+initialization failure uses the safe Session failure fields and returns 69
+when it is the primary cause. Info stdout is empty in this case.
 
 Watch JSON is NDJSON: each completed line is an independently parseable object
 with `schemaVersion: 1`, `command: "watch"`, and `event`. It never emits an open
@@ -580,9 +631,10 @@ remote Actions remain unverified.
 
 ## Finite datagram commands (1B.7)
 
-The nested commands below use a new transport/session for each invocation. They
-use the same USB initialization as `info` and `watch`, including the Heltec
-completion query on macOS. The app target is 3. Put business options after the leaf name:
+The nested commands below use a new transport and session for each invocation.
+They use the same explicit USB or TCP selection and initialization as `info`
+and `watch`, including the macOS Heltec completion query on the supported USB
+interface. The app target is 3. Put business options after the leaf name:
 
 ```text
 meshctl datagram send [options]
@@ -618,7 +670,7 @@ establishes no wireless validation. Task start acceptance is not readiness.
 
 ### Inputs and budgets
 
-These common options apply to all four leaves. Except for the explicit port and
+These common options apply to all four leaves. Except for the connection selection and
 send/ping payload, the tables describe resolved values. A `Required` field can
 come from the selected or default profile. Listed defaults apply after explicit
 values and profile values. See [profile precedence and recording](#profiles-on-finite-datagrams-and-opt-in-recording).
@@ -626,18 +678,24 @@ values and profile values. See [profile precedence and recording](#profiles-on-f
 | Option | Policy |
 | --- | --- |
 | `--port` | Explicit nonblank path without NUL. Forwarded unchanged, including leading/trailing whitespace in a nonblank value. |
+| `--tcp-host`, `--tcp-port` | Explicit TCP pair, with original host spelling and an ASCII decimal port in 1..65535. Mutually exclusive with `--port`. |
 | `--json` | Off by default; output types above. |
 | `--verbose`, `-v` | Off; safe structural stderr diagnostics, same stdout schema. |
 | `--timeout` | Default 5 seconds; decimal 1..86400 for each initialization **and ready-state send/read** command. |
-| `--init-timeout` | Default 15 seconds; decimal 1..86400 for the whole initialization. |
+| `--init-timeout` | Default 15 seconds; decimal 1..86400 for the whole initialization, including TCP connect. |
 | `--startup-delay` | Default 0 milliseconds; decimal 0..86399999 and strictly less than init-timeout in milliseconds. |
-| `--task-timeout` | Required decimal 1..86400 seconds, starting at business execution and covering connection and logical operations; excludes actual cleanup and output flush. |
+| `--task-timeout` | Required decimal 1..86400 seconds, starting at device execution and covering connection and logical work. Earlier storage and registration, actual cleanup, and output flush are outside this budget. |
 
 Task timeout may be shorter than another budget. Earlier overall expiration
 stops new work and starts cancellation/close; it does not force native release.
 No production cleanup or output timeout is added. A pending close or blocked
 flush can keep the process pending past the application budget. Old info/watch
 timeout behavior remains as documented above.
+
+The PING response budget starts immediately before the high-level send call.
+It includes the command FIFO wait and pending device OK, and it can expire
+before the request or task budget. Success requires both confirmed local write
+and device OK, plus the exact matching PONG.
 
 | Option | send | listen | ping | respond |
 | --- | --- | --- | --- | --- |
@@ -839,11 +897,10 @@ replace only the native boundary. Historical hardware/USB findings above remain 
 
 ## openHop development peer (1B.9)
 
-The product's connection options remain USB-only. The source-only
-[openHop acceptance peer](openhop-acceptance.md) provides finite development
-info/send/listen/ping/respond operations over the selected virtual Companion's
-binary WS frame proxy. It is excluded from product bundles. Its local-write
-projection means local WS submission, while product USB local-write facts retain
-their existing meaning. Neither establishes RF completion. The two tools share
-Meshchan diagnostic tasks; exact PONG evidence must come from actual reception
-over the two Heltec radios. See the [dev.2 status](releases/phase-1b-dev2.md).
+The product's direct TCP option uses the shared Link adapter. The source-only
+[openHop acceptance peer](openhop-acceptance.md) has separate development
+connection and management behavior and is excluded from product bundles. The
+two tools share Meshchan diagnostic tasks. Exact PONG evidence for a claimed RF
+route requires actual reception on that route. See the historical
+[dev.2 status](releases/phase-1b-dev2.md) and the pending
+[product deployment qualification](validation/phase-2b1-tcp-contract.md#first-deployment-qualification).

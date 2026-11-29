@@ -22,7 +22,7 @@ final class SessionOptions {
   });
 
   final String command;
-  final UsbSerialTarget target;
+  final ConnectionTarget target;
   final bool json;
   final bool verbose;
   final Duration requestTimeout;
@@ -188,11 +188,7 @@ Future<int> runSessionCommand(
               stop('completed', 0);
               return;
             }
-            final fields = infoFields(
-              options.target.portPath,
-              info,
-              closed: false,
-            );
+            final fields = infoFields(options.target, info, closed: false);
             if (options.json) {
               emit('ready', fields);
             } else {
@@ -271,7 +267,7 @@ Future<int> runSessionCommand(
       'cleanup': cleanupFailed ? 'failed' : 'succeeded',
     });
   } else if (code == 0 && snapshot != null) {
-    final fields = infoFields(options.target.portPath, snapshot!, closed: true);
+    final fields = infoFields(options.target, snapshot!, closed: true);
     io.out(
       options.json
           ? jsonEncode({'schemaVersion': 1, 'command': 'info', ...fields})

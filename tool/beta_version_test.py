@@ -101,8 +101,14 @@ class CandidateVersionTest(unittest.TestCase):
                     patch.object(smoke_cli, 'bundle_executable', return_value=root / 'product'), \
                     patch.object(smoke_cli, 'Checks', Checks), \
                     patch.object(smoke_cli, 'business_checks'), \
+                    patch.object(smoke_cli, 'tcp_product_checks') as tcp_product, \
+                    patch.object(smoke_cli, 'tcp_recording_checks') as tcp_recording, \
                     patch.object(smoke_cli, 'nonempty_history_checks') as history:
                 self.assertEqual(smoke_cli.main(), 0)
+            self.assertEqual([call.args[1] for call in tcp_product.call_args_list],
+                             ['source', 'native'])
+            tcp_recording.assert_called_once()
+            self.assertEqual(tcp_recording.call_args.args[-1], RC)
             self.assertEqual(len(history.call_args_list), 3)
             self.assertTrue(all(call.args[-1] == RC for call in history.call_args_list))
             probes = [cmd for name, cmd, _ in records if 'synthetic runCli/core recording' in name]

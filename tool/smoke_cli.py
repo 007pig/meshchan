@@ -2,6 +2,7 @@
 """Run only fixed, hardware-free source and native process checks."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import os
@@ -13,6 +14,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+
+from smoke_cli_tcp import tcp_product_checks, tcp_recording_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "apps/meshctl"
@@ -91,8 +95,9 @@ def bundle_executable(path, name):
     return executable(str(path / "bin" / name))
 
 
-def run(command, cwd, broken_pipe=False, *, env=None):
+def run(command, cwd, broken_pipe=False, *, env=None, interact=None):
     """Drain both streams and bound every child, including its build-hook group."""
+    deadline = time.monotonic() + WATCHDOG
     write_fd = None
     if broken_pipe:
         read_fd, write_fd = os.pipe()
@@ -111,17 +116,51 @@ def run(command, cwd, broken_pipe=False, *, env=None):
     finally:
         if write_fd is not None:
             os.close(write_fd)
-    try:
-        stdout, stderr = child.communicate(timeout=WATCHDOG)
-    except BaseException:
-        # Only this child's new process group; never touch other Dart processes.
+
+    def capture():
+        return child.communicate(timeout=max(0, deadline - time.monotonic()))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = None
         try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        child.communicate()
-        raise
+            if interact is None:
+                stdout, stderr = capture()
+            else:
+                # Startup and protocol work can emit output before the peer
+                # sees the next frame. Drain both pipes during the exchange.
+                pending = executor.submit(capture)
+                interact(child, deadline)
+                stdout, stderr = pending.result()
+        except BaseException as error:
+            # Only this child's new process group; never touch other Dart processes.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                stdout, stderr = _capture_after_stop(child, pending)
+            if interact is not None and isinstance(error, (OSError, ValueError)):
+                raise ValueError(
+                    f"{error}\nactual stdout={stdout!r}\nactual stderr={stderr!r}"
+                ) from error
+            raise
     return child.returncode, stdout or "", stderr
+
+
+def _capture_after_stop(child, pending):
+    if pending is not None:
+        try:
+            return pending.result()
+        except subprocess.TimeoutExpired:
+            pass  # The worker has stopped reading. Finish its partial capture.
+    try:
+        return child.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        for pipe in (child.stdout, child.stderr):
+            if pipe is not None:
+                pipe.close()
+        child.wait(timeout=5)
+        raise
 
 
 class Checks:
@@ -131,14 +170,17 @@ class Checks:
         self.env = dict(env) if env is not None else None
 
     def check(self, name, command, cwd, code=0, out=None, err=(),
-              broken_pipe=False, options=None, validate=None):
+              broken_pipe=False, options=None, validate=None, interact=None,
+              validate_error=None):
         started = datetime.datetime.now(datetime.timezone.utc).isoformat()
         try:
-            actual, stdout, stderr = run(command, cwd, broken_pipe, env=self.env)
-        except (OSError, subprocess.TimeoutExpired) as error:
+            actual, stdout, stderr = run(
+                command, cwd, broken_pipe, env=self.env, interact=interact,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             raise ValueError(
                 f"{name}: command={shlex.join(map(str, command))}; "
-                f"expected completion within {WATCHDOG}s; {error}"
+                f"expected exchange and completion within {WATCHDOG}s; {error}"
             ) from error
         failures = []
         if actual != code:
@@ -163,11 +205,14 @@ class Checks:
                 failures.append(
                     f"expected options {sorted(options)}, got {sorted(actual_options)}"
                 )
-        if validate is not None:
-            try:
-                validate(stdout)
-            except ValueError as error:
-                failures.append(f"invalid JSON evidence: {error}")
+        for stream, output, validator in (
+            ("stdout", stdout, validate), ("stderr", stderr, validate_error),
+        ):
+            if validator is not None:
+                try:
+                    validator(output)
+                except ValueError as error:
+                    failures.append(f"invalid {stream} evidence: {error}")
         if failures:
             raise ValueError(
                 f"{name}: command={shlex.join(map(str, command))}; cwd={cwd}\n"
@@ -190,7 +235,8 @@ class Checks:
         elif command != "ports":
             expected.add("port")
             if command in ("info", "watch"):
-                expected.update(("verbose", "timeout", "init-timeout", "startup-delay"))
+                expected.update(("tcp-host", "tcp-port", "verbose", "timeout",
+                                 "init-timeout", "startup-delay"))
                 if command == "watch":
                     expected.add("duration")
         usage = f"Usage: meshctl {command} " if command else "Usage: meshctl [options]"
@@ -200,7 +246,8 @@ class Checks:
         arguments = ["datagram"] + ([operation] if operation else []) + ["--help"]
         expected = {"help"}
         if operation:
-            expected.update(("json", "verbose", "profile", "record", "port", "timeout", "init-timeout",
+            expected.update(("json", "verbose", "profile", "record", "port",
+                             "tcp-host", "tcp-port", "timeout", "init-timeout",
                              "startup-delay", "task-timeout"))
             if operation == "listen":
                 expected.add("all-data-types")
@@ -373,19 +420,25 @@ def main():
         expected_version = f"meshctl {args.expected_version}\n"
         checks = Checks()
         rejections = [
-            (["info"], "--port"),
-            (["watch"], "--port"),
+            (["info"], "Select a connection"),
+            (["watch"], "Select a connection"),
             (["info", "--port="], "--port"),
             (["watch", "--port", " \t "], "--port"),
-            (["info", "--timeout=0"], "--timeout"),
-            (["info", "--init-timeout=86401"], "--init-timeout"),
-            (["watch", "--duration=NaN"], "--duration"),
-            (["watch", "--startup-delay=-1"], "--startup-delay"),
+            (["info", "--tcp-host=127.0.0.1"],
+             "Error: --tcp-host and --tcp-port must be supplied together."),
+            (["watch", "--tcp-port=5050"],
+             "Error: --tcp-host and --tcp-port must be supplied together."),
+            (["port-check", "--tcp-port=5050"], "Invalid command syntax"),
+            (["ports", "--tcp-host=127.0.0.1"], "Invalid command syntax"),
+            (["info", "--port=unused", "--timeout=0"], "--timeout"),
+            (["info", "--port=unused", "--init-timeout=86401"], "--init-timeout"),
+            (["watch", "--port=unused", "--duration=NaN"], "--duration"),
+            (["watch", "--port=unused", "--startup-delay=-1"], "--startup-delay"),
             (["port-check"], "--port"),
             (["port-check", "--port", " \t "], "--port"),
             (["unknown-command"], "Invalid command syntax"),
             (["--unknown-option"], "Invalid command syntax"),
-            (["datagram", "send"], "--port"),
+            (["datagram", "send"], "Select a connection"),
             (["datagram", "unknown"], "Invalid command syntax"),
             (["datagram", "listen", "--help", "extra"], "Invalid command syntax"),
             (["datagram", "ping", "--port=unused", "--task-timeout=0"], "--task-timeout"),
@@ -410,6 +463,8 @@ def main():
                 )
             with tempfile.TemporaryDirectory(prefix=f"meshchan {label} sqlite ") as data:
                 business_checks(checks, label, prefix, CLI, Path(data))
+            with tempfile.TemporaryDirectory(prefix=f"meshchan {label} tcp ") as data:
+                tcp_product_checks(checks, label, prefix, CLI, Path(data))
             if sys.platform == "linux":
                 for arguments in (["ports"], ["ports", "--json"]):
                     checks.check(
@@ -443,8 +498,8 @@ def main():
             checks.help("relocated: info help", relocated, destination, "info")
             checks.datagram_help("relocated: ping help", relocated, destination, "ping")
             checks.check(
-                "relocated: missing port", relocated + ["info"], destination,
-                code=64, err=("Error:", "--port", "meshctl --help"),
+                "relocated: missing connection selection", relocated + ["info"], destination,
+                code=64, err=("Error: Select a connection", "--tcp-host", "meshctl --help"),
             )
             business_checks(checks, "relocated", relocated, destination,
                             destination / "explicit business data")
@@ -459,6 +514,10 @@ def main():
             )
             evidence = args.evidence_directory or destination / 'recording evidence'
             evidence.mkdir(parents=True, exist_ok=False)
+            tcp_recording_checks(
+                checks, relocated, destination, evidence / "TCP recorded database",
+                args.expected_version,
+            )
             for label, probe in [('source', [str(args.dart), '--enable-asserts', 'run', str(CLI / 'tool/datagram_acceptance.dart')]),
                                  ('native', [str(acceptance)])]:
                 data = evidence / (label + ' recorded database')
@@ -475,6 +534,7 @@ def main():
         print(f"PASS: {checks.count} process checks on {sys.platform}; "
               "CLI, observation, and development acceptance bundles contain native assets; "
               "five datagram scenarios passed in source and AOT; "
+              "product source and AOT used owned TCP peers; "
               "product source/AOT/relocated entries committed and reopened real SQLite.")
         return 0
     except (OSError, ValueError, argparse.ArgumentTypeError) as error:

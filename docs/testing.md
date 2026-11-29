@@ -6,6 +6,10 @@ system-assigned ports. Deterministic tests control backpressure and the
 resource-release barriers. See the [2B.2 validation record](validation/phase-2b2-tcp-transport.md)
 for commands, server-side disconnect evidence, and deployment limits.
 
+The CLI suite and the shared smoke exercise explicit TCP through both product
+entry points. See [product CLI TCP](#product-cli-tcp-2b3) for the fixtures and
+software evidence boundaries.
+
 The source-only openHop peer has explicit bounded delayed-OK compatibility via
 `session.sendConfirmationSeconds`; it does not change USB defaults or require
 remote service changes. See the [client validation](validation/phase-1d11-delayed-ok-client.md)
@@ -498,6 +502,33 @@ part of this procedure. Native build hooks still require a compiler/platform SDK
 historical commit. See the [1B.8 dated execution record](development.md#1b8-software-validation-on-november-10-2026)
 and the retained [1A.8 record](development.md#step-8-software-validation-on-november-9-2026).
 
+## Product CLI TCP (2B.3)
+
+From `apps/meshctl`, run the focused checks with the repository SDK:
+
+```sh
+dart test --concurrency=1 --reporter expanded \
+  test/connection_cli_test.dart test/session_cli_test.dart \
+  test/business_datagram_test.dart test/datagram_storage_signals_test.dart \
+  test/datagram_failure_priority_test.dart test/business_history_test.dart \
+  test/tcp_cli_loopback_test.dart
+```
+
+Controlled gates assert observation and finalization order. The TCP test uses
+the default CLI factory with an owned IPv4 loopback listener on a system-assigned
+port. The peer proves client EOF while it still owns the socket. Its watchdogs
+bound test operations and teardown. The CLI retains its ordinary cleanup path.
+
+The shared smoke below runs actual source and native product processes against
+owned peers. It observes initialization and finite sending, signals during an
+accepted connection's initialization wait, disconnect, and failed final output.
+It also runs a recorded TCP send in the relocated full product bundle and uses
+product History and safe export to verify the saved result. These synthetic
+responses and inbox entries exercise software behavior. Real openHop reply
+ownership, shared inbox behavior on the deployment, and RF remain part of
+the [first deployment qualification](validation/phase-2b1-tcp-contract.md#first-deployment-qualification).
+[2B.3 validation commands and results](validation/phase-2b3-cli-tcp.md)
+
 ## Shared smoke contract and CI
 
 `python3 tool/smoke_cli.py --help` describes the four required paths. Paths are
@@ -510,22 +541,23 @@ bundle separate from the observation and development acceptance bundles.
 
 The retained process cases cover source/native no-argument help, help/version,
 all four original command help option sets, datagram group/four leaf help,
-group-without-operation help, 16 invalid argument cases per CLI entry,
+group-without-operation help, invalid argument cases per CLI entry,
 source/native observation usage with absent/blank input, a native broken pipe,
 and four relocated entry checks. Two additional process cases execute the fixed
-datagram probe in source and AOT: 69 checks on macOS, 73 on Linux for the current
-script. The script counts actual completed checks; its success line is not a
-fixed historical count. No real hardware command is executed. The version
+datagram probe in source and AOT. The product TCP cases above run in the same
+smoke. The script counts actual completed checks and uses owned fixtures. The version
 expectation comes from the existing `lib/src/version.dart` constant. Linux adds
 four actual `ports` / `ports --json` source/native refusal cases: exit 69, empty stdout, the exact pinned backend safety
 diagnostic, and no unhandled exception/application stack. macOS prints an
 explicit Linux-only non-applicability notice and never runs `ports`.
 
-Every child runs serially with closed stdin, captured/drained output, and a
-60-second watchdog. A timeout fails the script and kills/reaps only the child's
-new process group, including its build-hook descendants. The script never adds a
-timeout to production cleanup. Usage failures require 64 and empty stdout;
-source build-hook stderr may coexist with the required specific diagnostic.
+Every child runs serially with closed stdin and captured output. In TCP cases,
+stdout and stderr drain during the exchange. The same 60-second watchdog
+bounds the exchange and process completion. A timeout fails the script and
+kills/reaps only the child's new process group, including its build-hook
+descendants. The script never adds a timeout to production cleanup. Usage
+failures require 64 and empty stdout. Source build-hook stderr may coexist with
+the required specific diagnostic.
 
 The native broken-pipe case closes the OS pipe's read end **before** child
 startup, connects stdout to the write end, and closes the parent's write copy.
@@ -535,7 +567,8 @@ sink tests separately prove session cleanup on output failure.
 
 Relocation copies the **whole** CLI bundle into a temporary directory outside the
 checkout, uses that directory as cwd, and checks version, info help, datagram ping
-help, and missing port rejection. Executables and `lib/liblibserialport_plus.dylib` (macOS) or
+help, missing connection rejection, and a recorded TCP send with History and
+safe export. Executables and `lib/liblibserialport_plus.dylib` (macOS) or
 `lib/liblibserialport_plus.so` (Linux) must be nonempty in both original bundles;
 the relocated CLI assets are checked again. The separate development bundle's
 asset is also checked. No library path is redirected to a

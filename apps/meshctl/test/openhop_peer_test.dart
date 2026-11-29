@@ -424,6 +424,8 @@ void main() {
   );
   test('configuration and URI validation are inert and do not echo input', () {
     for (final option in [
+      '--tcp-host=companion.example',
+      '--tcp-port=5050',
       '--profile=SECRET_PROFILE',
       '--record',
       '--all-data-types',
@@ -458,6 +460,32 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test(
+    'development Info keeps the endpoint label in its session snapshot',
+    () async {
+      final config = OpenHopPeerConfig(
+        _json(Uri.parse('http://127.0.0.1/'), 'info'),
+        'info',
+      );
+      final transport = _OkThenFailureTransport();
+      final out = StringBuffer();
+      final code = await runOpenHopPeer(
+        config,
+        output: CliOutput(out, StringBuffer()),
+        createTransport: () => transport,
+      );
+      expect(code, 0);
+      expect(transport.sent, [0x16, 1]);
+      final end =
+          jsonDecode(const LineSplitter().convert(out.toString()).last) as Map;
+      final snapshot = end['result']['session'] as Map;
+      expect(snapshot['port'], 'loopback');
+      expect(snapshot['sessionClosed'], true);
+      expect(snapshot['device']['protocolVersion'], 14);
+      expect(snapshot.containsKey('connection'), false);
+    },
+  );
 
   test(
     'binary split and coalesced frames plus independent full TX vector',

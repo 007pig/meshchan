@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +39,43 @@ class DeliveryEnvironmentTest(unittest.TestCase):
                 result = checks.check('explicit child environment', [sys.executable, '-c',
                     f'import os; print(os.environ[{variable!r}])'], self.root, out='prepared')
         self.assertEqual(result, 'prepared\n')
+
+    def test_smoke_interaction_failure_preserves_child_diagnostics(self):
+        def failed_exchange(child, _):
+            self.assertEqual(child.wait(timeout=5), 64)
+            raise ValueError('Product exited before connecting')
+
+        command = [sys.executable, '-c',
+                   'import sys; print("fixture", file=sys.stderr); sys.exit(64)']
+        with self.assertRaisesRegex(ValueError, 'exited before connecting') as failure:
+            smoke_cli.run(command, self.root, interact=failed_exchange)
+        self.assertIn("actual stderr='fixture\\n'", str(failure.exception))
+
+    def test_smoke_drains_both_outputs_during_interaction(self):
+        ready = self.root / 'child-ready'
+        output_size = 1024 * 1024
+        command = [sys.executable, '-c',
+                   'from pathlib import Path\n'
+                   'import sys\n'
+                   'size = int(sys.argv[2])\n'
+                   'sys.stderr.write("e" * size)\n'
+                   'sys.stderr.flush()\n'
+                   'sys.stdout.write("o" * size)\n'
+                   'sys.stdout.flush()\n'
+                   'Path(sys.argv[1]).touch()\n', str(ready), str(output_size)]
+
+        def await_ready(_, deadline):
+            while not ready.exists():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Child did not reach the interaction')
+                time.sleep(min(remaining, 0.01))
+
+        with patch.object(smoke_cli, 'WATCHDOG', 5):
+            code, stdout, stderr = smoke_cli.run(command, self.root, interact=await_ready)
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, 'o' * output_size)
+        self.assertEqual(stderr, 'e' * output_size)
 
     def test_compatibility_supplies_apple_first_environment(self):
         class ReachedChecks(Exception):
@@ -173,8 +211,11 @@ class DeliveryEnvironmentTest(unittest.TestCase):
             '--observation-bundle', str(bundle), '--datagram-acceptance-bundle', str(bundle),
             '--evidence-directory', relative]
         with patch.object(sys, 'argv', argv), patch.object(smoke_cli, 'Checks', CaptureChecks), \
-                patch.object(smoke_cli, 'bundle_executable', return_value=dart), \
+                patch.object(smoke_cli, 'bundle_executable',
+                             side_effect=lambda path, name: path / 'bin' / name), \
                 patch.object(smoke_cli, 'business_checks'), \
+                patch.object(smoke_cli, 'tcp_product_checks'), \
+                patch.object(smoke_cli, 'tcp_recording_checks') as tcp_recording, \
                 patch.object(smoke_cli, 'nonempty_history_checks', side_effect=capture_history), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(smoke_cli.main(), 0)
@@ -183,6 +224,11 @@ class DeliveryEnvironmentTest(unittest.TestCase):
         for data, cwd in recorded_paths + history_paths:
             self.assertTrue(data.is_absolute(), f'{data} would change under child cwd {cwd}')
             self.assertEqual(data.parent, evidence.resolve())
+        tcp_recording.assert_called_once()
+        _, prefix, cwd, data, _ = tcp_recording.call_args.args
+        self.assertEqual(data.parent, evidence.resolve())
+        self.assertFalse(cwd.is_relative_to(smoke_cli.ROOT))
+        self.assertTrue(Path(prefix[0]).is_relative_to(cwd))
         self.assertTrue((evidence / 'process-checks.json').is_file())
 
     def sdk_fixture(self):

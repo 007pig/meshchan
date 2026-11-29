@@ -2,13 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart' show CompanionTransport;
+import 'package:meshcore_link/meshcore_link.dart'
+    show CompanionTransport, TcpTarget;
 import 'package:meshctl/meshctl.dart';
 import 'package:test/test.dart';
 
 import '../../../packages/meshchan_core/test/history/support.dart' as f;
-import 'datagram_cli_test.dart' show args;
+import 'datagram_cli_test.dart'
+    show args, tcpArgs, tcpDatagramHost, tcpDatagramPort;
 import 'session_cli_test.dart' show ControlledSink;
+import 'support/audited_storage.dart';
+
+const _watchdog = Duration(seconds: 10);
 
 /// Gates host Futures around real SQLite; no repository or recording is faked.
 final class StorageGates implements CoreStorage {
@@ -91,10 +96,12 @@ void main() {
   });
   tearDown(() => fixture.close());
   for (final record in [false, true]) {
+    final mode = record ? 'TCP recorded' : 'USB unrecorded';
+    final arguments = record ? [...tcpArgs('send'), '--record'] : args('send');
     for (final signal in CliStopRequest.values) {
       for (final phase in ['open', 'resolve', 'close']) {
         test(
-          '${record ? 'recorded' : 'unrecorded'} $signal during $phase retains ownership and cancellation',
+          '$mode $signal during $phase retains ownership and cancellation',
           () async {
             final storage = StorageGates(await fixture.open(), phase);
             final t = successfulSend();
@@ -114,17 +121,18 @@ void main() {
             var ended = false;
             final pending =
                 runCli(
-                  [
-                    '--data-dir',
-                    fixture.directory.path,
-                    ...args('send'),
-                    if (record) '--record',
-                  ],
+                  ['--data-dir', fixture.directory.path, ...arguments],
                   output: out,
                   error: err,
                   openStorage: (_) => storage.open(),
-                  createTransport: (_) {
+                  createTransport: (target) {
                     factories++;
+                    if (record) {
+                      expect(
+                        target,
+                        TcpTarget(host: tcpDatagramHost, port: tcpDatagramPort),
+                      );
+                    }
                     return t;
                   },
                   stopRequests: stops.stream,
@@ -133,16 +141,22 @@ void main() {
                   return code;
                 });
             try {
-              await storage.entered.future;
+              await storage.entered.future.timeout(_watchdog);
               stops.add(signal);
               await f.turns();
               expect(ended, false);
               expect(out.toString(), isEmpty);
+              expect(subscriptions, 1);
+              expect(cancellations, 0);
             } finally {
               storage.release.complete();
+              try {
+                await pending.timeout(_watchdog);
+              } finally {
+                await stops.close().timeout(_watchdog);
+              }
             }
             final code = await pending;
-            await stops.close();
             expect(
               code,
               signal == CliStopRequest.sigint ? 130 : 143,
@@ -179,6 +193,7 @@ void main() {
     }
   }
   for (final record in [false, true]) {
+    final arguments = record ? [...tcpArgs('send'), '--record'] : args('send');
     for (final phase in ['open', 'resolve', 'close']) {
       test(
         '${record ? 'recorded' : 'unrecorded'} source error during $phase closes before propagation',
@@ -220,14 +235,16 @@ void main() {
       );
     }
     test(
-      '${record ? 'recorded' : 'unrecorded'} awaits real source cancellation after database close',
+      '${record ? 'TCP recorded' : 'USB unrecorded'} awaits real source cancellation after SQLite close',
       () async {
-        final storage = StorageGates(await fixture.open(), 'none');
+        final barrier = CloseBarrier();
+        final storage = AuditedStorage(await fixture.open(control: barrier));
         final t = successfulSend();
         final entered = Completer<void>(), release = Completer<void>();
+        StorageState? stateAtCancel;
         final stops = StreamController<CliStopRequest>(
           onCancel: () {
-            expect(storage.state, StorageState.closed);
+            stateAtCancel = storage.state;
             entered.complete();
             return release.future;
           },
@@ -236,37 +253,51 @@ void main() {
         var ended = false;
         final pending =
             runCli(
-              [
-                '--data-dir',
-                fixture.directory.path,
-                ...args('send'),
-                if (record) '--record',
-              ],
+              ['--data-dir', fixture.directory.path, ...arguments],
               output: out,
               error: err,
-              openStorage: (_) => storage.open(),
+              openStorage: (_) async => storage,
               createTransport: (_) => t,
               stopRequests: stops.stream,
             ).then((code) {
               ended = true;
               return code;
             });
-        await entered.future;
-        await f.turns();
-        expect(ended, false);
-        expect(out.toString(), isEmpty);
-        release.completeError(StateError('SECRET_SIGNAL_CANCEL'));
-        expect(await pending, 69);
-        final data = jsonDecode(out.toString());
-        expect(data['signalCleanup']['state'], 'failed');
-        if (record) {
-          expect(data['recording']['fullySuccessful'], true);
-          expect(data['cleanup']['hostSubscriptions']['state'], 'succeeded');
+        try {
+          await barrier.entered.future.timeout(_watchdog);
+          expect(storage.state, StorageState.closing);
+          expect(entered.isCompleted, false);
+          expect(ended, false);
+          expect(out.toString(), isEmpty);
+          await expectLater(
+            fixture.open().timeout(_watchdog),
+            throwsA(f.coreError(CoreErrorCode.dataDirectoryBusy)),
+          );
+          barrier.release.complete();
+          await entered.future.timeout(_watchdog);
+          expect(stateAtCancel, StorageState.closed);
+          expect(ended, false);
+          expect(out.toString(), isEmpty);
+          release.completeError(StateError('SECRET_SIGNAL_CANCEL'));
+          expect(await pending.timeout(_watchdog), 69);
+          final data = jsonDecode(out.toString());
+          expect(data['signalCleanup']['state'], 'failed');
+          if (record) {
+            expect(data['recording']['fullySuccessful'], true);
+            expect(data['cleanup']['hostSubscriptions']['state'], 'succeeded');
+          }
+          expect('$out$err', isNot(contains('SECRET_SIGNAL_CANCEL')));
+          expect(storage.closes, 1);
+          expect(t.sent.where((b) => b[0] == 0x3e), hasLength(1));
+        } finally {
+          if (!barrier.release.isCompleted) barrier.release.complete();
+          if (!release.isCompleted) release.complete();
+          try {
+            await pending.timeout(_watchdog);
+          } finally {
+            await stops.close().timeout(_watchdog);
+          }
         }
-        expect('$out$err', isNot(contains('SECRET_SIGNAL_CANCEL')));
-        expect(storage.closes, 1);
-        expect(t.sent.where((b) => b[0] == 0x3e), hasLength(1));
-        await stops.close();
       },
     );
     test(

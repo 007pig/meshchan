@@ -1,6 +1,22 @@
 import 'package:args/args.dart';
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart' show UsbSerialTarget;
+import 'package:meshcore_link/meshcore_link.dart'
+    show ConnectionTarget, TcpTarget, UsbSerialTarget;
+
+const connectionUsage = '(--port <path> | --tcp-host <host> --tcp-port <port>)';
+
+ArgParser addConnectionOptions(ArgParser parser) => parser
+  ..addOption('port', help: 'Exact, explicitly selected serial port path.')
+  ..addMultiOption(
+    'tcp-host',
+    splitCommas: false,
+    help: 'TCP host (ASCII DNS, IPv4, or bare IPv6). Specify once.',
+  )
+  ..addMultiOption(
+    'tcp-port',
+    splitCommas: false,
+    help: 'TCP port, decimal (1..65535). Specify once.',
+  );
 
 String requiredPortOption(ArgResults args) {
   final port = args.option('port');
@@ -13,8 +29,56 @@ String requiredPortOption(ArgResults args) {
   return port;
 }
 
-UsbSerialTarget requiredUsbTarget(ArgResults args) =>
-    UsbSerialTarget(portPath: requiredPortOption(args));
+ConnectionTarget requiredConnectionTarget(ArgResults args) {
+  final usb = args.wasParsed('port');
+  final tcpHost = args.wasParsed('tcp-host');
+  final tcpPort = args.wasParsed('tcp-port');
+  if (usb) {
+    if (tcpHost || tcpPort) {
+      throw const FormatException(
+        '--port cannot be combined with TCP options.',
+      );
+    }
+    return UsbSerialTarget(portPath: requiredPortOption(args));
+  }
+  if (tcpHost != tcpPort) {
+    throw const FormatException(
+      '--tcp-host and --tcp-port must be supplied together.',
+    );
+  }
+  if (!tcpHost) {
+    throw const FormatException('Select a connection with $connectionUsage.');
+  }
+
+  // Retain each occurrence so a later value cannot hide an invalid one.
+  final hosts = args.multiOption('tcp-host');
+  final ports = args.multiOption('tcp-port');
+  if (hosts.length != 1 || ports.length != 1) {
+    throw const FormatException(
+      '--tcp-host and --tcp-port must each be supplied exactly once.',
+    );
+  }
+
+  var port = 0;
+  for (final unit in ports.single.codeUnits) {
+    if (unit < 0x30 || unit > 0x39) throw _invalidTcpPort;
+    port = port * 10 + unit - 0x30;
+    if (port > 65535) throw _invalidTcpPort;
+  }
+  if (port == 0) throw _invalidTcpPort;
+
+  try {
+    return TcpTarget(host: hosts.single, port: port);
+  } on ArgumentError {
+    throw const FormatException(
+      '--tcp-host must be an ASCII DNS name, IPv4 address, or bare IPv6 address.',
+    );
+  }
+}
+
+const _invalidTcpPort = FormatException(
+  '--tcp-port must be an ASCII decimal integer in 1..65535.',
+);
 
 int decimalOption(
   ArgResults args,

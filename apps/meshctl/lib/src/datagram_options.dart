@@ -14,7 +14,7 @@ ArgParser datagramParser() {
     final sends = operation != 'listen';
     final diagnostic = operation == 'ping' || operation == 'respond';
     final receives = operation != 'send';
-    final leaf = ArgParser()
+    final leaf = addConnectionOptions(ArgParser())
       ..addFlag(
         'help',
         abbr: 'h',
@@ -32,10 +32,6 @@ ArgParser datagramParser() {
         abbr: 'v',
         negatable: false,
         help: 'Write safe structural diagnostics to stderr.',
-      )
-      ..addOption(
-        'port',
-        help: 'Required exact, explicitly selected serial port path.',
       )
       ..addOption(
         'timeout',
@@ -160,13 +156,13 @@ String datagramHelp(ArgParser group, [String? operation]) => operation == null
           '  ping     Run one exact diagnostic PING/PONG round trip.\n'
           '  respond  Run a finite diagnostic responder.\n\n'
           'Put business options after the operation. Run "meshctl datagram <operation> --help".'
-    : 'Usage: meshctl datagram $operation [options]\n\n${group.commands[operation]!.usage}\n\n'
-          'Initializes with DEVICE_QUERY and APP_START. Heltec V4.3 USB compatibility adds one completion query. Opening may reset boards. No retry.\n'
+    : 'Usage: meshctl datagram $operation $connectionUsage [options]\n\n${group.commands[operation]!.usage}\n\n'
+          'Initializes with DEVICE_QUERY and APP_START. Heltec V4.3 USB compatibility adds one completion query. Opening USB may reset boards. No retry.\n'
           'Protocol integers accept strict decimal or 0x/0X HEX; times/counts are decimal only.\n'
           'Route/path validity and the full encoded byte budget are checked before I/O.\n'
           'Values resolve from explicit options, then the selected/default profile, then program defaults.\n'
           'Every invocation opens business storage, even without --record.\n'
-          '--port and send/ping content must be supplied on this invocation.\n'
+          'Select a connection explicitly. Supply send/ping content on this invocation.\n'
           '--record listen emits one final summary end, without per-datagram events.\n'
           'Cleanup and output may remain pending beyond --task-timeout.\n'
           '${operation == 'send' ? 'Success means local write and device acceptance, not remote delivery.' : 'Consumes the shared inbox, including ordinary chat and other applications.\nFiltering occurs after consumption; all entries consume max-entries. Chat bodies are discarded.'}';
@@ -177,7 +173,7 @@ final class DatagramOptions {
     : operation = args.name!,
       json = args.flag('json'),
       verbose = args.flag('verbose'),
-      target = requiredUsbTarget(args) {
+      target = requiredConnectionTarget(args) {
     requestTimeout = Duration(seconds: _integer(args, 'timeout', 1, 86400)!);
     initializationTimeout = Duration(
       seconds: _integer(args, 'init-timeout', 1, 86400)!,
@@ -617,7 +613,7 @@ final class DatagramInput {
       json = args.flag('json'),
       verbose = args.flag('verbose'),
       record = args.flag('record'),
-      target = requiredUsbTarget(args) {
+      target = requiredConnectionTarget(args) {
     parameters = ParameterInput(args, operation);
     if (args.wasParsed('profile')) profileId = LocalId(args.option('profile')!);
     if (operation == 'send' || operation == 'ping') {

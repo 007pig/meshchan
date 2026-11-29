@@ -414,5 +414,5 @@ release on the same target.
 | 6 | Completed | The [public factory](#step-6-factory-handoff) creates fresh USB transports and reports typed errors for TCP and BLE. [Validation record](../validation/phase-2a6-transport-factory.md) |
 | 7 | Completed | The [CLI session and datagram entry points](#step-7-cli-handoff) pass exact USB targets to the typed factory. [Validation record](../validation/phase-2a7-cli-connection-targets.md) |
 | 8 | Completed | [App Check and Diagnostic requests and worker factories](#step-8-app-handoff) use typed targets. [Validation record](../validation/phase-2a8-app-connection-targets.md) |
-| 9 | Planned | Run integrated 2A regressions and build verification across the migrated entry points. |
+| 9 | Completed | The [integration regression record](../validation/phase-2a9-integration-regression.md) covers the migrated entry points, workspace tests, local builds and runtime, App worker and CLI AOT handoff, and private BLE probe software. |
 | 10 | Planned | Record 2A delivery and hand off later-phase work. |

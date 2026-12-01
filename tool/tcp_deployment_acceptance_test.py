@@ -1034,6 +1034,27 @@ class ExecutionTest(unittest.TestCase):
                            **span, evidence_files=[attachment])
         self.assertEqual(acceptance.read_registry(self.h.evidence), after)
 
+        for defect in ('missing-original', 'foreign-original', 'later-original', 'missing-original-attachment'):
+            with self.subTest(supplement=defect):
+                archive = self.h.root / defect
+                shutil.copytree(self.h.evidence, archive)
+                archived_original = archive / original.relative_to(self.h.evidence)
+                rows = after
+                if defect == 'missing-original':
+                    shutil.rmtree(archived_original)
+                    rows = [row for row in rows if row != original_record]
+                elif defect == 'foreign-original':
+                    rows = after[:-1] + [dict(after[-1], supplementsReceiptId=air_only.name)]
+                elif defect == 'later-original':
+                    rows = [row for row in rows if row != original_record] + [original_record]
+                else:
+                    (archived_original / acceptance._attachment_name(radio_attachment)).unlink()
+                (archive / 'registry.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                broken = acceptance.summarize(archive, [self.plan_path])
+                self.assertFalse(broken['integrity']['ok'])
+                self.assertTrue(any('raw RF supplement' in reason for reason in broken['integrity']['problems']))
+                self.assertEqual(broken['cases'][listen]['verdict'], 'UNVERIFIED')
+
         receipt = json.loads((retained / 'receipt.json').read_text())
         start = acceptance.parse_utc(radio_body['transmittedUtc'], 'transmittedUtc')
         bad_bodies = [radio_body, dict(body, payloadSha256='0' * 64),
@@ -1333,7 +1354,7 @@ class ExecutionTest(unittest.TestCase):
         pending = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(pending['applicationSends'], {'known': 1, 'upperBound': 2, 'allKnown': False})
         self.h.quiet(self.plan_path, self.sha, 'C4-send-err')
-        with self.assertRaisesRegex(acceptance.AcceptanceError, 'send ceiling'):
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
             self.h.run(self.plan_path, 'C4-send-err', auth)
         ids = self.case('A2-app-diagnostic')['recipe']['ids']
         body = {**self.app_common(), 'appSends': 1,
@@ -1350,6 +1371,8 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(sum(i['sendUpperBound'] for i in sends), 2)  # counterpart PONG and the App PING
         settled = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(settled['applicationSends'], {'known': 2, 'upperBound': 2, 'allKnown': True})
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'send ceiling'):
+            self.h.run(self.plan_path, 'C4-send-err', auth)
         wrong_ids = dict(body, diagnostic=dict(body['diagnostic'], localId=ids[1], peerId=ids[0]))
         case = self.case('A2-app-diagnostic')
         lookup = lambda **_: {'counterpartResponded': True, 'verdict': 'PASS',
@@ -1367,7 +1390,7 @@ class ExecutionTest(unittest.TestCase):
         self.assertGreater(later_counterpart['startedUtc'], counterpart['endedUtc'])
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, case['id'])['verdict'], 'PASS')
 
-    def test_a2_zero_send_receipt_releases_only_the_app_reservation(self):
+    def test_a2_only_matching_receipt_releases_app_reservations(self):
         app_case, controlled_err = 'A2-app-diagnostic', 'C4-send-err'
         self.h.exclusive(self.plan_path, self.sha)
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -1375,25 +1398,81 @@ class ExecutionTest(unittest.TestCase):
                        source='operator-controlled-observation', touches=True,
                        started=(now - datetime.timedelta(milliseconds=600)).isoformat(),
                        ended=(now - datetime.timedelta(milliseconds=300)).isoformat())
+        o3 = 'O3-check-then-diagnostic'
+        ordering = [event('dispatched', 'A'), event('written', 'A', destination='A'), event('localRelease', 'A'),
+                    event('remoteQuiescent', 'A'), event('accepted', 'B'), event('written', 'B', destination='B')]
+        self.h.receipt(self.plan_path, self.sha, o3, 'ownership', {'mode': 'reply-binding', 'events': ordering},
+                       source='server-instrumentation', touches=True,
+                       started=(now - datetime.timedelta(milliseconds=250)).isoformat(),
+                       ended=(now - datetime.timedelta(milliseconds=150)).isoformat())
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, o3)['verdict'], 'PASS')
         self.h.quiet(self.plan_path, self.sha, app_case)
         send = send_facts(accepted=False) | {'localWriteCompleted': True}
         failure = {'session': {'kind': 'deviceRejected', 'commandOpcode': 0x3E, 'deviceErrorCode': 2}}
         self.h.scenarios({'respond:usb': {'sleep': 0.3, 'stdout': datagram('respond', respond_result())},
                           'send:tcp': {'stdout': datagram('send', {'send': send}, 69, 'task_failure', failure),
                                        'exit': 69}})
-        auth = self.h.authorize(self.sha, [app_case, controlled_err], sends=2)
+        auth = self.h.authorize(self.sha, [app_case, controlled_err], sends=3)
         self.assertEqual(self.h.run(self.plan_path, app_case, auth, role='counterpart'), 0)
         counterpart = self.h.verdict(self.plan_path, self.sha, app_case + '#counterpart')
         self.h.quiet(self.plan_path, self.sha, controlled_err)
-        with self.assertRaisesRegex(acceptance.AcceptanceError, 'send ceiling'):
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
             self.h.run(self.plan_path, controlled_err, auth)
-        self.h.receipt(self.plan_path, self.sha, app_case, 'app', dict(self.app_common(), appSends=0),
-                       source='operator-controlled-observation', touches=True,
-                       started=counterpart['startedUtc'], ended=counterpart['endedUtc'])
-        self.assertEqual(self.h.verdict(self.plan_path, self.sha, app_case)['verdict'], 'FAIL')
+
+        no_send = dict(self.app_common(), appSends=0)
+        reported = {'source': 'operator-controlled-observation', 'touches': True,
+                    'started': counterpart['startedUtc'], 'ended': counterpart['endedUtc']}
+        later = acceptance.parse_utc(reported['started'], 'startedUtc') + datetime.timedelta(milliseconds=5)
+        mismatch = dict(reported, digest='f' * 64, started=later.isoformat())
+        before = acceptance.read_registry(self.h.evidence)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)deployment'):
+            self.h.receipt(self.plan_path, self.sha, app_case, 'app', no_send, **mismatch)
+        self.assertEqual(acceptance.read_registry(self.h.evidence), before)
+        self.assertFalse((self.h.evidence / 'receipts' / app_case).exists())
+        # Model a legacy ingest made before App receipts were scope-checked.
+        with mock.patch.object(acceptance, '_app_receipt_in_scope', return_value=True):
+            self.h.receipt(self.plan_path, self.sha, app_case, 'app', no_send, **mismatch)
+        pending = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(pending['cases'][app_case]['verdict'], 'UNVERIFIED')
+        self.assertEqual(pending['applicationSends'], {'known': 1, 'upperBound': 2, 'allKnown': False})
+        [unsettled] = [row for row in self.h.state(self.plan_path)['timeline'] if row['caseId'] == app_case]
+        self.assertIsNone(unsettled['endedUtc'])
+        self.assertFalse(unsettled['settled'])
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
+            self.h.run(self.plan_path, controlled_err, auth)
+
+        unverified = dict(reported, source='operator-report', started=later.isoformat())
+        sources = set(self.h.root.glob('receipt-*.json'))
+        prior = acceptance.read_registry(self.h.evidence)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)independent|reservation'):
+            self.h.receipt(self.plan_path, self.sha, app_case, 'app', no_send, **unverified)
+        self.assertEqual(acceptance.read_registry(self.h.evidence), prior)
+        # A legacy same-scope report without independent attribution cannot settle the reservation either.
+        [unverified_path] = set(self.h.root.glob('receipt-*.json')) - sources
+        unverified_receipt, raw = acceptance.read_json(unverified_path)
+        acceptance._retain_receipt(self.h.evidence, self.plan_path, self.plan, self.sha, unverified_receipt, raw, [])
+        still_pending = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(still_pending['applicationSends'], pending['applicationSends'])
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
+            self.h.run(self.plan_path, controlled_err, auth)
+
+        ended = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.h.receipt(self.plan_path, self.sha, app_case, 'app', no_send,
+                       **dict(reported, ended=ended, unresolved=True))
+        actual = self.h.verdict(self.plan_path, self.sha, app_case)
+        self.assertEqual(actual['verdict'], 'FAIL')
+        self.assertEqual((actual['startedUtc'], actual['endedUtc']), (reported['started'], ended))
         confirmed = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(confirmed['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
-        self.assertEqual(self.h.run(self.plan_path, controlled_err, auth), 0)
+        [observed] = [row for row in self.h.state(self.plan_path)['timeline'] if row['caseId'] == app_case]
+        self.assertEqual((observed['startedUtc'], observed['endedUtc']), (unsettled['startedUtc'], ended))
+        self.assertFalse(observed['settled'])
+        self.assertTrue(observed['unresolvedRemoteWork'])
+        remaining = self.h.authorize(self.sha, [controlled_err], sends=2)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'quiescence'):
+            self.h.run(self.plan_path, controlled_err, remaining)
+        self.h.quiet(self.plan_path, self.sha, controlled_err, label='after-app')
+        self.assertEqual(self.h.run(self.plan_path, controlled_err, remaining), 0)
         used = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(used['applicationSends'], {'known': 2, 'upperBound': 2, 'allKnown': True})
 

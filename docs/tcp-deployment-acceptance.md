@@ -274,11 +274,14 @@ its peer ID. Then record:
 App receipts pass the same start gate after the fact. An A2 Diagnostic after A1
 Check without O3 or a quiescence receipt is `UNCONFIRMED`.
 
-Starting the A2 counterpart reserves the App's send allocation even while
-its receipt is pending. Report the actual App send count in `appSends`.
-Reconciliation replaces the reservation with that count. It retains the full
-count when a nonnegative integer exceeds the case allocation and marks that
-case `FAIL`.
+Starting the A2 counterpart reserves the App's send allocation and Companion
+ownership. Subsequent cases must wait for an independent App receipt from the
+same deployment that records the reserved run's start, end and remote
+disposition. A receipt can document an aborted attempt with zero sends.
+If the receipt leaves remote work unresolved, use the normal quiescence gate
+after the recorded end. Report the actual App send count in `appSends`.
+Reconciliation replaces the send reservation with that count. It retains
+the full count when it exceeds the case allocation and marks the case `FAIL`.
 
 ## Server-side observation in practice
 
@@ -372,8 +375,9 @@ plan and case ID to add its listener-delivery evidence. Copy
 and set the receipt span to cover the observed delivery. Attach the
 listener-delivery JSON for the original invocation. The tool checks the
 attachment against that invocation before registering the supplement.
-The original receipt and its attachments remain in the registry alongside
-the supplement.
+Keep the original receipt and its attachments in the registry alongside
+the supplement. Reconciliation checks the link and rolls back the
+qualification if the original evidence is missing or differs.
 
 ### Response timeout and controlled disconnect
 

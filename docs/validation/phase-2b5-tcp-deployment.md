@@ -23,7 +23,7 @@ user-supplied inputs and written authorization, it executed the CLI and signed
 App cases against the user's openHop deployment. Those results are under
 [live deployment status](#live-deployment-status) and the
 [authorized live follow-up](#authorized-live-follow-up). The latest
-[review reconciliation](#review-of-execution-and-qualification-boundaries)
+[review reconciliation](#review-of-app-ownership-and-receipt-lineage)
 records the current qualification. Replacement, manual retry, cross-interface
 ownership and the fault boundary remain unqualified.
 [Acceptance guide](../tcp-deployment-acceptance.md) ·
@@ -515,11 +515,12 @@ counted 18 application sends, all known.
 | CLI Info, Watch, controlled ERR, ping, respond, recorded, Cancel | QUALIFIED | C1, C2, C4, C6–C9 and C11 |
 | Raw send and listen over RF | Qualification withheld | The C3 retest and C5 establish local send or receive facts. The retained capture lacks the planned payload correlation required for each attempt. |
 | Real RF for exact diagnostic round trips | QUALIFIED for zero-hop Direct on `#ioi-test` in both directions | C6–C9 and C11 |
-| App Check, recorded Diagnostic with History and export, Cancel, normal Quit and reopen | QUALIFIED | A1–A4, each started after a captured or logged quiescence boundary |
-| Sequential Check → Diagnostic without a server boundary | NOT QUALIFIED | O3 cannot be observed with INFO logs. A2 passed only after an independent boundary. |
+| App Check | QUALIFIED | A1 has a captured quiescence boundary and its signed App receipt |
+| App recorded Diagnostic with History and export, Cancel, normal Quit and reopen | NOT QUALIFIED | A historical A2 reservation lacks its App closure receipt. The later A2–A4 product observations remain in the record. |
+| Sequential Check → Diagnostic without a server boundary | NOT QUALIFIED | O3 cannot be observed with INFO logs |
 | Replacement, manual retry after timeout or Cancel | NOT SUPPORTED | Source review shows late replies reach the current client. Behavior was not exercised. |
 | Cross-interface activity | UNVERIFIED | Other clients excluded by procedure and monitored. O5 not observable. |
-| CLI response budget (C10) | QUALIFIED | One 2 s live attempt with a confirmed counterpart PONG and an independently attributed late first transmission confirmation |
+| CLI response budget (C10) | NOT QUALIFIED | The live 2 s response-budget observation is retained. The unresolved earlier App reservation prevents qualification of the start boundary. |
 | Fault boundary (C12) | UNVERIFIED | Native CLI behavior verified on an owned loopback. Live C12 needs a reviewed fault method. |
 
 The qualification applies to Repeater `1.1.5.dev231` and Core `1.1.4.dev9`
@@ -731,6 +732,23 @@ The eight retained plans reconciled with valid integrity and 13 qualified
 workflows. The tally includes 20 known sends and a conservative upper bound
 of 21. One historical A2 counterpart attempt has no matching App receipt,
 so its one App send remains reserved. The C3 retest and C5 remain unverified.
+All 65 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2.
+
+### Review of App ownership and receipt lineage
+
+A2 now reserves Companion ownership as well as sends from the counterpart's
+start until an independent App receipt for that run records its end and
+disposition. A receipt from another deployment cannot settle either
+reservation. Reconciliation also checks that a raw RF supplement still
+references its matching original and that the original attachments are intact.
+
+The eight retained plans reconciled with valid integrity, 20 known sends and
+a 21-send upper bound. Nine workflows qualify under the updated gate. One
+historical A2 counterpart ended before the App was observed to start. Its
+retained plan has no matching App closure receipt. The subsequent A2 retest
+and A3 are unconfirmed, A4 lacks a qualified diagnostic to reopen, and C10
+lacks a qualified start boundary. The original CLI and App observations
+remain in the record. C3 and C5 still await independent listener evidence.
 All 65 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2.
 
 ## Checks run

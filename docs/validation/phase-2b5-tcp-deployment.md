@@ -720,6 +720,19 @@ Offline reconciliation of the eight retained plans passed again and
 reported 13 qualified workflows and 20 known sends. The C3 retest and C5
 remain unverified. No live cases were rerun.
 
+### Review of receipt supplements and send reservations
+
+An ingested RF-only receipt can now be supplemented with validated delivery
+evidence from the same execution. The original observation and attachments
+remain in the registry. A2 retains the App's send allocation from the start
+of the counterpart invocation until the App receipt provides its count.
+
+The eight retained plans reconciled with valid integrity and 13 qualified
+workflows. The tally includes 20 known sends and a conservative upper bound
+of 21. One historical A2 counterpart attempt has no matching App receipt,
+so its one App send remains reserved. The C3 retest and C5 remain unverified.
+All 65 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2.
+
 ## Checks run
 
 From the repository root, with `E` set to the private evidence directory:

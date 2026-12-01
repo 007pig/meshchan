@@ -274,7 +274,9 @@ its peer ID. Then record:
 App receipts pass the same start gate after the fact. An A2 Diagnostic after A1
 Check without O3 or a quiescence receipt is `UNCONFIRMED`.
 
-Report the actual App send count in `appSends`. Reconciliation retains the full
+Starting the A2 counterpart reserves the App's send allocation even while
+its receipt is pending. Report the actual App send count in `appSends`.
+Reconciliation replaces the reservation with that count. It retains the full
 count when a nonnegative integer exceeds the case allocation and marks that
 case `FAIL`.
 
@@ -363,6 +365,15 @@ supplies direct evidence. An otherwise passing native C3 or C5 stays
 `UNVERIFIED` until the matching receipt is ingested. Older RF-only receipts
 remain readable and do not establish this qualification. `execute` can return
 1 while the receipt is pending.
+
+If an RF-only receipt was already ingested, use `ingest` again with the same
+plan and case ID to add its listener-delivery evidence. Copy
+`payloadSha256`, `transmittedUtc` and `receivedUtc` from the original receipt
+and set the receipt span to cover the observed delivery. Attach the
+listener-delivery JSON for the original invocation. The tool checks the
+attachment against that invocation before registering the supplement.
+The original receipt and its attachments remain in the registry alongside
+the supplement.
 
 ### Response timeout and controlled disconnect
 

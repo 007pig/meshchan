@@ -994,15 +994,45 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(self.h.run(self.plan_path, listen, auth), 1)
         run, folder, receiver, radio_body = raw_observation(listen, 'X', 'P')
         self.assertEqual(json.loads((folder / 'notes.json').read_text())['datagramsBeforeSend'], 0)
+        span = {'started': receiver['startedUtc'], 'ended': receiver['endedUtc']}
+        radio_attachment = self.observed_attachment()[0]
+        original = self.h.receipt(self.plan_path, self.sha, listen, 'raw-rf', radio_body,
+                                  started=radio_body['transmittedUtc'], ended=receiver['endedUtc'],
+                                  evidence_files=[radio_attachment])
+        archived_files = {path.name: path.read_bytes() for path in original.iterdir()}
+        registry_before = acceptance.read_registry(self.h.evidence)
+        original_record = next(row for row in registry_before if row.get('receiptId') == original.name)
+        before = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(before['workflows']['cliListen']['status'], 'UNVERIFIED')
+        invoked_before = self.h.log.read_bytes()
+
+        invalid = listener_attachment(listen, run, radio_body, invocationId=send_run['invocationId'])
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'verified listener delivery'):
+            self.h.receipt(self.plan_path, self.sha, listen, 'raw-rf',
+                           dict(radio_body, listenerEvidenceSha256=invalid['sha256']),
+                           **span, evidence_files=[invalid])
+        self.assertEqual(acceptance.read_registry(self.h.evidence), registry_before)
+        self.assertEqual(list(original.parent.iterdir()), [original])
+
         attachment = listener_attachment(listen, run, radio_body)
         body = dict(radio_body, listenerEvidenceSha256=attachment['sha256'])
         retained = self.h.receipt(self.plan_path, self.sha, listen, 'raw-rf', body,
-                                  started=receiver['startedUtc'], ended=receiver['endedUtc'],
-                                  evidence_files=[attachment])
+                                  **span, evidence_files=[attachment])
+        after = acceptance.read_registry(self.h.evidence)
+        self.assertEqual(after[:-1], registry_before)
+        self.assertEqual(after[-1]['receiptId'], retained.name)
+        self.assertEqual(after[-1]['supplementsReceiptId'], original_record['receiptId'])
+        self.assertEqual({path.name: path.read_bytes() for path in original.iterdir()}, archived_files)
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, listen)['verdict'], 'PASS')
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['cliListen']['status'], 'QUALIFIED')
         self.assertEqual(summary['workflows']['cliSend']['status'], 'UNVERIFIED')
+        self.assertEqual(summary['applicationSends'], before['applicationSends'])
+        self.assertEqual(self.h.log.read_bytes(), invoked_before)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'already has a receipt'):
+            self.h.receipt(self.plan_path, self.sha, listen, 'raw-rf', body,
+                           **span, evidence_files=[attachment])
+        self.assertEqual(acceptance.read_registry(self.h.evidence), after)
 
         receipt = json.loads((retained / 'receipt.json').read_text())
         start = acceptance.parse_utc(radio_body['transmittedUtc'], 'transmittedUtc')
@@ -1292,7 +1322,7 @@ class ExecutionTest(unittest.TestCase):
                        ended=(t0 - delta(milliseconds=600)).isoformat())
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, 'A1-app-check')['verdict'], 'PASS')
         self.h.quiet(self.plan_path, self.sha, 'A2-app-diagnostic', label='late', observed=t0 + delta(hours=1))
-        auth = self.h.authorize(self.sha, ['A2-app-diagnostic'])
+        auth = self.h.authorize(self.sha, ['A2-app-diagnostic', 'C4-send-err'], sends=2)
         self.h.scenarios({'respond:usb': {'sleep': 0.3, 'stdout': datagram('respond', respond_result())}})
         # Quiescence observed only after the attempt would start cannot open the gate.
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'quiescence'):
@@ -1300,6 +1330,11 @@ class ExecutionTest(unittest.TestCase):
         self.h.quiet(self.plan_path, self.sha, 'A2-app-diagnostic', label='between', observed=t0 - delta(milliseconds=500))
         self.assertEqual(self.h.run(self.plan_path, 'A2-app-diagnostic', auth, role='counterpart'), 0)
         counterpart = self.h.verdict(self.plan_path, self.sha, 'A2-app-diagnostic#counterpart')
+        pending = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(pending['applicationSends'], {'known': 1, 'upperBound': 2, 'allKnown': False})
+        self.h.quiet(self.plan_path, self.sha, 'C4-send-err')
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'send ceiling'):
+            self.h.run(self.plan_path, 'C4-send-err', auth)
         ids = self.case('A2-app-diagnostic')['recipe']['ids']
         body = {**self.app_common(), 'appSends': 1,
                 'diagnostic': {'operation': 'ping', 'recorded': True, 'runId': 'run-a2', 'localId': ids[0],
@@ -1313,6 +1348,8 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual((verdict['verdict'], verdict['claims']['startBoundary']), ('PASS', 'quiescence-receipt'))
         sends = [i for i in self.h.state(self.plan_path)['invocations'] if i['caseId'] == 'A2-app-diagnostic']
         self.assertEqual(sum(i['sendUpperBound'] for i in sends), 2)  # counterpart PONG and the App PING
+        settled = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(settled['applicationSends'], {'known': 2, 'upperBound': 2, 'allKnown': True})
         wrong_ids = dict(body, diagnostic=dict(body['diagnostic'], localId=ids[1], peerId=ids[0]))
         case = self.case('A2-app-diagnostic')
         lookup = lambda **_: {'counterpartResponded': True, 'verdict': 'PASS',
@@ -1329,6 +1366,36 @@ class ExecutionTest(unittest.TestCase):
         later_counterpart = self.h.verdict(later_path, later_sha, case['id'] + '#counterpart')
         self.assertGreater(later_counterpart['startedUtc'], counterpart['endedUtc'])
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, case['id'])['verdict'], 'PASS')
+
+    def test_a2_zero_send_receipt_releases_only_the_app_reservation(self):
+        app_case, controlled_err = 'A2-app-diagnostic', 'C4-send-err'
+        self.h.exclusive(self.plan_path, self.sha)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                       source='operator-controlled-observation', touches=True,
+                       started=(now - datetime.timedelta(milliseconds=600)).isoformat(),
+                       ended=(now - datetime.timedelta(milliseconds=300)).isoformat())
+        self.h.quiet(self.plan_path, self.sha, app_case)
+        send = send_facts(accepted=False) | {'localWriteCompleted': True}
+        failure = {'session': {'kind': 'deviceRejected', 'commandOpcode': 0x3E, 'deviceErrorCode': 2}}
+        self.h.scenarios({'respond:usb': {'sleep': 0.3, 'stdout': datagram('respond', respond_result())},
+                          'send:tcp': {'stdout': datagram('send', {'send': send}, 69, 'task_failure', failure),
+                                       'exit': 69}})
+        auth = self.h.authorize(self.sha, [app_case, controlled_err], sends=2)
+        self.assertEqual(self.h.run(self.plan_path, app_case, auth, role='counterpart'), 0)
+        counterpart = self.h.verdict(self.plan_path, self.sha, app_case + '#counterpart')
+        self.h.quiet(self.plan_path, self.sha, controlled_err)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'send ceiling'):
+            self.h.run(self.plan_path, controlled_err, auth)
+        self.h.receipt(self.plan_path, self.sha, app_case, 'app', dict(self.app_common(), appSends=0),
+                       source='operator-controlled-observation', touches=True,
+                       started=counterpart['startedUtc'], ended=counterpart['endedUtc'])
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, app_case)['verdict'], 'FAIL')
+        confirmed = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(confirmed['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+        self.assertEqual(self.h.run(self.plan_path, controlled_err, auth), 0)
+        used = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(used['applicationSends'], {'known': 2, 'upperBound': 2, 'allKnown': True})
 
     def test_app_identity_and_quit_without_diagnostic_fail(self):
         mismatched = dict(self.check_body(), app=dict(self.app_common()['app'], inventorySha256='0' * 64))

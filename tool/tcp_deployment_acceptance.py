@@ -2141,17 +2141,22 @@ def ingest(plan_path, case_id, evidence, receipt_path):
         attachments.append((_attachment_name(item), data))
     with _lock_evidence(root):
         registry = read_registry(root)
-        if any(e['event'] == 'ingested' and e['planSha256'] == plan_sha and e['caseId'] == case_id
-               and e['kind'] == receipt['kind'] for e in registry):
-            raise AcceptanceError('This case already has a receipt; use retest or a new quiescence case ID.')
-        return _retain_receipt(root, plan_path, plan, plan_sha, receipt, raw, attachments)
+        prior = [e for e in registry if e['event'] == 'ingested' and e['planSha256'] == plan_sha
+                 and e['caseId'] == case_id and e['kind'] == receipt['kind']]
+        supplements = None
+        if prior:
+            if len(prior) != 1 or receipt['kind'] != 'raw-rf':
+                raise AcceptanceError('This case already has a receipt; use retest or a new quiescence case ID.')
+            supplements = prior[0]['receiptId']
+            _validate_raw_rf_supplement(root, plan, case, receipt, dict(attachments), registry, supplements)
+        return _retain_receipt(root, plan_path, plan, plan_sha, receipt, raw, attachments, supplements=supplements)
 
 
 def _attachment_name(item):
     return f"file-{item['sha256'][:16]}-{Path(item['path']).name}"
 
 
-def _retain_receipt(root, plan_path, plan, plan_sha, receipt, raw, attachments):
+def _retain_receipt(root, plan_path, plan, plan_sha, receipt, raw, attachments, *, supplements=None):
     case_id = receipt['caseId']
     app_integrity = None
     if receipt['kind'] == 'app':
@@ -2172,6 +2177,8 @@ def _retain_receipt(root, plan_path, plan, plan_sha, receipt, raw, attachments):
     if app_integrity is not None:
         (folder / 'app-integrity.json').write_bytes(app_integrity)
         integrity_fields['appIntegritySha256'] = sha256(app_integrity)
+    if supplements is not None:
+        integrity_fields['supplementsReceiptId'] = supplements
     append_registry(root, {'event': 'ingested', 'planSha256': plan_sha, 'planPath': str(Path(plan_path).resolve()),
                            'caseId': case_id, 'kind': receipt['kind'], 'receiptId': receipt_id,
                            'receiptSha256': sha256(raw), 'utc': utc(), **integrity_fields})
@@ -2212,16 +2219,12 @@ def _process_window(path):
         return None
 
 
-def _listener_delivery_matches(receipt, case, context, folder, receipt_folder, listener, earliest, latest):
+def _listener_delivery_matches(receipt, case, context, folder, listener, earliest, latest, raw):
     body = receipt['body']
-    digest = body.get('listenerEvidenceSha256')
-    attachment = next((item for item in receipt['evidenceFiles'] if item['sha256'] == digest), None)
-    if receipt_folder is None or attachment is None:
+    if raw is None or len(raw) > MAX_INPUT_BYTES or sha256(raw) != body.get('listenerEvidenceSha256'):
         return False
     try:
-        delivery, raw = read_json(receipt_folder / _attachment_name(attachment))
-        if sha256(raw) != digest:
-            return False
+        delivery = json.loads(raw)
         _require_keys(delivery, 'Listener evidence', ('invocationId', 'deliveredUtc', 'datagramIndex', 'payloadSha256'))
         if delivery['invocationId'] != folder.name or delivery['payloadSha256'] != body['payloadSha256']:
             return False
@@ -2239,7 +2242,7 @@ def _listener_delivery_matches(receipt, case, context, folder, receipt_folder, l
             and _datagram_matches(datagrams[index], context, listener['role'], case['recipe']['content']['bytes']))
 
 
-def _raw_rf_matches(receipt, case, plan, folder, receipt_folder):
+def _raw_rf_matches(receipt, case, plan, folder, listener_bytes):
     if receipt['attribution']['source'] != plan['context']['observation']['rfReceipt']:
         return False
     body = receipt['body']
@@ -2257,11 +2260,11 @@ def _raw_rf_matches(receipt, case, plan, folder, receipt_folder):
     if (send_window is None or not send_window[0] <= sent <= send_window[1] or
             listen_window is None or not listen_window[0] <= received <= listen_window[1]):
         return False
-    return _listener_delivery_matches(receipt, case, plan['context'], folder, receipt_folder, listener,
-                                     received, min(listen_window[1], receipt_end))
+    return _listener_delivery_matches(receipt, case, plan['context'], folder, listener,
+                                     received, min(listen_window[1], receipt_end), listener_bytes)
 
 
-def _case_observation_matches(receipt, case, plan, entry, run, root, *, receipt_folder=None):
+def _case_observation_matches(receipt, case, plan, entry, run, root, *, receipt_folder=None, attachments=None):
     if (not case or not run or not entry or not _independent(receipt)
             or receipt['deploymentDigest'] != plan['context']['deploymentDigest']
             or receipt['touchesCompanion'] or not receipt['evidenceFiles'] or not run.get('startedUtc')):
@@ -2271,7 +2274,16 @@ def _case_observation_matches(receipt, case, plan, entry, run, root, *, receipt_
         return False
     folder = root / case['id'] / entry['invocationId']
     if kind == 'raw-rf':
-        return _raw_rf_matches(receipt, case, plan, folder, receipt_folder)
+        digest = body.get('listenerEvidenceSha256')
+        attachment = next((item for item in receipt['evidenceFiles'] if item['sha256'] == digest), None)
+        if attachment is None or (attachments is None and receipt_folder is None):
+            return False
+        name = _attachment_name(attachment)
+        try:
+            raw = attachments.get(name) if attachments is not None else (receipt_folder / name).read_bytes()
+        except OSError:
+            return False
+        return _raw_rf_matches(receipt, case, plan, folder, raw)
     observed_key = 'actionUtc' if kind == 'fault' else (
         'firstTransmissionUtc' if 'firstTransmissionUtc' in body else 'deferredUtc')
     observed = parse_utc(body[observed_key], observed_key)
@@ -2294,6 +2306,27 @@ def _case_observation_matches(receipt, case, plan, entry, run, root, *, receipt_
                 and f['observation'] == source for f in entry.get('approvedFaults', []))
             and ready.exists()
             and parse_utc(json.loads(ready.read_text())['observedUtc'], 'observedUtc') <= observed)
+
+
+def _validate_raw_rf_supplement(root, plan, case, receipt, attachments, registry, original_id):
+    plan_sha, case_id = receipt['planSha256'], receipt['caseId']
+    state = evaluate_evidence(root, [(plan, plan_sha)])
+    if state['problems']:
+        raise AcceptanceError('Reconcile evidence integrity before supplementing a raw RF receipt.')
+    original = next((item['receipt'] for item in state['receipts']
+                     if (item['planSha256'], item['caseId'], item['receiptId']) == (plan_sha, case_id, original_id)),
+                    None)
+    if original is None or 'listenerEvidenceSha256' in original['body']:
+        raise AcceptanceError('Only an existing RF-only receipt can be supplemented.')
+    if (original['deploymentDigest'] != receipt['deploymentDigest'] or
+            any(receipt['body'][key] != original['body'][key]
+                for key in ('payloadSha256', 'transmittedUtc', 'receivedUtc'))):
+        raise AcceptanceError('A raw RF supplement must preserve the original RF observations.')
+    entry = next((e for e in registry if e['event'] == 'started'
+                  and (e['planSha256'], e['caseId']) == (plan_sha, case_id)), None)
+    run = state['verdicts'].get(f'{plan_sha}:{case_id}')
+    if not _case_observation_matches(receipt, case, plan, entry, run, root, attachments=attachments):
+        raise AcceptanceError('The supplement needs verified listener delivery for the original invocation.')
 
 
 def evaluate_receipt(case, receipt, plan, verdict_of):
@@ -2522,6 +2555,12 @@ def evaluate_app(case, receipt, plan, verdict_of):
 APP_SEND_LIMITS = {'A1-app-check': 0, 'A2-app-diagnostic': 1, 'A3-app-cancel': 1, 'A4-app-quit': 1}
 
 
+def _app_invocation(plan_sha, case, known=None):
+    return {'planSha256': plan_sha, 'caseId': case['id'], 'label': 'APP', 'role': 'app',
+            'sendKnown': known, 'sendUpperBound': APP_SEND_LIMITS[case['base']] if known is None else known,
+            'inboxLimit': 0}
+
+
 def evaluate_evidence(root, extra_plans=(), digest=None):
     """Offline: reconcile the registry with retained files and compute verdicts.
 
@@ -2593,6 +2632,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             problems.append(f'unregistered receipt {path.parent.relative_to(root)}')
 
     verdicts, invocations, timeline, cli_cases = {}, [], [], {}
+    app_invocations = {}
     for (sha, case_id), entry in started.items():
         invocation_id = entry['invocationId']
         identity = (sha, invocation_id)
@@ -2654,6 +2694,8 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                                  and facts['cleanup'] == 'succeeded',
                                  'unresolvedRemoteWork': facts['unresolvedRemoteWork']})
         counterpart_only = case['kind'] == 'app'
+        if counterpart_only:
+            app_invocations[(sha, case_id)] = _app_invocation(sha, case)
         key = f'{sha}:{case_id}' + ('#counterpart' if counterpart_only else '')
         execution, notes = {}, None
         for name in ('execution.json', 'notes.json'):
@@ -2725,7 +2767,9 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 receipt, case, plan, started.get(key), current, root, receipt_folder=item['folder'])
             item['verdict'] = 'PASS' if ok else 'UNVERIFIED'
             if current is not None:
-                current['claims'][OBSERVATION_CLAIMS[receipt['kind']]] = ok
+                claim = OBSERVATION_CLAIMS[receipt['kind']]
+                # The RF-only original can sort after its supplement by observation time.
+                current['claims'][claim] = ok or current['claims'].get(claim, False)
             continue
         verdict, reasons, claims = evaluate_receipt(
             case or {'base': 'quiescence'}, receipt, plan, lambda **lookup: app_verdict_of(item['planSha256'], **lookup))
@@ -2744,9 +2788,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             known = sends if type(sends) is int and sends >= 0 else None
             if known is not None and known > limit:
                 verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
-            invocations.append({'planSha256': item['planSha256'], 'caseId': item['caseId'], 'label': 'APP',
-                                'role': 'app', 'sendKnown': known, 'sendUpperBound': limit if known is None else known,
-                                'inboxLimit': 0})
+            app_invocations[(item['planSha256'], item['caseId'])] = _app_invocation(item['planSha256'], case, known)
             # App runs are operator driven; apply the executor's start gate afterward.
             boundary, gate_reasons = gate(case, parse_utc(receipt['startedUtc'], 'startedUtc'), state, plan=plan)
             claims['startBoundary'] = boundary
@@ -2790,6 +2832,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 claims.update(rawRfReceipt=False)
                 value.update(verdict='UNVERIFIED', reasons=['no matching independent raw RF receipt'])
     timeline.sort(key=lambda t: parse_utc(t['startedUtc'], 'startedUtc'))
+    invocations.extend(app_invocations.values())
     return {'problems': problems, 'verdicts': verdicts, 'invocations': invocations, 'timeline': timeline,
             'receipts': scoped_receipts, 'plans': plans, 'digest': digest}
 

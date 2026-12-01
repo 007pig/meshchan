@@ -431,11 +431,31 @@ Each invocation keeps its argv, PID, start and end times, actual exit, raw
 stdout and stderr, and an append-only registry entry written before any process
 starts. `summarize` reports integrity problems for unregistered directories,
 duplicate invocations, changed receipts or plans, missing or changed retained
-attachments, missing process records, and unfinished executions. App receipts
-must have a successful independent bundle inventory check recorded at ingestion.
-With an integrity problem, no workflow is qualified. Pass every retest plan
-with an additional `--plan`. Workflow claims for the selected product build
-use evidence from matching product inventories.
+attachments, missing process records, and unfinished executions. It checks each
+attachment against its full SHA-256 using the retained copy. Distinct attachments
+with the same basename usually have different retained names. If two different
+digests map to the same filename on a case-insensitive, Unicode-normalizing
+volume, ingestion rejects the receipt before copying.
+
+App qualification requires both the receipt's reported signature check and a
+successful local inventory measurement recorded at ingestion. The version 2
+`app-integrity.json` sidecar records the planned and measured inventory digests,
+receipt ID and digest, plan digest, and check time. Its digest is stored with
+the receipt in the registry. Version 1 receipts, plans, summaries, and
+authorizations keep their formats. Earlier two-field sidecars with a registry
+digest remain usable. A two-field sidecar without a registry digest leaves the
+App verdict `UNVERIFIED` and preserves the historical observation. Later
+reconciliation uses only the retained measurement. A scan of the bundle today
+cannot establish what ingestion observed.
+
+With an integrity problem, no workflow is qualified. An intact App receipt
+whose attachment is missing or changed still contributes its recorded sends
+when it identifies the attempt, but cannot settle reserved work. An unreadable
+or changed App receipt keeps its registry-backed attempt, with unknown sends,
+the planned upper bound, and unresolved Companion work. Pass every retest
+plan with an additional `--plan`. The top-level `products` describe the first
+supplied plan used to select matching product inventories. Use each attempt's
+`planSha256` to identify its actual inputs.
 
 Case verdicts are `PASS`, `FAIL`, `BLOCKED`, `UNVERIFIED`, `UNCONFIRMED` and
 `NOT_RUN`. Workflow status is `QUALIFIED`, `QUALIFIED_CONSTRAINED`,

@@ -8,9 +8,10 @@ default factory and validates them with owned loopback and controlled I/O.
 Phase 2B.3 connects the product CLI to the shared adapter through explicit
 TCP arguments. Phase 2B.4 connects the macOS App's Device Check and recorded
 diagnostics to the same adapter. Phase 2B.5 adds the deployment acceptance
-tool and its offline evaluation. Its live qualification depends on a current
-authorized deployment window. The openHop development tools have a separate
-TCP path.
+tool and records qualification on one controlled deployment. Phase 2B.6
+adds repeatable integration and evidence checks. New live work requires a
+current authorized deployment window. The openHop development tools have a
+separate TCP path.
 Phase 2B covers initialization, binary commands and bounded tasks, and basic
 disconnect, cancellation and release. CLI Watch retains its optional duration
 and otherwise observes until stopped or failed.
@@ -32,7 +33,9 @@ preserves the evidence status of each deployment claim.
 [2B.2 implementation and validation](../validation/phase-2b2-tcp-transport.md) ·
 [2B.3 CLI integration and validation](../validation/phase-2b3-cli-tcp.md) ·
 [2B.4 App integration and validation](../validation/phase-2b4-app-tcp.md) ·
-[2B.5 deployment acceptance](../validation/phase-2b5-tcp-deployment.md)
+[2B.5 deployment acceptance](../validation/phase-2b5-tcp-deployment.md) ·
+[2B.6 integration regression](../validation/phase-2b6-integration-regression.md) ·
+[2B source delivery](../releases/phase-2b-delivery.md)
 
 The design uses the public Link contracts, the serial framing codec, and the
 existing Session and task contracts. The development TCP adapter and loopback
@@ -552,8 +555,11 @@ worker admission, and local TCP projections through Check and recorded
 diagnostics. Controlled deployment checks start from the first
 deployment verification ledger. 2B.5 delivers the acceptance tool, its
 offline tests and evidence evaluation, and the current deployment result.
+2B.6 closes the source-stage integration and records the applicable
+deployment evidence and gates that remain open.
 [2B.2 implementation and handoff](../validation/phase-2b2-tcp-transport.md#handoff) ·
 [2B.3 CLI validation](../validation/phase-2b3-cli-tcp.md) ·
 [2B.4 App validation](../validation/phase-2b4-app-tcp.md) ·
 [2B.5 deployment acceptance](../validation/phase-2b5-tcp-deployment.md) ·
+[2B source delivery and handoff](../releases/phase-2b-delivery.md) ·
 [First deployment ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification)

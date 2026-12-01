@@ -30,7 +30,8 @@ CHECKS = {
         'datagram_probe', 'cli_smoke', 'whitespace',
     ),
     'macos-app': COMMON_START + (
-        'flutter_tests', *PROCESS_CHECKS, 'macos_build', 'release_plist',
+        'flutter_tests', *PROCESS_CHECKS, 'tcp_process', 'native_cli', 'tcp_deployment_loopback',
+        'macos_build', 'release_plist',
         'xctest', 'macos_runtime', 'macos_sqlite',
     ),
 }
@@ -40,7 +41,8 @@ RUNNER_IDENTITY = {
 }
 SCOPE = {
     'check': 'Hardware-free source, runtime, and native CLI checks on hosted Linux.',
-    'macos-app': 'Hardware-free macOS App, native XCTest, runtime, and relocation checks.',
+    'macos-app': ('Hardware-free macOS App, native XCTest, runtime, and relocation checks, '
+                  'including App TCP processes and native CLI deployment loopback.'),
 }
 MEMBERS = {'report.json', 'workflow.yml', 'logs.tar.gz'}
 RETENTION_DAYS = 30
@@ -264,6 +266,11 @@ def report_job():
         'artifact_retention_days_requested': RETENTION_DAYS,
         'evidence_errors': errors,
     }
+    if not errors:
+        try:
+            _verify_steps(report)
+        except ValueError as error:
+            errors.append(str(error))
     output = Path(env['RUNNER_TEMP']) / 'meshchan-ci-evidence'
     output.mkdir(mode=0o700)
     write_json(output / 'report.json', report)

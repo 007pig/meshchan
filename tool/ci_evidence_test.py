@@ -18,7 +18,10 @@ import ci_evidence as evidence
 
 class CIEvidenceTest(unittest.TestCase):
     def setUp(self):
-        self.job = 'check'
+        self.set_up_job('check')
+
+    def set_up_job(self, job):
+        self.job = job
         self.workflow = b'name: CI\n'
         self.sha = 'a' * 40
         self.ref = 'refs/heads/codex/phase-1e8'
@@ -50,6 +53,10 @@ class CIEvidenceTest(unittest.TestCase):
             'evidence_errors': [],
             'steps': [],
         }
+        if job == 'macos-app':
+            os_name, arch, machine, label = evidence.RUNNER_IDENTITY[job]
+            self.report['runner'].update(label=label, os=os_name, arch=arch, uname_machine=machine)
+            self.report['toolchain'].update(xcode='Xcode version', xcode_selected='/sdk/Xcode', macos_sdk='15.0')
         self.logs = {}
         for name in evidence.SETUP + evidence.CHECKS[self.job]:
             row = {'id': name, 'outcome': 'success', 'conclusion': 'success',
@@ -86,6 +93,95 @@ class CIEvidenceTest(unittest.TestCase):
 
     def test_pinned_job_log_and_workflow_bytes_pass(self):
         self.assertEqual(self.report, self.verify())
+
+    def test_macos_artifact_requires_the_new_tcp_checks_in_order(self):
+        self.set_up_job('macos-app')
+        required = ('tcp_process', 'native_cli', 'tcp_deployment_loopback')
+        ids = [row['id'] for row in self.report['steps']]
+        index = ids.index('history_process') + 1
+        self.assertEqual(ids[index:index + 4], [*required, 'macos_build'])
+        self.assertNotIn('tcp_process', evidence.CHECKS['check'])
+        self.assertNotIn('tcp_deployment_loopback', evidence.CHECKS['check'])
+        self.assertEqual(self.verify(), self.report)
+
+        for stage in required:
+            row = self.report['steps'][ids.index(stage)]
+            for outcome in ('not_run', 'skipped', 'failure', 'cancelled'):
+                with self.subTest(stage=stage, outcome=outcome), patch.dict(row, {'outcome': outcome}):
+                    with self.assertRaisesRegex(ValueError, 'did not complete successfully: ' + stage):
+                        self.verify()
+            with self.subTest(stage=stage, defect='capture'), patch.dict(row, {'log': None}):
+                with self.assertRaisesRegex(ValueError, 'log or exit code is missing or invalid: ' + stage):
+                    self.verify()
+            log_name = stage + '.log'
+            changed = b'!' * len(self.logs[log_name])
+            with self.subTest(stage=stage, defect='changed log'), patch.dict(self.logs, {log_name: changed}):
+                with self.assertRaisesRegex(ValueError, 'log digest mismatch: ' + log_name):
+                    self.verify()
+            full = self.logs.pop(log_name)
+            try:
+                with self.subTest(stage=stage, defect='missing log'), self.assertRaisesRegex(
+                    ValueError, 'missing required logs: ' + log_name
+                ):
+                    self.verify()
+            finally:
+                self.logs[log_name] = full
+
+        legacy = [row for row in self.report['steps'] if row['id'] not in required]
+        with patch.dict(self.report, {'steps': legacy}):
+            with self.assertRaisesRegex(ValueError, 'missing required steps'):
+                self.verify()
+
+    def test_macos_report_upload_preserves_diagnostics_without_claiming_completeness(self):
+        self.set_up_job('macos-app')
+        stage = 'tcp_deployment_loopback'
+        inputs = {evidence.CAPTURE_TOOL: b'capture source', 'pubspec.lock': b'locked dependencies'}
+        for outcome in ('success', 'failure', 'skipped', 'not_run'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                capture = root / 'meshchan-ci-capture'
+                capture.mkdir()
+                checkout = root / 'checkout'
+                (checkout / 'tool').mkdir(parents=True)
+                for path, data in inputs.items():
+                    (checkout / path).write_bytes(data)
+                for name, data in self.logs.items():
+                    (capture / name).write_bytes(data)
+                    (capture / Path(name).with_suffix('.json')).write_text('{"exit_code":0}')
+                (capture / 'toolchain.json').write_text(json.dumps(self.report['toolchain']))
+                context = {row['id']: {'outcome': 'success', 'conclusion': 'success'}
+                           for row in self.report['steps']}
+                if outcome == 'not_run':
+                    del context[stage]
+                else:
+                    context[stage].update(outcome=outcome, conclusion=outcome)
+                env = {
+                    'GITHUB_JOB': self.job, 'RUNNER_TEMP': str(root), 'GITHUB_OUTPUT': str(root / 'outputs'),
+                    'GITHUB_WORKFLOW_SHA': self.sha, 'GITHUB_WORKFLOW_REF': self.report['workflow_ref'],
+                    'GITHUB_REPOSITORY': self.identity['repository'], 'GITHUB_EVENT_NAME': 'push',
+                    'GITHUB_REF': self.ref, 'GITHUB_SHA': self.sha, 'GITHUB_RUN_ID': '123',
+                    'GITHUB_RUN_ATTEMPT': '1', 'MESHCHAN_CI_CHECK_RUN_ID': '456',
+                    'MESHCHAN_CI_STEPS': json.dumps(context), 'RUNNER_OS': 'macOS',
+                    'RUNNER_ARCH': 'ARM64', 'MESHCHAN_CI_RUNNER_LABEL': 'macos-15',
+                }
+                source_bytes = {evidence.WORKFLOW: self.workflow, **inputs}
+
+                def git_show(command, **kwargs):
+                    return source_bytes[command[-1].split(':', 1)[-1]]
+
+                with (chdir(checkout), patch.dict(os.environ, env),
+                      patch.object(evidence.subprocess, 'check_output', side_effect=git_show),
+                      patch.object(evidence, 'command_output', side_effect=[self.sha, '', 'arm64', 'macOS']),
+                      redirect_stderr(io.StringIO())):
+                    evidence.report_job()
+                artifact = root / 'meshchan-ci-evidence'
+                report = json.loads((artifact / 'report.json').read_bytes())
+                passing = outcome == 'success'
+                expected = [] if passing else ['CI step did not complete successfully: ' + stage]
+                self.assertEqual(report['evidence_errors'], expected)
+                self.assertIn(f'evidence_ok={str(passing).lower()}', (root / 'outputs').read_text())
+                with tarfile.open(artifact / 'logs.tar.gz', 'r:gz') as archive:
+                    self.assertEqual(archive.extractfile(f'{stage}.log').read(), self.logs[f'{stage}.log'])
 
     def test_mismatched_attempt_source_and_workflow(self):
         for field, value in {'attempt': 2, 'workflow_path': '.github/workflows/unrelated.yml',

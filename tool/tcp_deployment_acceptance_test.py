@@ -1340,8 +1340,9 @@ class ExecutionTest(unittest.TestCase):
         copies = [folder / f"file-{item['sha256'][:16]}-observation.txt" for item in attachments]
         for item in attachments:
             Path(item['path']).unlink()
-        self.assertEqual(self.h.verdict(self.plan_path, self.sha, 'G1-exclusive-start')['verdict'], 'PASS')
-        self.assertEqual(self.h.state(self.plan_path)['problems'], [])
+        with NoNetwork():
+            self.assertEqual(self.h.verdict(self.plan_path, self.sha, 'G1-exclusive-start')['verdict'], 'PASS')
+            self.assertEqual(self.h.state(self.plan_path)['problems'], [])
 
         copies[0].write_text('mutated')
         copies[1].unlink()
@@ -1351,6 +1352,16 @@ class ExecutionTest(unittest.TestCase):
             self.assertIn(f'retained attachment {index} for G1-exclusive-start is missing or changed',
                           state['problems'])
         self.assertFalse(acceptance.summarize(self.h.evidence, [self.plan_path])['integrity']['ok'])
+
+    def test_attachment_mapping_rejects_a_colliding_prefix_and_basename(self):
+        for basename in ('observation.txt', 'Observation.txt'):
+            with self.subTest(basename=basename):
+                attachments = [
+                    {'path': '/fixture/first/observation.txt', 'sha256': 'a' * 16 + 'b' * 48},
+                    {'path': f'/fixture/second/{basename}', 'sha256': 'a' * 16 + 'c' * 48},
+                ]
+                with self.assertRaisesRegex(acceptance.AcceptanceError, 'ambiguous retained attachment'):
+                    self.h.exclusive(self.plan_path, self.sha, evidence_files=attachments)
 
     def test_receipt_registry_missing_identity_is_an_integrity_problem(self):
         self.h.exclusive(self.plan_path, self.sha)
@@ -1467,8 +1478,82 @@ class ExecutionTest(unittest.TestCase):
         sidecar = folder / 'app-integrity.json'
         sidecar.write_text(sidecar.read_text().replace('changed', 'verified'))
         state = self.h.state(self.plan_path)
-        self.assertEqual(state['verdicts'][f'{self.sha}:A1-app-check']['verdict'], 'FAIL')
+        self.assertEqual(state['verdicts'][f'{self.sha}:A1-app-check']['verdict'], 'UNVERIFIED')
         self.assertIn('App integrity record for A1-app-check is missing, malformed or changed', state['problems'])
+
+    def test_app_measurement_offline_binds_the_receipt_and_does_not_rescan(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        case = 'A1-app-check'
+        started = acceptance.utc()
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', self.check_body(),
+                                source='operator-controlled-observation', touches=True,
+                                started=started, ended=acceptance.utc())
+        path = folder / 'app-integrity.json'
+        measured = path.read_bytes()
+        registry = self.h.evidence / 'registry.jsonl'
+        original = acceptance.read_registry(self.h.evidence)
+        shutil.rmtree(self.h.app)
+        with NoNetwork():
+            self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])
+                             ['workflows']['appCheck']['status'], 'QUALIFIED')
+        for defect in ('missing', 'malformed', 'foreign', 'unbound'):
+            with self.subTest(defect=defect), NoNetwork():
+                entry = original[-1].copy()
+                if defect == 'missing':
+                    path.unlink()
+                elif defect == 'malformed':
+                    path.write_bytes(b'{')
+                elif defect == 'foreign':
+                    record = json.loads(measured) | {'receiptId': 'other-receipt'}
+                    path.write_bytes(acceptance.canonical(record))
+                    entry['appIntegritySha256'] = acceptance.sha256(path.read_bytes())
+                else:
+                    old_record = {key: json.loads(measured)[key] for key in ('checkedUtc', 'inventory')}
+                    path.write_bytes(acceptance.canonical(old_record))
+                    del entry['appIntegritySha256']
+                registry.write_text(''.join(json.dumps(row) + '\n' for row in [*original[:-1], entry]))
+                summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+                self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+                self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 0, 'allKnown': True})
+                self.assertEqual(summary['integrity']['ok'], defect == 'unbound')
+                if defect == 'unbound':
+                    self.assertTrue(any('unbound' in reason for reason in summary['cases'][case]['reasons']))
+                    # The prior format also exists with a digest in its receipt registry row.
+                    entry['appIntegritySha256'] = acceptance.sha256(path.read_bytes())
+                    registry.write_text(''.join(json.dumps(row) + '\n' for row in [*original[:-1], entry]))
+                    self.assertEqual(self.h.verdict(self.plan_path, self.sha, case)['verdict'], 'PASS')
+
+    def test_corrupt_unreserved_app_receipt_retains_unknown_send_and_timeline(self):
+        case = 'A3-app-cancel'
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', dict(self.app_common(), appSends=1),
+                                source='operator-controlled-observation', touches=True, unresolved=True)
+        self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])['applicationSends'],
+                         {'known': 1, 'upperBound': 1, 'allKnown': True})
+        path = folder / 'receipt.json'
+        path.write_text(path.read_text().replace('"appSends": 1', '"appSends": 7'))
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertEqual(summary['cases'][case]['verdict'], 'UNVERIFIED')
+            self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 1, 'allKnown': False})
+            [window] = self.h.state(self.plan_path)['timeline']
+            self.assertEqual(window['caseId'], case)
+            self.assertFalse(window['settled'])
+            self.assertIsNone(window['endedUtc'])
+
+    def test_missing_app_attachment_keeps_known_sends_but_cannot_settle_work(self):
+        case = 'A3-app-cancel'
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', dict(self.app_common(), appSends=1),
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment])
+        (folder / acceptance._attachment_name(attachment)).unlink()
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['cases'][case]['verdict'], 'UNVERIFIED')
+        self.assertEqual(summary['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+        [window] = self.h.state(self.plan_path)['timeline']
+        self.assertFalse(window['settled'])
+        self.assertIsNone(window['unresolvedRemoteWork'])
 
     def test_app_diagnostic_after_check_is_bound_and_gated(self):
         delta = datetime.timedelta
@@ -1499,9 +1584,10 @@ class ExecutionTest(unittest.TestCase):
                                'peerId': ids[1], 'roundTripSucceeded': True, 'exactContentValidated': True,
                                'localAcceptance': True, 'cleanup': 'succeeded'},
                 'history': {'runIdVisible': True}, 'export': {'runIdPresent': True, 'endpointAbsent': True}}
-        self.h.receipt(self.plan_path, self.sha, 'A2-app-diagnostic', 'app', body,
-                       source='operator-controlled-observation', touches=True,
-                       started=counterpart['startedUtc'], ended=counterpart['endedUtc'])
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, 'A2-app-diagnostic', 'app', body,
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment],
+                                started=counterpart['startedUtc'], ended=counterpart['endedUtc'])
         verdict = self.h.verdict(self.plan_path, self.sha, 'A2-app-diagnostic')
         self.assertEqual((verdict['verdict'], verdict['claims']['startBoundary']), ('PASS', 'quiescence-receipt'))
         sends = [i for i in self.h.state(self.plan_path)['invocations'] if i['caseId'] == 'A2-app-diagnostic']
@@ -1526,6 +1612,17 @@ class ExecutionTest(unittest.TestCase):
         later_counterpart = self.h.verdict(later_path, later_sha, case['id'] + '#counterpart')
         self.assertGreater(later_counterpart['startedUtc'], counterpart['endedUtc'])
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, case['id'])['verdict'], 'PASS')
+        (folder / acceptance._attachment_name(attachment)).unlink()
+        with NoNetwork():
+            invalid = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertEqual(invalid['cases'][case['id']]['verdict'], 'UNVERIFIED')
+            self.assertFalse(invalid['integrity']['ok'])
+            self.assertEqual(invalid['applicationSends'], {'known': 3, 'upperBound': 4, 'allKnown': False})
+            state = self.h.state(self.plan_path)
+            [window] = [row for row in state['timeline'] if row['identity'][0] == self.sha
+                        and row['caseId'] == case['id']]
+            self.assertTrue(window['appReceiptPending'])
+            self.assertFalse(window['settled'])
 
     def test_a2_only_matching_receipt_releases_app_reservations(self):
         app_case, controlled_err = 'A2-app-diagnostic', 'C4-send-err'
@@ -1595,7 +1692,7 @@ class ExecutionTest(unittest.TestCase):
                 [wrong_path] = set(self.h.root.glob('receipt-*.json')) - sources
                 wrong_receipt, raw = acceptance.read_json(wrong_path)
                 acceptance._retain_receipt(
-                    self.h.evidence, self.plan_path, self.plan, self.sha, wrong_receipt, raw, [])
+                    self.h.evidence, self.plan_path, self.plan, self.sha, wrong_receipt, raw, {})
                 self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])['applicationSends'],
                                  pending['applicationSends'])
                 with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
@@ -1610,7 +1707,7 @@ class ExecutionTest(unittest.TestCase):
         # A legacy same-scope report without independent attribution cannot settle the reservation either.
         [unverified_path] = set(self.h.root.glob('receipt-*.json')) - sources
         unverified_receipt, raw = acceptance.read_json(unverified_path)
-        acceptance._retain_receipt(self.h.evidence, self.plan_path, self.plan, self.sha, unverified_receipt, raw, [])
+        acceptance._retain_receipt(self.h.evidence, self.plan_path, self.plan, self.sha, unverified_receipt, raw, {})
         still_pending = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(still_pending['applicationSends'], pending['applicationSends'])
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):

@@ -2,7 +2,8 @@
 
 The macOS arm64 Build 10 engineering prerelease pairs **Meshchan 0.1.0-rc.1+10**
 with **meshctl 0.1.0-rc.1** from frozen product commit
-`c5cd5021da5e62c60127678b650d970721263296`.
+`c5cd5021da5e62c60127678b650d970721263296`. The download predates 2A and 2B
+and provides USB Companion access.
 [Download Build 10 from GitHub Releases](https://github.com/007pig/meshchan/releases/tag/v0.1.0-rc.1)
 
 The release attachments cover installation, changes, corresponding source,
@@ -13,13 +14,15 @@ and license materials. [Engineering guide](https://github.com/007pig/meshchan/re
 The privacy audit, independent Safari first install, and installed App and
 CLI replacement runtime passed. [1E.12 publication and validation](docs/releases/phase-1e12-publication.md)
 
-**Current source.** Phase 2A delivers typed Companion targets, a USB transport
-factory, and internal USB migration in the App and CLI. The BLE probe informed
-the future App design, and production TCP is next in 2B. The source still uses
-the Build 10 version numbers. The downloadable Build 10 was built from the
-frozen product commit and predates the 2A changes.
-[2A delivery](docs/releases/phase-2a-delivery.md) ·
-[Companion architecture](docs/architecture/companion-connections.md)
+**Current source.** Phase 2B adds explicit direct TCP to `meshctl info`,
+`watch`, and the four finite `datagram` commands, and to macOS App Device Check
+and recorded Ping/Responder. Select the endpoint for the CLI invocation or
+the current App session. The source retains the version strings shown above.
+Real qualification covers specific workflows on one controlled openHop
+deployment with an exclusive, known-quiescent start.
+[2B source delivery](docs/releases/phase-2b-delivery.md) ·
+[TCP guide](docs/protocol/tcp-transport.md) ·
+[2A delivery](docs/releases/phase-2a-delivery.md)
 
 The [Build 9 user guide](docs/releases/rc1-engineering-guide.md),
 [release notes](docs/releases/rc1-engineering-release-notes.md), and
@@ -57,10 +60,10 @@ outside this work. See the [client compatibility record](docs/validation/phase-1
 The first [real B-only policy check](docs/validation/phase-1d11-delayed-ok-rf.md)
 obtained actual OK and the expected post-acceptance no-responder timeout;
 it did not reproduce an OK delay beyond 15 seconds or establish GUI exact PONG.
-The macOS arm64 host provides offline drafts, presets/settings, explicit USB
+The historical Beta app provides offline drafts, presets/settings, explicit USB
 checks, recorded PING/Responder, History and safe single-page export through
 one long-lived storage/device worker. See [the beta delivery](docs/releases/phase-1d-beta1.md)
-and [current validation](docs/validation/phase-1d11-hardware-beta.md).
+and [Beta validation](docs/validation/phase-1d11-hardware-beta.md).
 
 
 Meshchan is an open-source decentralized content application based on MeshCore. It includes a Flutter macOS app and a Dart command-line diagnostic tool built on a reusable, Flutter-independent communication core.
@@ -84,9 +87,10 @@ Normal startup reads bounded offline data without enumerating or opening devices
 Drafts, Device and Diagnostics share real runtime status and public business APIs. See the [runtime record](docs/validation/phase-1d3-runtime.md)
 for current results and limits, and the [1D.2 platform record](docs/validation/phase-1d2-platform.md)
 for the historical finite probe. The [host contract](docs/architecture/flutter-host.md)
-retains the macOS arm64 + USB target and the deferred distribution/hardware scope.
+preserves the original macOS arm64 and USB design scope alongside the current
+device contract.
 
-The historical hardware track covers **Phase 1 / 1B / Step 9: finite USB/openHop development acceptance and a local `0.1.0-dev.2` candidate**. The product remains USB-only. A source-only [openHop peer](docs/openhop-acceptance.md) reuses Meshchan's existing core for a selected virtual Companion over binary WebSocket. It is excluded from the product bundle and is not an independent application-protocol oracle. The fresh [software gate](docs/development.md#1b9-software-validation-on-november-10-2026) and source/AOT synthetic checks passed. [Real Direct acceptance](docs/hardware-validation.md#direct-rf-matrix-on-november-10-2026) established exact round trips in both directions, the binary boundary, and no-responder timeout. A later [authorized H2/H7 comparison](docs/hardware-validation.md#authorized-command-budget-comparison-on-november-11-2026) passed local acceptance and active cancellation with B command=15 s/A=5 s. Every basic case now has a passing record, with all earlier failures retained; relay paths and physical unplug remain untested. See the [dev.2 local delivery record](docs/releases/phase-1b-dev2.md).
+The historical hardware track covers **Phase 1 / 1B / Step 9: finite USB/openHop development acceptance and a local `0.1.0-dev.2` candidate**. That product was USB-only. A source-only [openHop peer](docs/openhop-acceptance.md) reuses Meshchan's existing core for a selected virtual Companion over binary WebSocket. It is excluded from the product bundle and is not an independent application-protocol oracle. The fresh [software gate](docs/development.md#1b9-software-validation-on-november-10-2026) and source/AOT synthetic checks passed. [Real Direct acceptance](docs/hardware-validation.md#direct-rf-matrix-on-november-10-2026) established exact round trips in both directions, the binary boundary, and no-responder timeout. A later [authorized H2/H7 comparison](docs/hardware-validation.md#authorized-command-budget-comparison-on-november-11-2026) passed local acceptance and active cancellation with B command=15 s/A=5 s. Every basic case now has a passing record, with all earlier failures retained; relay paths and physical unplug remain untested. See the [dev.2 local delivery record](docs/releases/phase-1b-dev2.md).
 
 Historical 1A evidence remains separate. On November 9, 2026, a fresh software gate and the fixed H2–H7 USB hardware matrix passed on one macOS 27.2 arm64 host and one explicitly authorized Companion USB device. H1 enumeration, H8 nonexistent-port handling and H9 initialization cancellation passed. Later H10 startups failed three times before ready, with confirmed cleanup; a separate manual replug/info sequence had one timeout and one success. Ready-state disconnect detection and a complete H10 recovery cycle remain untested. See the [1A delivery record](docs/releases/phase-1a-dev1.md) and [latest H10 attempt](docs/hardware-validation.md#step-9-h10-third-startup-on-november-9-2026).
 
@@ -102,10 +106,10 @@ A subsequent [independent POSIX control](docs/hardware-validation.md#step-7-inde
 
 | Package | Responsibility and current status |
 | --- | --- |
-| `packages/meshcore_link` | Flutter-independent Dart core with single-use Companion sessions, serialized commands, bounded shared-inbox reception, binary channel codecs, finite diagnostic PING/responder tasks, serial framing/transport, and serial diagnostics. |
+| `packages/meshcore_link` | Flutter-independent Dart core with typed targets, a shared USB/direct TCP factory, single-use Companion sessions, serialized commands, bounded shared-inbox reception, binary channel codecs, finite diagnostic PING/responder tasks, and serial diagnostics. |
 | `packages/meshchan_core` | Persistent drafts/profiles/settings and parameter resolution; finite diagnostic recording with separate logical/cleanup/persistence results and exclusive startup recovery; bounded history queries, guarded deletion, automatic retention and safe JSON summary export (1C.7). SQLite schema 1 remains unchanged. The public host API is now wired into meshctl (1C.8). See the [offline history API and example](packages/meshchan_core/README.md#diagnostic-history-retention-and-safe-export-1c7). |
-| `apps/meshctl` | Offline draft/profile/settings/history commands and asynchronous diagnostic CLI: `ports`, `port-check`, `info`, `watch`, and finite `datagram send/listen/ping/respond`; text/JSON/NDJSON output and awaited cleanup. Separate development-only source/AOT acceptance probe. |
-| `apps/meshchan_app` | Flutter macOS host, version `0.1.0-rc.1+10`, with offline saves, finite USB checks, recorded PING/Responder, History/export and coordinated Quit. Normal startup opens offline storage without device access. |
+| `apps/meshctl` | Offline draft/profile/settings/history commands, USB `ports`/`port-check`, and explicit USB or TCP for `info`, `watch` and finite `datagram send/listen/ping/respond`, with text/JSON/NDJSON output and awaited cleanup. Separate development-only source/AOT acceptance probe. |
+| `apps/meshchan_app` | Flutter macOS host, source version `0.1.0-rc.1+10`, with offline saves, explicit USB or TCP Check and recorded Ping/Responder, History/export, and coordinated Quit. Normal startup opens offline storage without device access. |
 
 Local Python scripts and tests use the latest installed stable Python **3.15 or
 newer**. On this Mac, `/opt/homebrew/bin/python3` is the verified 3.15.2 entry;
@@ -137,7 +141,15 @@ dart run bin/meshctl.dart datagram ping --help
 dart run bin/meshctl.dart datagram respond --help
 ```
 
-Running without arguments or with `-h` also displays help. The application version is `0.1.0-rc.1`. Help and version do not access hardware. Select and authorize a port explicitly before device commands; old selections do not carry over. `ports` lists exact system paths, descriptions, transport types, and USB VID/PID when available. It does not open ports or send probes. Missing metadata appears as `-`; a per-port metadata failure retains the path and writes a warning to stderr.
+Running without arguments or with `-h` also displays help. The application
+version is `0.1.0-rc.1`. Help and version do not access hardware. For Companion
+commands, choose exactly one target per invocation with `--port <usb-path>` or
+`--tcp-host <host> --tcp-port <port>`. The
+[connection guide](docs/cli.md#connection-selection) covers examples and
+deployment prerequisites. `ports` lists exact serial paths, descriptions,
+transport types, and USB VID/PID when available. It does not open ports or
+send probes. Missing metadata appears as `-`. A per-port metadata failure
+retains the path and writes a warning to stderr.
 
 **Current native platform limits:** macOS is locally validated. With the pinned `libserialport_plus` 1.0.5, native `ports` is blocked on Linux, Android, and Windows before enumeration because the backend can open unselected ports. Windows `port-check` is also blocked before native handle creation because the wrapper's handle state check is unsafe on 64-bit Windows. These operations return `69` with an explanation. Explicit-port checking on Linux/Android remains unverified. Malformed UTF-8 metadata on an enabled backend produces a warning for that path while other records remain available.
 
@@ -146,8 +158,8 @@ To check a device, select its exact path explicitly, then run `dart run bin/mesh
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success, including a genuinely empty enumeration (`No serial ports found.`). |
-| `64` | Invalid arguments, unknown commands/options, missing or blank `--port`, or extra positional arguments. |
-| `69` | Expected serial, platform, session, or cleanup failure. |
+| `64` | Invalid arguments, including missing or invalid targets, a partial or repeated TCP pair, mixed USB/TCP flags, unknown commands/options, or extra positional arguments. |
+| `69` | Expected transport, platform, session, or cleanup failure. |
 | `74` | Host/storage/file/output I/O failure without an earlier primary cause; see the CLI guide for independent finalization facts. |
 | `130` / `143` | SIGINT / SIGTERM cancellation; cleanup is still awaited. |
 | `70` | Unexpected program error at the process boundary. |
@@ -189,7 +201,12 @@ runtime, persistence, input and quit behavior and the handoff to presets/setting
 
 The app also provides [complete profiles, settings and offline parameter preview](apps/meshchan_app/README.md#profiles-settings-and-offline-preview-1d5). See the [1D.5 validation record](docs/validation/phase-1d5-profiles-settings.md) for evidence and device-step boundaries.
 
-The macOS app also provides [explicit finite USB device checks](apps/meshchan_app/README.md#explicit-finite-device-checks-1d6): Refresh, select an exact port, initialize once, publish dated source information, and await actual close. See the [1D.6 validation record](docs/validation/phase-1d6-device-check.md) for software, native, GUI and USB evidence boundaries.
+The macOS app provides [explicit finite device checks](apps/meshchan_app/README.md#explicit-finite-device-checks-1d6).
+Refresh and select an exact path for USB, or enter a host and port for TCP.
+Check initializes once, publishes dated source information, and awaits close.
+The [1D.6 validation record](docs/validation/phase-1d6-device-check.md) covers
+the original USB workflow. The [2B.4 record](docs/validation/phase-2b4-app-tcp.md)
+covers the TCP App integration.
 
 
 ## Contributing

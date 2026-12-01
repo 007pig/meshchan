@@ -8,9 +8,13 @@ Navigation, rebuilds, focus and minimization do not reopen storage or recover ag
 The public core packages and CLI remain pure Dart. The application uses the same
 root Pub lockfile; do not resolve a separate member lockfile.
 
-The published Build 10 guide covers co-located installation, normal macOS
-approvals, Quit, and backup. [Engineering guide](https://github.com/007pig/meshchan/releases/download/v0.1.0-rc.1/rc1-build10-engineering-guide.md) ·
+The published Build 10 provides USB Companion access and comes from frozen
+commit `c5cd5021da5e62c60127678b650d970721263296`. Its guide covers co-located
+installation, normal macOS approvals, Quit, and backup. [Engineering guide](https://github.com/007pig/meshchan/releases/download/v0.1.0-rc.1/rc1-build10-engineering-guide.md) ·
 [Download Build 10](https://github.com/007pig/meshchan/releases/tag/v0.1.0-rc.1)
+
+Current source keeps `0.1.0-rc.1+10` and adds direct TCP to Device Check and
+recorded Ping/Responder. [Phase 2B source delivery](../../docs/releases/phase-2b-delivery.md)
 
 The [release handoff](../../docs/releases/phase-1e11-release-materials.md#build-10-replacement-candidate)
 identifies the frozen candidate and the scope of its VM acceptance.
@@ -459,6 +463,12 @@ presets perform no device I/O. Selection stays in the current App session and
 requires explicit action. A path or endpoint supplies connection input without
 establishing device identity.
 
+Use a controlled endpoint with exclusive access and known server quiescence
+before each attempt. A TCP Check can finish locally while the server still
+owns work. The [direct TCP guide](../../docs/protocol/tcp-transport.md#macos-app-contract)
+and [deployment scope](../../docs/releases/phase-2b-delivery.md#controlled-deployment-qualification)
+describe the required boundary and the limits of first LAN access evidence.
+
 The session-local options default to request **5 seconds**, initialization
 **15 seconds**, startup **0 milliseconds**. Request/initialization accept decimal
 integers 1–86400; startup accepts 0–86399999 and must be strictly less than the
@@ -540,6 +550,10 @@ for current checks. TCP diagnostics use the shared direct TCP adapter without
 USB completion queries. Diagnostics displays the TCP kind and captured attempt
 ID. The endpoint stays in Device and its Check information, outside recorded
 parameters, History, and safe export.
+
+Finite receive operations can consume the Companion's shared inbox, including
+entries outside the diagnostic's filter. Establish sole inbox access for the
+attempt. Read task, acceptance, cleanup, and persistence results independently.
 
 Cancel requests cancellation of that attempt only. It does not pause offline
 editing, retract transmission or release the device gate. Navigation retains the

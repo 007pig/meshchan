@@ -1,7 +1,12 @@
 # Companion transport baseline
 
-Phase 2B.1 uses this baseline to define the planned direct TCP product
-contract and deployment acceptance. [TCP transport specification](../protocol/tcp-transport.md)
+Phase 2B.1 used this baseline to define the direct TCP product contract and
+deployment acceptance. The production TCP adapter and explicit App/CLI entry
+points are available in 2B source. Use the
+[2B source delivery](../releases/phase-2b-delivery.md) for current deployment
+limits and the [TCP transport specification](../protocol/tcp-transport.md) for
+current adapter behavior. The tables below preserve the reviewed backend and
+historical acceptance baseline.
 
 Phase 2A Step 2 records the USB, TCP, and BLE protocol and the order for
 macOS BLE feasibility work. The [connection architecture](companion-connections.md)
@@ -42,7 +47,7 @@ A's USB result supplies no runtime evidence for either BLE implementation.
 | Inner Companion frame | The transport emits one complete, owned frame, including the opcode. | Same contract for each frame produced by the incremental stream decoder. | Deliver one complete, owned inner frame from an actual device notification on the selected characteristic. Validate the characteristic and frame before delivery. |
 | Wire unit | Host writes `0x3C` and device writes `0x3E`, each followed by a uint16 little-endian length and that many content bytes. Length includes the opcode and excludes all three envelope bytes. | Reviewed source-only openHop TCP and the pinned MeshCore Wi-Fi interface use the same serial envelope. Each socket read is an arbitrary fragment of an ordered byte stream. A transparent serial bridge qualifies only if it preserves these bytes in order across splits and coalescing. | The intended protocol carries one inner frame per characteristic write or notification value when it fits. Check the stack-specific oversized-value behavior below. The serial marker and length would become part of the command if included. |
 | Receive and malformed input | Meshchan's decoder handles split/coalesced data, skips bounded pre-marker noise, rejects lengths outside `1..176`, and preserves earlier completed frames before a decoder error. EOF with an unfinished frame is truncation. The USB startup synchronizer has a narrower, selected-device purpose. | The development adapter uses the same incremental decoder, surfaces its error, and handles clean EOF as peer closure or partial-frame EOF as truncation. | Characteristic values provide the boundary. Apply the existing inner-frame limits and response parsing. Measure disconnect, subscription loss, and oversize behavior with the chosen stack. |
-| Local write boundary | Successful adapter write establishes the local serial write boundary. | Development `Socket.flush()` establishes the local sink boundary. The planned product adapter completes after `RawSocket.write` accepts the complete frame. [TCP contract](../protocol/tcp-transport.md#initialization-and-time-budgets) | A with-response write establishes the GATT write result. A without-response result can establish local submission or queue admission, depending on the backend. |
+| Local write boundary | Successful adapter write establishes the local serial write boundary. | Development `Socket.flush()` establishes the local sink boundary. The product adapter completes after `RawSocket.write` accepts the complete frame. [TCP contract](../protocol/tcp-transport.md#initialization-and-time-budgets) | A with-response write establishes the GATT write result. A without-response result can establish local submission or queue admission, depending on the backend. |
 | Open and close | One reader, one owner and one attempt. Close awaits the reader and native handle. | Development close awaits late open, closes/destroys the socket, and cancels the input subscription. | Open includes connection, GATT discovery and notification readiness. Close needs evidence for scan/notification stop, pending actions, local disconnect, subscription disposal, and stale callback isolation. |
 | Endpoint and shared state | Explicitly selected local port. A reception lease controls destructive reads within one session. | The reviewed raw client has no TLS or protocol authentication. Restrict this plaintext endpoint to a controlled, trusted network. Confirm the actual server's exposure, access policy, client slot, and inbox sharing. | Explicit selection and system Bluetooth permission apply. Check target-specific link security and system pairing behavior. Preserve exclusive inbox ownership at the session level. |
 

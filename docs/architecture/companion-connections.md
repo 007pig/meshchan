@@ -15,8 +15,11 @@ architecture scope. Phase 2B.1 defines the production TCP contract and first
 deployment acceptance. Phase 2B.2 delivers the shared Link TCP adapter and
 factory branch. Phase 2B.3 adds explicit TCP selection to the product CLI.
 Phase 2B.4 adds it to macOS App Check and recorded diagnostics.
-Production BLE belongs to 2C, and saved connections and database migration
-belong to 2D. [TCP transport specification](../protocol/tcp-transport.md)
+Phase 2B.5 records the controlled deployment and 2B.6 closes the software
+regression and evidence handoff. Production BLE belongs to 2C, and saved
+connections and database migration belong to 2D.
+[TCP transport specification](../protocol/tcp-transport.md) ·
+[2B source delivery](../releases/phase-2b-delivery.md)
 
 The baseline is macOS arm64, an explicitly selected device per operation, and
 finite device checks and diagnostic tasks. CLI watch is a session observer
@@ -136,9 +139,9 @@ The USB wrapper checks selected-port metadata for candidate VID/PID
 an `APP_START` completion query with evidence of `SELF_INFO` and matching
 device information after that query. These are host- and device-specific
 completion rules. Companion initialization itself continues to use the session's
-typed response association and deadlines. Future TCP and BLE adapters require
-their own verified framing and initialization behavior, with USB-specific
-handling confined to the USB adapter.
+typed response association and deadlines. The TCP adapter applies its own
+stream framing and query/start sequence. BLE needs verified GATT framing and
+initialization behavior in 2C. USB-specific handling stays in the USB adapter.
 [USB wrapper](../../packages/meshcore_link/lib/src/transport/usb_initialization_transport.dart) ·
 [Startup synchronizer](../../packages/meshcore_link/lib/src/transport/usb_startup_sync.dart)
 
@@ -147,7 +150,7 @@ handling confined to the USB adapter.
 | Concept | Responsibility | Status |
 | --- | --- | --- |
 | Connection target | Represent the explicit target of one operation. Construction performs no discovery or I/O. | The CLI and App pass a `UsbSerialTarget` or `TcpTarget` from `meshcore_link`. App worker admission validates both supported kinds before leasing the device gate. |
-| Transport factory | Create a fresh unopened transport for an explicit target using the host's policy. | The default `meshcore_link` factory supports USB. [Factory contract](#step-6-factory-handoff) |
+| Transport factory | Create a fresh unopened transport for an explicit target using the host's policy. | The default `meshcore_link` factory supports USB and TCP. BLE returns a typed unsupported error. [Factory contract](#step-6-factory-handoff) |
 | Transport | Own one local connection's lifecycle and exchange complete Companion frames. | Existing `CompanionTransport` boundary. |
 | Session | Own Companion initialization, command association, deadlines, and inbox access. | Existing `MeshCoreSession` boundary. |
 | Operation preset | Supply diagnostic parameters such as operation, channels, routes, endpoint test labels, and budgets. | Existing `ConnectionProfile` and resolver behavior. |
@@ -337,7 +340,8 @@ pair. The App's single gate and resource settlement cover both transports.
 [TCP contract](../protocol/tcp-transport.md) ·
 [2B.2 adapter verification](../validation/phase-2b2-tcp-transport.md) ·
 [2B.3 CLI validation and handoff](../validation/phase-2b3-cli-tcp.md) ·
-[2B.4 App validation and handoff](../validation/phase-2b4-app-tcp.md)
+[2B.4 App validation and handoff](../validation/phase-2b4-app-tcp.md) ·
+[2B.6 integration regression](../validation/phase-2b6-integration-regression.md)
 
 In 2C, the factory can construct a fresh worker-local BLE proxy
 synchronously. Its asynchronous `open()` can ask the Flutter root isolate to

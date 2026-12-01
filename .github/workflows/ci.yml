@@ -262,6 +262,31 @@ jobs:
       - name: Verify history process persistence and recovery
         id: history_process
         run: python3 apps/meshchan_app/tool/check_history_process.py --dart "$(command -v dart)"
+      - name: Verify App TCP process lifecycle and independent database reopen
+        id: tcp_process
+        run: |
+          evidence="$RUNNER_TEMP/meshchan-2b6-app-tcp"
+          trap 'status=$?; if [[ $status != 0 && -d "$evidence" ]]; then
+            find "$evidence" -maxdepth 1 -type f \( -name "*.stdout.jsonl" -o -name "*.stderr.log" \) \
+              -print -exec cat {} + || printf "%s\n" "Cannot read App TCP fixture diagnostics" >&2
+          fi; exit "$status"' EXIT
+          python3 apps/meshchan_app/tool/check_tcp_process.py --dart "$(command -v dart)" --evidence-root "$evidence"
+      - name: Build native macOS CLI bundle
+        id: native_cli
+        working-directory: apps/meshctl
+        run: dart build cli --target=lib/src/meshctl.dart --output=build/dist
+      - name: Verify native CLI TCP deployment checks on owned loopback
+        id: tcp_deployment_loopback
+        run: |
+          evidence="$RUNNER_TEMP/meshchan-2b6-tcp-deployment"
+          trap 'status=$?; if [[ $status != 0 && -d "$evidence" ]]; then
+            find "$evidence" -type f \( -name "*.stdout.txt" -o -name "*.stderr.txt" \
+              -o -name "*.process.json" -o -name "notes.json" -o -name "fixture.json" -o -name "summary.json" \) \
+              -print -exec cat {} + || printf "%s\n" "Cannot read deployment loopback diagnostics" >&2
+          fi; exit "$status"' EXIT
+          python3 tool/check_tcp_deployment_loopback.py \
+            --cli-bundle apps/meshctl/build/dist/bundle \
+            --source-commit "$(git rev-parse HEAD)" --evidence-root "$evidence"
       - name: Build debug and release apps sequentially
         id: macos_build
         working-directory: apps/meshchan_app

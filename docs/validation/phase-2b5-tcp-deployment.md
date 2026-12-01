@@ -776,6 +776,16 @@ Offline reconciliation of all eight retained plans passed integrity checks
 and reports nine qualified workflows, 20 known sends and a 21-send upper
 bound.
 
+### Review of cross-interface ownership evidence
+
+O5 reply isolation now requires a disposition for the overlapping operation
+on the other interface. The regression tests verify that an incomplete trace
+leaves the O5 case and cross-interface workflow unverified and the ownership
+ledger pending. They also cover an attributed reply, discard or isolated inbox
+consumption after the other interface dispatches. All 72 acceptance-tool tests
+passed on `/opt/homebrew/bin/python3` 3.15.2. Offline reconciliation passed for
+all eight retained plans, with cross-interface ownership still pending.
+
 ## Checks run
 
 From the repository root, with `E` set to the private evidence directory:

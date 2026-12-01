@@ -654,6 +654,22 @@ class OwnershipTest(unittest.TestCase):
                    event('written', 'B', destination='B')]
         self.assertEqual(acceptance.evaluate_ownership(5, self.receipt(pending))[0], 'PASS')
 
+    def test_cross_interface_outcome_must_follow_other_dispatch(self):
+        b, other = event('dispatched', 'B'), event('dispatched', 'other')
+        b_reply = event('written', 'B', destination='B')
+        for outcome in (event('written', 'other', destination='other'), event('discarded', 'other'),
+                        event('consumed', 'other', destination='other')):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(acceptance.evaluate_ownership(5, self.receipt([b, outcome, other, b_reply]))[0],
+                                 'UNVERIFIED')
+                verdict, _, claims = acceptance.evaluate_ownership(5, self.receipt([b, other, b_reply, outcome]))
+                self.assertEqual((verdict, claims['ownershipScope']), ('PASS', 'reply-isolation'))
+        for receipt_event in (event('generated', 'other'), event('enqueued', 'other', destination='other'),
+                              event('written', 'other'), event('consumed', 'other')):
+            with self.subTest(receipt_event=receipt_event):
+                self.assertEqual(acceptance.evaluate_ownership(5, self.receipt([b, other, b_reply, receipt_event]))[0],
+                                 'UNVERIFIED')
+
     def test_cross_interface_consumption_is_contamination(self):
         events = [event('dispatched', 'other'), event('consumed', 'B', destination='other'),
                   event('written', 'B', destination='B')]
@@ -1767,6 +1783,18 @@ class ExecutionTest(unittest.TestCase):
             observe(binding_plan, binding_sha, case, 'reply-binding', events)
         attributed = acceptance.summarize(self.h.evidence, [binding_plan, self.plan_path])
         self.assertIn('CURRENT_BEHAVIOR_VERIFIED', attributed['ledger']['replyIsolation'])
+
+    def test_incomplete_o5_receipt_does_not_upgrade_cross_interface_qualification(self):
+        case = 'O5-cross-interface'
+        overlap = [event('dispatched', 'B'), event('dispatched', 'other'), event('written', 'B', destination='B')]
+        self.h.receipt(self.plan_path, self.sha, case, 'ownership', {'mode': 'reply-binding', 'events': overlap},
+                       source='server-instrumentation', touches=True)
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertTrue(summary['integrity']['ok'])
+        self.assertEqual(summary['cases'][case]['verdict'], 'UNVERIFIED')
+        self.assertEqual(summary['workflows']['crossInterface']['status'], 'UNVERIFIED')
+        self.assertIn('PENDING_VERIFICATION', summary['ledger']['crossInterfaceOwnership'])
+        self.assertNotIn('CURRENT_BEHAVIOR_VERIFIED', summary['ledger']['crossInterfaceOwnership'])
 
     def test_malformed_receipts_write_nothing(self):
         with self.assertRaises(acceptance.AcceptanceError):

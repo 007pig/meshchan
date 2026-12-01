@@ -2510,11 +2510,11 @@ def evaluate_ownership(scenario, receipt):
     def before(first, second):
         return first is not None and second is not None and first < second
 
-    def disposed_after(owner, after, before_index=None):
+    def disposed_after(owner, after, before_index=None, *, delivery_phases=('written',)):
         return after is not None and any(
             event['owner'] == owner
             and (event['phase'] == 'discarded'
-                 or (event['phase'] == 'written' and event.get('destination') == owner))
+                 or (event['phase'] in delivery_phases and event.get('destination') == owner))
             for event in events[after + 1:before_index])
 
     a_dispatch = index('dispatched', 'A')
@@ -2548,7 +2548,8 @@ def evaluate_ownership(scenario, receipt):
         excluded = index('excluded', 'other')
         b_dispatch, other = index('dispatched', 'B'), index('dispatched', 'other')
         complete = ((mode == 'exclusion' and excluded is not None and index('admissionBlocked', 'other') is not None)
-                    or (mode == 'reply-binding' and before(b_dispatch, other) and before(other, b_own)))
+                    or (mode == 'reply-binding' and before(b_dispatch, other) and before(other, b_own)
+                        and disposed_after('other', other, delivery_phases=('written', 'consumed'))))
     if not complete:
         return 'UNVERIFIED', ['the required ordering was not observed'], {}
     scope = {'reply-binding': 'reply-isolation', 'admission-boundary': 'constrained-admission',

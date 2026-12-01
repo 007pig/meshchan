@@ -235,6 +235,11 @@ The evaluator follows the 2B.2 fixture verdicts.
   `constrained-admission` only when B is blocked while A has work and is
   admitted after A's replies are handled and remote quiescence is observed.
   The resulting qualification is limited to that constrained flow.
+- For O5 `reply-binding`, observe the other interface dispatch while B is
+  pending, B receive its own reply, and the other operation's outcome after
+  its dispatch. Attribute that outcome to a reply written to `other`, a
+  discarded reply owned by `other`, or an inbox entry owned and consumed by
+  `other`.
 - The `replyIsolation` ledger requires `reply-isolation` for O1, O2 and O4
   together with a passing O3. A `constrained-admission` pass can qualify its
   own workflow while `replyIsolation` remains pending.

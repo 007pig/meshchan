@@ -738,9 +738,12 @@ All 65 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2.
 
 A2 now reserves Companion ownership as well as sends from the counterpart's
 start until an independent App receipt for that run records its end and
-disposition. A receipt from another deployment cannot settle either
-reservation. Reconciliation also checks that a raw RF supplement still
-references its matching original and that the original attachments are intact.
+disposition. The receipt must match the planned deployment and App target,
+including the pinned address for DNS plans. A valid matching receipt can still
+settle both reservations after an earlier wrong-target report was archived.
+Reconciliation checks that a raw RF supplement still references its matching
+original and that the original attachments are intact. A receipt registry
+entry missing an identity field is reported as an integrity problem.
 
 The eight retained plans reconciled with valid integrity, 20 known sends and
 a 21-send upper bound. Nine workflows qualify under the updated gate. One
@@ -749,7 +752,8 @@ retained plan has no matching App closure receipt. The subsequent A2 retest
 and A3 are unconfirmed, A4 lacks a qualified diagnostic to reopen, and C10
 lacks a qualified start boundary. The original CLI and App observations
 remain in the record. C3 and C5 still await independent listener evidence.
-All 65 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2.
+All 66 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2,
+including wrong-target App receipts and incomplete registry entries.
 
 ## Checks run
 

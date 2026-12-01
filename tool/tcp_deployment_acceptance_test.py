@@ -1273,6 +1273,22 @@ class ExecutionTest(unittest.TestCase):
                           state['problems'])
         self.assertFalse(acceptance.summarize(self.h.evidence, [self.plan_path])['integrity']['ok'])
 
+    def test_receipt_registry_missing_identity_is_an_integrity_problem(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        registry = self.h.evidence / 'registry.jsonl'
+        [entry] = acceptance.read_registry(self.h.evidence)
+        for field in ('kind', 'receiptId', 'receiptSha256'):
+            with self.subTest(field=field):
+                damaged = {key: value for key, value in entry.items() if key != field}
+                registry.write_text(json.dumps(damaged) + '\n')
+                summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+                self.assertFalse(summary['integrity']['ok'])
+                self.assertIn(f'receipt registry entry has missing or invalid fields: {field}',
+                              summary['integrity']['problems'])
+                with self.assertRaisesRegex(acceptance.AcceptanceError, 'malformed receipt registry'):
+                    self.h.exclusive(self.plan_path, self.sha)
+                self.assertEqual(acceptance.read_registry(self.h.evidence), [damaged])
+
     def app_common(self):
         app = self.plan['products']['app']
         return {'app': {'inventorySha256': app['inventorySha256'], 'codesignVerified': True,
@@ -1392,9 +1408,14 @@ class ExecutionTest(unittest.TestCase):
 
     def test_a2_only_matching_receipt_releases_app_reservations(self):
         app_case, controlled_err = 'A2-app-diagnostic', 'C4-send-err'
+        self.plan_path, self.plan, self.sha = self.h.plan(lambda data: data['target'].update(
+            host='openhop', addressPolicy='single-address-verified', resolvedAddress=HOST))
+        resolution = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (HOST, PORT))]
+        with mock.patch.object(socket, 'getaddrinfo', return_value=resolution):
+            acceptance.resolve(self.plan_path, self.h.evidence)
         self.h.exclusive(self.plan_path, self.sha)
         now = datetime.datetime.now(datetime.timezone.utc)
-        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', dict(self.check_body(), targetAddress=HOST),
                        source='operator-controlled-observation', touches=True,
                        started=(now - datetime.timedelta(milliseconds=600)).isoformat(),
                        ended=(now - datetime.timedelta(milliseconds=300)).isoformat())
@@ -1419,7 +1440,7 @@ class ExecutionTest(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
             self.h.run(self.plan_path, controlled_err, auth)
 
-        no_send = dict(self.app_common(), appSends=0)
+        no_send = dict(self.app_common(), appSends=0, targetAddress=HOST)
         reported = {'source': 'operator-controlled-observation', 'touches': True,
                     'started': counterpart['startedUtc'], 'ended': counterpart['endedUtc']}
         later = acceptance.parse_utc(reported['started'], 'startedUtc') + datetime.timedelta(milliseconds=5)
@@ -1440,6 +1461,24 @@ class ExecutionTest(unittest.TestCase):
         self.assertFalse(unsettled['settled'])
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
             self.h.run(self.plan_path, controlled_err, auth)
+
+        for wrong_target in (dict(no_send, targetAlias='another-companion'),
+                             dict(no_send, targetAddress='10.20.30.41')):
+            with self.subTest(target=wrong_target):
+                sources = set(self.h.root.glob('receipt-*.json'))
+                prior = acceptance.read_registry(self.h.evidence)
+                with self.assertRaisesRegex(acceptance.AcceptanceError, 'App target mismatch'):
+                    self.h.receipt(self.plan_path, self.sha, app_case, 'app', wrong_target, **reported)
+                self.assertEqual(acceptance.read_registry(self.h.evidence), prior)
+                # Reconciliation must also ignore wrong-target receipts accepted by older versions.
+                [wrong_path] = set(self.h.root.glob('receipt-*.json')) - sources
+                wrong_receipt, raw = acceptance.read_json(wrong_path)
+                acceptance._retain_receipt(
+                    self.h.evidence, self.plan_path, self.plan, self.sha, wrong_receipt, raw, [])
+                self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])['applicationSends'],
+                                 pending['applicationSends'])
+                with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
+                    self.h.run(self.plan_path, controlled_err, auth)
 
         unverified = dict(reported, source='operator-report', started=later.isoformat())
         sources = set(self.h.root.glob('receipt-*.json'))

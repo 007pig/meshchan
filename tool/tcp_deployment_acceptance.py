@@ -2119,18 +2119,33 @@ def _app_receipt_in_scope(receipt, plan):
     return receipt['deploymentDigest'] == plan['context']['deploymentDigest']
 
 
-def _app_receipt_observes_reservation(receipt, case, reserved_at):
-    return (_independent(receipt) and receipt['touchesCompanion'] is case['touchesCompanion']
+def _app_target_mismatch(body, target):
+    if body.get('targetAlias') != target['alias']:
+        return 'the App attempt is not mapped to the planned endpoint alias'
+    if target['addressPolicy'] == 'single-address-verified' and (
+            not target.get('resolvedAddress') or body.get('targetAddress') != target['resolvedAddress']):
+        return 'the App attempt lacks the reviewed DNS target address'
+    return None
+
+
+def _app_receipt_observes_reservation(receipt, plan, case, reserved_at):
+    return (_app_target_mismatch(receipt['body'], plan['context']['target']) is None
+            and _independent(receipt) and receipt['touchesCompanion'] is case['touchesCompanion']
             and parse_utc(reserved_at, 'reservation') <= parse_utc(receipt['startedUtc'], 'startedUtc')
             <= parse_utc(receipt['endedUtc'], 'endedUtc'))
 
 
+def _invalid_receipt_registry_fields(entry):
+    return [key for key in ('kind', 'planSha256', 'caseId', 'receiptId', 'receiptSha256')
+            if not isinstance(entry.get(key), str) or not entry[key]]
+
+
 def _read_retained_receipt(folder, entry):
     receipt, raw = read_json(folder / 'receipt.json')
-    if sha256(raw) != entry['receiptSha256']:
+    if sha256(raw) != entry.get('receiptSha256'):
         raise AcceptanceError('Retained receipt changed.')
     validate_receipt(receipt)
-    if any(receipt[key] != entry[key] for key in ('kind', 'planSha256', 'caseId')):
+    if any(receipt[key] != entry.get(key) for key in ('kind', 'planSha256', 'caseId')):
         raise AcceptanceError('Retained receipt identity differs from its registry entry.')
     return receipt
 
@@ -2166,8 +2181,11 @@ def ingest(plan_path, case_id, evidence, receipt_path):
         attachments.append((_attachment_name(item), data))
     with _lock_evidence(root):
         registry = read_registry(root)
-        prior = [e for e in registry if e['event'] == 'ingested' and e['planSha256'] == plan_sha
-                 and e['caseId'] == case_id and e['kind'] == receipt['kind']]
+        prior = [e for e in registry if e['event'] == 'ingested' and e.get('planSha256') == plan_sha
+                 and e.get('caseId') == case_id]
+        if any(_invalid_receipt_registry_fields(e) for e in prior):
+            raise AcceptanceError('Reconcile malformed receipt registry entries before ingesting for this case.')
+        prior = [e for e in prior if e['kind'] == receipt['kind']]
         if expected == 'app':
             reservation = next((e for e in registry if e['event'] == 'started'
                                 and e['planSha256'] == plan_sha and e['caseId'] == case_id), None)
@@ -2175,9 +2193,12 @@ def ingest(plan_path, case_id, evidence, receipt_path):
             def matches_app_run(app_receipt):
                 return (_app_receipt_in_scope(app_receipt, plan)
                         and (reservation is None
-                             or _app_receipt_observes_reservation(app_receipt, case, reservation['utc'])))
+                             or _app_receipt_observes_reservation(app_receipt, plan, case, reservation['utc'])))
 
             if not matches_app_run(receipt):
+                mismatch = _app_target_mismatch(receipt['body'], plan['context']['target'])
+                if mismatch is not None:
+                    raise AcceptanceError(f'App target mismatch: {mismatch}.')
                 raise AcceptanceError('App receipt must independently observe the reserved App run.')
             # Older versions could register receipts that do not identify the reserved run.
             prior = [e for e in prior if matches_app_run(
@@ -2560,12 +2581,9 @@ def evaluate_app(case, receipt, plan, verdict_of):
         reasons.append('The App source commit was not recorded.')
     if _get(body, 'app.developmentTransport') is not False or _get(body, 'app.fakeProbe') is not False:
         reasons.append('the App must use its production runtime, worker and factory')
-    target = plan['context']['target']
-    if _get(body, 'targetAlias') != target['alias']:
-        reasons.append('the App attempt is not mapped to the planned endpoint alias')
-    if target['addressPolicy'] == 'single-address-verified' and (
-            not target.get('resolvedAddress') or body.get('targetAddress') != target['resolvedAddress']):
-        reasons.append('the App attempt lacks the reviewed DNS target address')
+    target_mismatch = _app_target_mismatch(body, plan['context']['target'])
+    if target_mismatch is not None:
+        reasons.append(target_mismatch)
     if not APP_REQUIRED[case['base']](body):
         reasons.append('App receipt lacks the required observations')
     claims = {}
@@ -2612,10 +2630,16 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
     is reconciled for integrity but never satisfies this one.
     """
     root = Path(root)
-    registry = read_registry(root)
+    registry = []
     problems = []
     plans = {sha: plan for plan, sha in extra_plans}
-    for entry in registry:
+    for entry in read_registry(root):
+        if entry['event'] == 'ingested':
+            invalid = _invalid_receipt_registry_fields(entry)
+            if invalid:
+                problems.append(f"receipt registry entry has missing or invalid fields: {', '.join(invalid)}")
+                continue
+        registry.append(entry)
         sha = entry.get('planSha256')
         if sha and sha not in plans and entry.get('planPath'):
             try:
@@ -2834,8 +2858,9 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
         if is_app and not _app_receipt_in_scope(receipt, plan):
             app_mismatch = 'App receipt does not match the planned deployment.'
         elif reservation is not None and (not item['attachmentsVerified'] or
-                not _app_receipt_observes_reservation(receipt, case, reservation['startedUtc'])):
-            app_mismatch = 'App receipt did not establish the reserved run.'
+                not _app_receipt_observes_reservation(receipt, plan, case, reservation['startedUtc'])):
+            app_mismatch = (_app_target_mismatch(receipt['body'], plan['context']['target'])
+                            or 'App receipt did not establish the reserved run.')
         if app_mismatch is not None:
             item['verdict'] = 'UNVERIFIED'
             verdicts.setdefault(verdict_key, {

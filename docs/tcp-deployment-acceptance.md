@@ -277,7 +277,9 @@ Check without O3 or a quiescence receipt is `UNCONFIRMED`.
 Starting the A2 counterpart reserves the App's send allocation and Companion
 ownership. Subsequent cases must wait for an independent App receipt from the
 same deployment that records the reserved run's start, end and remote
-disposition. A receipt can document an aborted attempt with zero sends.
+disposition. Its `targetAlias` and, for DNS plans, `targetAddress` must match
+the plan before either reservation can settle. A receipt can document an
+aborted attempt with zero sends.
 If the receipt leaves remote work unresolved, use the normal quiescence gate
 after the recorded end. Report the actual App send count in `appSends`.
 Reconciliation replaces the send reservation with that count. It retains

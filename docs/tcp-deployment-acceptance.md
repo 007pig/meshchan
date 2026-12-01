@@ -145,10 +145,16 @@ before any process starts.
 7. The product bytes, and for the peer its sources and configuration, match
    the plan.
 
+All writes to the evidence registry use an exclusive evidence-root lock.
+`execute` holds it from the gate checks through the final registry entry.
+A second execution against that root is refused while the owner is active.
+
 The same gate applies to an App counterpart run, and again after the fact to
 every App receipt. `summarize` also re-checks each CLI PASS against the final
 timeline. Work that is ingested later but happened earlier turns an affected
-PASS into `UNCONFIRMED`. Verdicts, receipts and gates are scoped to one
+PASS into `UNCONFIRMED`. The current invocation is identified by its plan
+and invocation ID, so a previous attempt with the same case ID remains on
+the timeline. Verdicts, receipts and gates are scoped to one
 `deploymentDigest`. Evidence for another deployment, including a modified
 service, never satisfies this one.
 
@@ -316,7 +322,9 @@ receipt, and run `summarize` to obtain the verdict.
 Each invocation keeps its argv, PID, start and end times, actual exit, raw
 stdout and stderr, and an append-only registry entry written before any process
 starts. `summarize` reports integrity problems for unregistered directories,
-duplicate invocations, changed receipts or plans, and unfinished executions.
+duplicate invocations, changed receipts or plans, missing or changed retained
+attachments, and unfinished executions. App receipts must have a successful
+independent bundle inventory check recorded at ingestion.
 With an integrity problem, no workflow is qualified. Pass every retest plan
 with an additional `--plan`.
 

@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -45,6 +46,13 @@ sys.stdout.flush()
 deadline = time.monotonic() + scenario.get('sleep', 0)
 while time.monotonic() < deadline and not stopped:
     time.sleep(0.02)
+wait_file = scenario.get('waitForFile')
+if wait_file:
+    deadline = time.monotonic() + 10
+    while not os.path.exists(wait_file):
+        if time.monotonic() >= deadline:
+            sys.exit(70)
+        time.sleep(0.02)
 if scenario.get('waitForSigint'):
     while not stopped:
         time.sleep(0.02)
@@ -185,7 +193,7 @@ class Harness:
         path.write_text(json.dumps(receipt))
         return acceptance.ingest(plan_path, case_id, self.evidence, path)
 
-    def exclusive(self, plan_path, sha, **overrides):
+    def exclusive(self, plan_path, sha, *, evidence_files=None, **overrides):
         now = datetime.datetime.now(datetime.timezone.utc)
         body = {'interfaces': [{'name': 'direct-tcp', 'role': 'product', 'state': 'product'},
                                {'name': 'websocket-proxy', 'role': 'other', 'state': 'excluded'}],
@@ -196,7 +204,8 @@ class Harness:
                 'window': {'notBeforeUtc': (now - datetime.timedelta(hours=1)).isoformat(),
                            'notAfterUtc': (now + datetime.timedelta(hours=1)).isoformat()}}
         body.update(overrides)
-        return self.receipt(plan_path, sha, 'G1-exclusive-start', 'exclusive-start', body)
+        return self.receipt(plan_path, sha, 'G1-exclusive-start', 'exclusive-start', body,
+                            evidence_files=evidence_files)
 
     def quiet(self, plan_path, sha, before, source='server-log', observed=None, label=None):
         now = observed or datetime.datetime.now(datetime.timezone.utc)
@@ -213,6 +222,10 @@ class Harness:
         env = {'FAKE_MESHCTL_SCENARIO': str(self.scenario), 'FAKE_MESHCTL_LOG': str(self.log)}
         with mock.patch.dict(os.environ, env), mock.patch('builtins.print'):
             return acceptance.execute(plan_path, case_id, self.evidence, auth, role)
+
+    def execute_args(self, plan_path, case_id, auth):
+        return [sys.executable, '-B', acceptance.__file__, 'execute', '--plan', str(plan_path),
+                '--case', case_id, '--evidence', str(self.evidence), '--authorization', str(auth)]
 
     def state(self, plan_path):
         return acceptance.evaluate_evidence(self.evidence, [acceptance.load_plan(plan_path)])
@@ -614,6 +627,90 @@ class ExecutionTest(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'quiescence'):
             self.h.run(self.plan_path, 'C6-ping', auth)
 
+    def test_repeated_case_id_in_another_plan_needs_new_quiescence(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        self.h.scenarios({'info:tcp': {
+            'exit': 69, 'stderr': 'Error: Session failure: {"kind":"requestTimeout","stage":"initializing"}\n',
+        }})
+        auth = self.h.authorize(self.sha, ['C1-info'])
+        self.assertEqual(self.h.run(self.plan_path, 'C1-info', auth), 1)
+
+        later_path, later, later_sha = self.h.plan()
+        self.assertEqual(later['context']['deploymentDigest'], self.plan['context']['deploymentDigest'])
+        later_auth = self.h.authorize(later_sha, ['C1-info'])
+        self.h.scenarios(self.info_ok())
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'quiescence'):
+            self.h.run(later_path, 'C1-info', later_auth)
+        self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+
+        self.h.quiet(later_path, later_sha, 'C1-info')
+        self.assertEqual(self.h.run(later_path, 'C1-info', later_auth), 0)
+        verdict = self.h.verdict(later_path, later_sha, 'C1-info')
+        self.assertEqual((verdict['verdict'], verdict['startBoundary']), ('PASS', 'quiescence-receipt'))
+
+    def test_concurrent_executors_cannot_share_an_active_evidence_root(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        release = self.h.root / 'release-first'
+        self.h.scenarios({'info:tcp': {'stdout': info_stdout(), 'waitForFile': str(release)}})
+        env = dict(os.environ, FAKE_MESHCTL_SCENARIO=str(self.h.scenario), FAKE_MESHCTL_LOG=str(self.h.log))
+        later_path, _, later_sha = self.h.plan()
+
+        case = 'C1-info'
+        first_args = self.h.execute_args(self.plan_path, case, self.h.authorize(self.sha, [case]))
+        later_args = self.h.execute_args(later_path, case, self.h.authorize(later_sha, [case]))
+        with subprocess.Popen(first_args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+            try:
+                deadline = time.monotonic() + 5
+                while not self.h.log.stat().st_size and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+                for args in (first_args, later_args):
+                    rejected = subprocess.run(args, env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+                    self.assertIn('Another operation owns this evidence root', rejected.stderr)
+                self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+            finally:
+                release.touch()
+            stdout, stderr = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, stdout + stderr)
+        entries = acceptance.read_registry(self.h.evidence)
+        self.assertEqual([entry['event'] for entry in entries], ['ingested', 'started', 'finished'])
+        self.assertEqual(self.h.state(self.plan_path)['problems'], [])
+
+    def test_concurrent_executor_cannot_enter_gate_before_reservation_is_written(self):
+        case = 'C1-info'
+        self.h.exclusive(self.plan_path, self.sha)
+        self.h.scenarios(self.info_ok())
+        auth = self.h.authorize(self.sha, [case])
+        append = acceptance.append_registry
+
+        def append_with_contender(root, entry):
+            if entry['event'] == 'started':
+                self.assertEqual([item['event'] for item in acceptance.read_registry(root)], ['ingested'])
+                contender = subprocess.run(self.h.execute_args(self.plan_path, case, auth),
+                                           capture_output=True, text=True, timeout=5)
+                self.assertEqual(contender.returncode, 2, contender.stdout + contender.stderr)
+                self.assertIn('Another operation owns this evidence root', contender.stderr)
+                self.assertEqual(self.h.log.read_text(), '')
+            append(root, entry)
+
+        with mock.patch.object(acceptance, 'append_registry', side_effect=append_with_contender):
+            self.assertEqual(self.h.run(self.plan_path, case, auth), 0)
+        self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+
+    def test_unfinished_reservation_blocks_other_cases_without_process_evidence(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        auth = self.h.authorize(self.sha, ['C1-info', 'C2-watch'])
+        with mock.patch.object(acceptance, 'run_case', side_effect=RuntimeError('test interruption')):
+            with self.assertRaisesRegex(RuntimeError, 'test interruption'):
+                self.h.run(self.plan_path, 'C1-info', auth)
+        state = self.h.state(self.plan_path)
+        self.assertIn('C1-info invocation did not record completion', state['problems'])
+        self.assertEqual(state['timeline'], [])
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'did not record completion'):
+            self.h.run(self.plan_path, 'C2-watch', auth)
+        self.assertEqual(self.h.log.read_text(), '')
+
     def test_ping_pair_receiver_first_then_summary(self):
         self.h.exclusive(self.plan_path, self.sha)
         auth = self.h.authorize(self.sha, ['C1-info', 'C6-ping'], sends=2)
@@ -669,9 +766,9 @@ class ExecutionTest(unittest.TestCase):
         run = self.h.verdict(self.plan_path, self.sha, case)
         self.assertEqual(run['verdict'], 'UNVERIFIED')
         observed = run['startedUtc']
-        self.h.receipt(self.plan_path, self.sha, case, 'response-budget',
-                       {'deferredUtc': observed, 'deferredMicroseconds': 3_000_000},
-                       started=observed, ended=run['endedUtc'], evidence_files=self.observed_attachment())
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'response-budget',
+                                {'deferredUtc': observed, 'deferredMicroseconds': 3_000_000},
+                                started=observed, ended=run['endedUtc'], evidence_files=self.observed_attachment())
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, case)['verdict'], 'PASS')
         root = self.h.evidence
         state = self.h.state(self.plan_path)
@@ -693,6 +790,10 @@ class ExecutionTest(unittest.TestCase):
         self.h.scenarios(scenarios)
         self.assertEqual(self.h.run(retry_path, retry_case, retry_auth), 1)
         self.assertEqual(self.h.verdict(retry_path, retry_sha, retry_case)['verdict'], 'FAIL')
+        next(folder.glob('file-*')).unlink()
+        verdict = self.h.verdict(self.plan_path, self.sha, case)
+        self.assertEqual(verdict['verdict'], 'UNVERIFIED')
+        self.assertFalse(verdict['claims']['responseBudgetReceipt'])
 
     def test_fault_needs_matching_authorization_and_observation_after_ready(self):
         case = 'C12-fault'
@@ -800,6 +901,29 @@ class ExecutionTest(unittest.TestCase):
         problems = acceptance.evaluate_evidence(self.h.evidence, [(self.plan, self.sha)])['problems']
         self.assertTrue(any('changed' in p for p in problems))
 
+    def test_reconciliation_checks_every_retained_attachment_without_the_originals(self):
+        attachments = []
+        for label in ('first', 'second'):
+            source = self.h.root / label / 'observation.txt'
+            source.parent.mkdir()
+            source.write_text(label)
+            attachments.append({'path': str(source), 'sha256': acceptance.sha256(source.read_bytes())})
+        folder = self.h.exclusive(self.plan_path, self.sha, evidence_files=attachments)
+        copies = [folder / f"file-{item['sha256'][:16]}-observation.txt" for item in attachments]
+        for item in attachments:
+            Path(item['path']).unlink()
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, 'G1-exclusive-start')['verdict'], 'PASS')
+        self.assertEqual(self.h.state(self.plan_path)['problems'], [])
+
+        copies[0].write_text('mutated')
+        copies[1].unlink()
+        state = self.h.state(self.plan_path)
+        self.assertEqual(state['verdicts'][f'{self.sha}:G1-exclusive-start']['verdict'], 'UNVERIFIED')
+        for index in (1, 2):
+            self.assertIn(f'retained attachment {index} for G1-exclusive-start is missing or changed',
+                          state['problems'])
+        self.assertFalse(acceptance.summarize(self.h.evidence, [self.plan_path])['integrity']['ok'])
+
     def app_common(self):
         app = self.plan['products']['app']
         return {'app': {'inventorySha256': app['inventorySha256'], 'codesignVerified': True,
@@ -818,6 +942,26 @@ class ExecutionTest(unittest.TestCase):
         self.assertTrue(any('G1' in r for r in verdict['reasons']))
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+
+    def test_recorded_app_inventory_failure_overrides_the_declared_digest(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        binary = self.h.app / 'Contents/MacOS/Meshchan'
+        original = binary.read_bytes()
+        binary.write_bytes(b'changed after planning')
+        folder = self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                                source='operator-controlled-observation', touches=True)
+        binary.write_bytes(original)
+        verdict = self.h.verdict(self.plan_path, self.sha, 'A1-app-check')
+        self.assertEqual(verdict['verdict'], 'FAIL')
+        self.assertTrue(any('not independently verified' in reason for reason in verdict['reasons']))
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+
+        sidecar = folder / 'app-integrity.json'
+        sidecar.write_text(sidecar.read_text().replace('changed', 'verified'))
+        state = self.h.state(self.plan_path)
+        self.assertEqual(state['verdicts'][f'{self.sha}:A1-app-check']['verdict'], 'FAIL')
+        self.assertIn('App integrity record for A1-app-check is missing, malformed or changed', state['problems'])
 
     def test_app_diagnostic_after_check_is_bound_and_gated(self):
         delta = datetime.timedelta

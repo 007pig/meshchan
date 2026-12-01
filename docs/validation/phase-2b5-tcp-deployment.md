@@ -656,6 +656,24 @@ Across all eight plans the offline summary passed integrity checks and
 reported 15 qualified workflows and 20 known application sends. The
 `delayAndClose` ledger row still needs C12 for behavior verification.
 
+### PR #67 review follow-up
+
+Reconciliation now verifies each retained attachment against the digest
+in its receipt. App qualification requires the bundle inventory result
+captured at ingestion. New App receipts bind that result's file hash in
+the registry. Older receipts still use their retained inventory result.
+
+The start gate retains prior executions of the same case ID across plans.
+An evidence-root lock covers authorization and gate evaluation, reservation,
+and completion. A reservation without a completion entry blocks another
+execution even when the previous executor left no process evidence.
+
+On Python 3.15.2, `python3 -B -m unittest discover -s tool -p
+'tcp_deployment_acceptance_test.py' -v` passed 50 tests. The owned native
+CLI loopback passed again. Offline reconciliation of the eight retained
+plans produced the same case verdicts, workflow status, ledger, and 20
+known sends. This review follow-up used no live deployment calls.
+
 ## Checks run
 
 From the repository root, with `E` set to the private evidence directory:

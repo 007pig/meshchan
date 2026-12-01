@@ -229,6 +229,13 @@ String? readOpenHopSecret(Map<String, String>? reference) {
 }
 
 /// Three allowlisted GETs; no raw server text, keys, names, or close reasons.
+///
+/// Failures name the request in `rest.<request>` and use a fixed reason:
+/// `connectFailed`, `redirected`, `authenticationRejected` (401/403),
+/// `pathNotFound` (404), `httpClientError`, `httpServerError`,
+/// `httpStatusUnexpected`, `readFailed`, `responseLimit`, `invalidJson`,
+/// `serverRejected` (`success` not true), `unexpectedData`, or
+/// `selectionNotFound`. No status text, body or credential is retained.
 Future<Map<String, Object?>> openHopPreflight(
   OpenHopPeerConfig config,
   String credential,
@@ -236,52 +243,91 @@ Future<Map<String, Object?>> openHopPreflight(
 ) async {
   final client = HttpClient()..connectionTimeout = config.requestTimeout;
   final deadline = Timer(config.taskTimeout, () => client.close(force: true));
-  Future<dynamic> get(String path) async {
+  Future<dynamic> get(String request, String path) async {
+    final stage = 'rest.$request';
     final uri = config.baseUrl.replace(
       path: path,
       queryParameters: {'companion_name': config.companionName},
     );
+    final HttpClientResponse response;
     try {
-      final request = await client.getUrl(uri);
-      request.followRedirects = false;
-      request.headers.set(
+      final httpRequest = await client.getUrl(uri);
+      httpRequest.followRedirects = false;
+      httpRequest.headers.set(
         isJwt ? 'Authorization' : 'X-API-Key',
         isJwt ? 'Bearer $credential' : credential,
       );
-      final response = await request.close();
-      if (response.statusCode != 200) {
-        throw const OpenHopTransportFailure('rest', 'httpRejected');
-      }
-      final bytes = <int>[];
+      response = await httpRequest.close();
+    } catch (_) {
+      throw OpenHopTransportFailure(stage, 'connectFailed');
+    }
+    final status = response.statusCode;
+    if (status != 200) {
+      // The forced client close in the caller releases the unread body.
+      throw OpenHopTransportFailure(stage, switch (status) {
+        401 || 403 => 'authenticationRejected',
+        404 => 'pathNotFound',
+        >= 300 && < 400 => 'redirected',
+        >= 400 && < 500 => 'httpClientError',
+        >= 500 && < 600 => 'httpServerError',
+        _ => 'httpStatusUnexpected',
+      });
+    }
+    final bytes = <int>[];
+    var tooLarge = false;
+    try {
       await for (final chunk in response) {
         if (bytes.length + chunk.length > 65536) {
-          throw const OpenHopTransportFailure('rest', 'responseLimit');
+          tooLarge = true;
+          break;
         }
         bytes.addAll(chunk);
       }
-      final body = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
-      if (body['success'] != true) {
-        throw const OpenHopTransportFailure('rest', 'serverRejected');
-      }
-      return body['data'];
     } catch (_) {
-      throw const OpenHopTransportFailure('rest', 'preflightFailed');
+      throw OpenHopTransportFailure(stage, 'readFailed');
     }
+    if (tooLarge) throw OpenHopTransportFailure(stage, 'responseLimit');
+    final Object? body;
+    try {
+      body = jsonDecode(utf8.decode(bytes));
+    } catch (_) {
+      throw OpenHopTransportFailure(stage, 'invalidJson');
+    }
+    if (body is! Map) throw OpenHopTransportFailure(stage, 'invalidJson');
+    if (body['success'] != true) {
+      throw OpenHopTransportFailure(stage, 'serverRejected');
+    }
+    return body['data'];
   }
 
   try {
-    final listing = await get('/api/companion/') as List;
+    final listing = await get('companionList', '/api/companion/');
+    if (listing is! List) {
+      throw const OpenHopTransportFailure(
+        'rest.companionList',
+        'unexpectedData',
+      );
+    }
     final selected = listing
         .where((e) => e is Map && e['companion_name'] == config.companionName)
         .toList();
     if (selected.length != 1) {
-      throw const OpenHopTransportFailure('rest', 'selectionNotFound');
+      throw const OpenHopTransportFailure(
+        'rest.companionList',
+        'selectionNotFound',
+      );
     }
-    final self = await get('/api/companion/self_info') as Map;
-    final channels = await get('/api/companion/channels') as List;
+    final self = await get('selfInfo', '/api/companion/self_info');
+    if (self is! Map) {
+      throw const OpenHopTransportFailure('rest.selfInfo', 'unexpectedData');
+    }
+    final channels = await get('channels', '/api/companion/channels');
+    if (channels is! List) {
+      throw const OpenHopTransportFailure('rest.channels', 'unexpectedData');
+    }
     return {
       'selectedRegistrationMatched': true,
-      'isRunning': selected.single['is_running'] == true,
+      'isRunning': (selected.single as Map)['is_running'] == true,
       'radio': {
         for (final k in [
           'frequency_hz',

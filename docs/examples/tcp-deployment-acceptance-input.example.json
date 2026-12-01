@@ -1,0 +1,91 @@
+{
+  "format": "meshchan-tcp-deployment-input",
+  "formatVersion": 1,
+  "run": {
+    "runId": "REPLACE-run-id",
+    "planRevision": 1,
+    "executionHost": "REPLACE-host-or-guest",
+    "evidenceRoot": "/REPLACE/private/meshchan-2b5/evidence",
+    "dataRoot": "/REPLACE/private/meshchan-2b5/data"
+  },
+  "target": {
+    "alias": "openhop-direct-tcp",
+    "host": "192.0.2.10",
+    "port": 5050,
+    "addressPolicy": "literal",
+    "resolvedAddress": null,
+    "resolutionEvidence": null
+  },
+  "deployment": {
+    "openhopRepeater": {"value": null, "source": null},
+    "core": {"value": null, "source": null},
+    "companion": {"value": null, "source": null},
+    "modemFirmware": {"value": null, "source": null},
+    "effectiveConfiguration": {"value": null, "source": null}
+  },
+  "network": {
+    "listenerBinding": null,
+    "networkBoundary": null,
+    "accessControl": null,
+    "clientSlotPolicy": null,
+    "idleTimeoutSeconds": null,
+    "idleWindowLowerBoundSeconds": null,
+    "deferredSendSeconds": null
+  },
+  "interfaces": [
+    {"name": "direct-tcp", "kind": "tcp", "role": "product", "control": "product"},
+    {"name": "websocket-proxy", "kind": "websocket", "role": "other", "control": null}
+  ],
+  "topology": {
+    "virtualCompanion": null,
+    "bridgeSender": null,
+    "modem": null,
+    "fabricEgress": null,
+    "counterpartRadio": null,
+    "source": null,
+    "physicallyIndependent": false
+  },
+  "channels": {
+    "productSend": null,
+    "productReceive": null,
+    "counterpartSend": null,
+    "counterpartReceive": null,
+    "sameKeyConfirmed": false,
+    "radioCompatibleConfirmed": false
+  },
+  "routes": {
+    "forward": {"descriptor": null, "pathHex": null},
+    "return": {"descriptor": null, "pathHex": null}
+  },
+  "content": {"rawDataType": null},
+  "budgets": {
+    "commandSeconds": 5,
+    "initializationSeconds": 15,
+    "startupDelayMilliseconds": 0,
+    "taskSeconds": null,
+    "receiverTaskSeconds": null,
+    "pingResponseSeconds": null,
+    "listenSeconds": null,
+    "respondSeconds": null,
+    "watchSeconds": null,
+    "maxEntries": null,
+    "shortResponseSeconds": null
+  },
+  "coordination": {"receiverGuardSeconds": null, "watchdogMarginSeconds": null},
+  "counterpart": {"role": null, "usbPort": null, "peerConfig": null},
+  "controlledErr": null,
+  "faults": [],
+  "observation": {
+    "commandOrigin": null,
+    "replyDestination": null,
+    "enqueueWriteCompletion": null,
+    "remoteQuiescence": null,
+    "rfReceipt": null
+  },
+  "products": {
+    "cliBundle": null,
+    "cliSourceCommit": null,
+    "app": null,
+    "appSourceCommit": null
+  }
+}

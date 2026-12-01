@@ -36,6 +36,13 @@ in the configured macOS VM for the product flow. Keep the endpoint in the
 guest and use a separate data directory. See the
 [App TCP software and GUI checks](testing.md#macos-app-tcp-2b4).
 
+The [2B.5 deployment record](validation/phase-2b5-tcp-deployment.md) adds the
+product TCP deployment acceptance tool. Plans, authorizations, receipts and
+evidence stay outside the checkout. The offline subcommands never connect, and
+`execute` runs one authorized case at a time. See the
+[deployment acceptance guide](tcp-deployment-acceptance.md) and its
+[software checks](testing.md#product-tcp-deployment-acceptance-2b5).
+
 ## Release tooling
 
 For new candidates, use [`tool/build_release.py`](../tool/build_release.py) to

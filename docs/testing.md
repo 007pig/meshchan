@@ -559,6 +559,34 @@ exercises local behavior. The
 [deployment ledger](validation/phase-2b1-tcp-contract.md#first-deployment-qualification)
 tracks real openHop, shared inbox, response ownership, and RF separately.
 
+## Product TCP deployment acceptance (2B.5)
+
+Run the tool tests with no network, devices or secrets. A scripted stand-in
+replaces the native product. It covers format separation, offline
+prepare/validate/summarize, argv-derived send ceilings, gates, receiver-first
+ordering, active Cancel, watchdog reclaim, integrity failures, App receipts and
+the ownership negative control. These tests verify the tool. They do not
+qualify a deployment.
+
+```sh
+/opt/homebrew/bin/python3 -B -m unittest discover -s tool -p 'tcp_deployment_acceptance_test.py' -v
+```
+
+Then drive the real executor with the complete native CLI bundle against an
+owned loopback peer. This step needs local permission to bind
+`127.0.0.1:0`. It checks Info, Watch, a controlled ERR, and a recorded send
+with History and export on actual product output.
+
+```sh
+/opt/homebrew/bin/python3 tool/check_tcp_deployment_loopback.py \
+  --cli-bundle "$PRIVATE/native/cli/bundle" --source-commit "$(git rev-parse HEAD)" \
+  --evidence-root "$(mktemp -d)/loopback"
+```
+
+Live cases are never part of CI. Run them only through the
+[deployment acceptance guide](tcp-deployment-acceptance.md) with a current
+authorization. [2B.5 record](validation/phase-2b5-tcp-deployment.md)
+
 ## Shared smoke contract and CI
 
 `python3 tool/smoke_cli.py --help` describes the four required paths. Paths are

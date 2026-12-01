@@ -7,8 +7,10 @@ for explicit direct TCP. Phase 2B.2 implements the shared Link adapter and
 default factory and validates them with owned loopback and controlled I/O.
 Phase 2B.3 connects the product CLI to the shared adapter through explicit
 TCP arguments. Phase 2B.4 connects the macOS App's Device Check and recorded
-diagnostics to the same adapter. The openHop development tools have a
-separate TCP path.
+diagnostics to the same adapter. Phase 2B.5 adds the deployment acceptance
+tool and its offline evaluation. Its live qualification depends on a current
+authorized deployment window. The openHop development tools have a separate
+TCP path.
 Phase 2B covers initialization, binary commands and bounded tasks, and basic
 disconnect, cancellation and release. CLI Watch retains its optional duration
 and otherwise observes until stopped or failed.
@@ -29,7 +31,8 @@ preserves the evidence status of each deployment claim.
 [2B.1 validation record](../validation/phase-2b1-tcp-contract.md) ·
 [2B.2 implementation and validation](../validation/phase-2b2-tcp-transport.md) ·
 [2B.3 CLI integration and validation](../validation/phase-2b3-cli-tcp.md) ·
-[2B.4 App integration and validation](../validation/phase-2b4-app-tcp.md)
+[2B.4 App integration and validation](../validation/phase-2b4-app-tcp.md) ·
+[2B.5 deployment acceptance](../validation/phase-2b5-tcp-deployment.md)
 
 The design uses the public Link contracts, the serial framing codec, and the
 existing Session and task contracts. The development TCP adapter and loopback
@@ -446,7 +449,8 @@ behavior window with sole command and inbox ownership before connecting.
 No port scan or implicit raw open belongs to metadata verification.
 
 The current qualification ledger gives sources, evidence status and the next
-verification for each item. Direct TCP, binary WebSocket, REST/JWT management,
+verification for each item. The [deployment acceptance guide](../tcp-deployment-acceptance.md)
+turns these requirements into gated cases, receipts and offline verdicts. Direct TCP, binary WebSocket, REST/JWT management,
 native Wi-Fi/Ethernet and serial bridges have separate qualification. A
 successful experiment on one category cannot qualify another.
 [First deployment ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification)
@@ -546,8 +550,10 @@ task, and ownership verification. 2B.3 delivers product CLI integration,
 including the recording and finalization paths. 2B.4 delivers App selection,
 worker admission, and local TCP projections through Check and recorded
 diagnostics. Controlled deployment checks start from the first
-deployment verification ledger.
+deployment verification ledger. 2B.5 delivers the acceptance tool, its
+offline tests and evidence evaluation, and the current deployment result.
 [2B.2 implementation and handoff](../validation/phase-2b2-tcp-transport.md#handoff) ·
 [2B.3 CLI validation](../validation/phase-2b3-cli-tcp.md) ·
 [2B.4 App validation](../validation/phase-2b4-app-tcp.md) ·
+[2B.5 deployment acceptance](../validation/phase-2b5-tcp-deployment.md) ·
 [First deployment ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification)

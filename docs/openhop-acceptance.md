@@ -1,6 +1,15 @@
 # USB and openHop development acceptance (1B.9)
 
-The product `meshctl` remains USB-only. The source-only
+> **Historical scope.** This guide records the Phase 1B.9 workflow, in which
+> native product `meshctl` used USB side A and the source-only peer below
+> supplied side B. Its tools, H0–H7 matrix, budgets, observations and failures
+> remain as recorded. Since Phase 2B.3 the product CLI also selects direct TCP
+> and since 2B.4 the macOS App does too. Product TCP deployment acceptance
+> now uses the separate [2B.5 guide](tcp-deployment-acceptance.md). Its plans
+> and evidence are not H0–H7 inputs, and H0–H7 results are not product TCP
+> evidence.
+
+At the time of 1B.9, the product `meshctl` was USB-only. The source-only
 [openHop peer](../apps/meshctl/tool/openhop_peer.dart) is a finite development
 adapter for one explicitly selected virtual Companion. It is excluded from the
 product bundle. It uses the same Meshchan session, reception, diagnostic tasks,
@@ -317,6 +326,10 @@ After session ready, the only tool-originated commands are serialized
 started, so the core FIFO stays empty. The adapter allowlists initialization
 opcodes 0x16/0x01 and the private query path emits only 0x1F. It never sends
 0x0A, RF application commands, configuration writes, or channel changes.
+Since 2B.5, A uses the product CLI's USB initialization policy. For a
+recognized Heltec, that policy sends one extra DEVICE_QUERY completion query
+after APP_START, below this allowlist. `hostCommandOpcodes` lists Session
+commands only, and the result reports `aUsbInitializationPolicy: productCli`.
 Current-time/waiting notices cannot satisfy queries or renew deadlines.
 
 Replies must be exactly 50 inner bytes with the expected index: opcode/index,

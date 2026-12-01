@@ -1,0 +1,21 @@
+{
+  "format": "meshchan-tcp-deployment-authorization",
+  "formatVersion": 1,
+  "planSha256": "REPLACE_WITH_SHA256_OF_THE_REVIEWED_plan.json",
+  "grantedBy": "REPLACE_WITH_OPERATOR_ALIAS",
+  "grantedUtc": "2026-11-30T09:00:00Z",
+  "window": {
+    "notBeforeUtc": "2026-11-30T09:00:00Z",
+    "notAfterUtc": "2026-11-30T11:00:00Z"
+  },
+  "cases": ["C1-info", "C2-watch"],
+  "maxApplicationSends": 0,
+  "inbox": {
+    "productMaxEntriesPerInvocation": 0,
+    "productConsumptionConsented": false,
+    "counterpartConsumptionConsented": false
+  },
+  "replacementAllowed": false,
+  "faults": [],
+  "notes": "Example only. The operator writes this file for one reviewed plan."
+}

@@ -1,0 +1,28 @@
+{
+  "format": "meshchan-tcp-deployment-receipt",
+  "formatVersion": 1,
+  "kind": "exclusive-start",
+  "caseId": "G1-exclusive-start",
+  "planSha256": "REPLACE_WITH_SHA256_OF_THE_REVIEWED_plan.json",
+  "deploymentDigest": "REPLACE_WITH_plan.context.deploymentDigest",
+  "startedUtc": "2026-11-30T09:05:00Z",
+  "endedUtc": "2026-11-30T09:06:00Z",
+  "touchesCompanion": false,
+  "unresolvedRemoteWork": false,
+  "attribution": {
+    "source": "server-log",
+    "method": "REPLACE_WITH_THE_REVIEWED_SERVER_SIDE_OBSERVATION",
+    "reference": "REPLACE_WITH_PRIVATE_EVIDENCE_REFERENCE"
+  },
+  "evidenceFiles": [],
+  "body": {
+    "interfaces": [
+      {"name": "direct-tcp", "role": "product", "state": "product"},
+      {"name": "websocket-proxy", "role": "other", "state": "excluded"}
+    ],
+    "otherClientsExcluded": true,
+    "serverIdle": {"observedUtc": "2026-11-30T09:06:00Z", "pendingCommands": 0, "queuedReplies": 0},
+    "inboxConsent": {"product": true, "syntheticOnly": true},
+    "window": {"notBeforeUtc": "2026-11-30T09:00:00Z", "notAfterUtc": "2026-11-30T11:00:00Z"}
+  }
+}

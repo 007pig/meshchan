@@ -764,6 +764,18 @@ on `/opt/homebrew/bin/python3` 3.15.2, and the retained native CLI passed the
 owned loopback check. Offline reconciliation of the eight plans still
 reports nine qualified workflows, 20 known sends and a 21-send upper bound.
 
+### Review of overlapping App and CLI work
+
+An App receipt with a failed start gate now leaves the Companion timeline
+unsettled for later cases, even when it reports its own work settled. The
+regression test overlaps an App Check with a CLI Info timeout and confirms
+that C4 cannot start on the strength of the earlier O3 verdict. C4 passes
+once its independent quiescence receipt covers the end of both attempts.
+All 70 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2.
+Offline reconciliation of all eight retained plans passed integrity checks
+and reports nine qualified workflows, 20 known sends and a 21-send upper
+bound.
+
 ## Checks run
 
 From the repository root, with `E` set to the private evidence directory:

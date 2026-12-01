@@ -275,6 +275,10 @@ its peer ID. Then record:
 
 App receipts pass the same start gate after the fact. An A2 Diagnostic after A1
 Check without O3 or a quiescence receipt is `UNCONFIRMED`.
+An App receipt with a failed start gate leaves remote disposition unestablished
+for the next case, even if the App reports its own work settled. A later case
+needs an independent server-idle observation after that App run and any
+overlapping Companion work end.
 
 Starting the A2 counterpart reserves the App's send allocation and Companion
 ownership. Subsequent cases must wait for an independent App receipt from the

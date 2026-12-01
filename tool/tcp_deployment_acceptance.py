@@ -2894,6 +2894,8 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
         touches = bool(case and case['touchesCompanion'])
         if receipt['touchesCompanion'] is not touches:
             verdict, reasons = 'FAIL', reasons + ['touchesCompanion differs from the case definition']
+        unresolved = receipt['unresolvedRemoteWork']
+        settled = unresolved is False
         if is_app:
             if not item['appVerified']:
                 verdict, reasons = 'FAIL', reasons + ['App bundle inventory was not independently verified at ingest']
@@ -2906,14 +2908,15 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
             start = parse_utc(receipt['startedUtc'], 'startedUtc')
             app_invocations[key] = _app_invocation(key[0], case, known)
-            if reservation is not None:
-                unresolved = receipt['unresolvedRemoteWork']
-                reservation.update(endedUtc=receipt['endedUtc'], settled=unresolved is False,
-                                   unresolvedRemoteWork=unresolved, appReceiptPending=False)
             # App runs are operator driven; apply the executor's start gate afterward.
             boundary, gate_reasons = gate(case, start, state, plan=plan,
                                           invocation=reservation['identity'] if reservation else None)
             claims['startBoundary'] = boundary
+            # The App receipt describes its own work. An invalid start does not settle preceding work.
+            settled = settled and not gate_reasons
+            if reservation is not None:
+                reservation.update(endedUtc=receipt['endedUtc'], settled=settled,
+                                   unresolvedRemoteWork=unresolved, appReceiptPending=False)
             if gate_reasons and verdict == 'PASS':
                 verdict, reasons = 'UNCONFIRMED', reasons + gate_reasons
         item['verdict'] = verdict
@@ -2924,8 +2927,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
         if touches and reservation is None:
             timeline.append({'caseId': item['caseId'], 'identity': (item['planSha256'], item['receiptId']),
                              'startedUtc': receipt['startedUtc'],
-                             'endedUtc': receipt['endedUtc'], 'settled': receipt['unresolvedRemoteWork'] is False,
-                             'unresolvedRemoteWork': receipt['unresolvedRemoteWork']})
+                             'endedUtc': receipt['endedUtc'], 'settled': settled, 'unresolvedRemoteWork': unresolved})
     # Re-check every CLI PASS against the complete timeline, including work
     # ingested after the case ran.
     for key, (case, identity) in cli_cases.items():

@@ -1371,6 +1371,48 @@ class ExecutionTest(unittest.TestCase):
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
 
+    def test_failed_app_start_does_not_clear_unresolved_cli_work(self):
+        info, check, controlled_err = 'C1-info', 'A1-app-check', 'C4-send-err'
+        self.h.exclusive(self.plan_path, self.sha)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        o3 = 'O3-check-then-diagnostic'
+        ordering = [event('dispatched', 'A'), event('written', 'A', destination='A'), event('localRelease', 'A'),
+                    event('remoteQuiescent', 'A'), event('accepted', 'B'), event('written', 'B', destination='B')]
+        self.h.receipt(self.plan_path, self.sha, o3, 'ownership', {'mode': 'reply-binding', 'events': ordering},
+                       source='server-instrumentation', touches=True,
+                       started=(now - datetime.timedelta(milliseconds=600)).isoformat(),
+                       ended=(now - datetime.timedelta(milliseconds=300)).isoformat())
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, o3)['verdict'], 'PASS')
+
+        self.h.scenarios({'info:tcp': {
+            'sleep': 0.2, 'exit': 69,
+            'stderr': 'Error: Session failure: {"kind":"requestTimeout","stage":"initializing"}\n',
+        }})
+        auth = self.h.authorize(self.sha, [info, controlled_err])
+        self.assertEqual(self.h.run(self.plan_path, info, auth), 1)
+        [prior] = [row for row in self.h.state(self.plan_path)['timeline'] if row['caseId'] == info]
+        self.assertTrue(prior['unresolvedRemoteWork'])
+        cli_start = acceptance.parse_utc(prior['startedUtc'], 'startedUtc')
+        cli_end = acceptance.parse_utc(prior['endedUtc'], 'endedUtc')
+        app_start = cli_start + (cli_end - cli_start) / 2
+        self.h.receipt(self.plan_path, self.sha, check, 'app', self.check_body(),
+                       source='operator-controlled-observation', touches=True,
+                       started=app_start.isoformat(), ended=acceptance.utc())
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, check)['verdict'], 'UNCONFIRMED')
+
+        send = send_facts(accepted=False) | {'localWriteCompleted': True}
+        failure = {'session': {'kind': 'deviceRejected', 'commandOpcode': 0x3E, 'deviceErrorCode': 2}}
+        self.h.scenarios({'send:tcp': {'stdout': datagram('send', {'send': send}, 69, 'task_failure', failure),
+                                       'exit': 69}})
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'quiescence'):
+            self.h.run(self.plan_path, controlled_err, auth)
+        self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+
+        self.h.quiet(self.plan_path, self.sha, controlled_err)
+        self.assertEqual(self.h.run(self.plan_path, controlled_err, auth), 0)
+        verdict = self.h.verdict(self.plan_path, self.sha, controlled_err)
+        self.assertEqual((verdict['verdict'], verdict['startBoundary']), ('PASS', 'quiescence-receipt'))
+
     def test_app_sends_above_case_limit_are_counted_and_block_remaining_budget(self):
         self.h.exclusive(self.plan_path, self.sha)
         now = datetime.datetime.now(datetime.timezone.utc)

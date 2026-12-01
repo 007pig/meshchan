@@ -81,7 +81,9 @@ requires fresh, authorized current-build or configuration evidence.
 `CURRENT_BEHAVIOR_VERIFIED` requires a current run with matched deployment and
 scenario evidence. `PENDING_VERIFICATION` means a verification path exists
 and has yet to run. `UNKNOWN` marks facts the available records cannot resolve.
-No row reached either current verified status in 2B.1.
+No row reached either current verified status in 2B.1. This table keeps its
+2B.1 evidence. Later dated results are recorded separately, starting with the
+[2B.5 deployment record](phase-2b5-tcp-deployment.md#ledger-status).
 
 | Item | Available evidence | Source | Status and next verification |
 | --- | --- | --- | --- |

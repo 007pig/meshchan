@@ -28,3 +28,6 @@ __pycache__/
 
 # Claude Code local settings (shared .claude/ files stay tracked).
 .claude/settings.local.json
+
+# Local openHop credential used by development tools; never commit it.
+/openhop.jwt

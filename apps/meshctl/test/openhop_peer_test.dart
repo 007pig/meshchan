@@ -390,6 +390,107 @@ void main() {
     },
   );
 
+  group('REST preflight failure classification', () {
+    const listing = [
+      {'companion_name': 'registered peer / +', 'is_running': true},
+    ];
+    Future<OpenHopTransportFailure> failure(
+      void Function(HttpRequest request) respond,
+    ) async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen(respond);
+      final url = Uri.parse('http://127.0.0.1:${server.port}/');
+      try {
+        await openHopPreflight(
+          OpenHopPeerConfig(_json(url, 'info'), 'info'),
+          _jwt,
+          true,
+        );
+      } on OpenHopTransportFailure catch (error) {
+        return error;
+      }
+      fail('Preflight unexpectedly succeeded.');
+    }
+
+    void reply(HttpRequest r, int status, String body) {
+      r.response.statusCode = status;
+      r.response.write(body);
+      r.response.close();
+    }
+
+    String ok(Object? data) => jsonEncode({'success': true, 'data': data});
+
+    for (final (status, reason) in [
+      (401, 'authenticationRejected'),
+      (403, 'authenticationRejected'),
+      (404, 'pathNotFound'),
+      (302, 'redirected'),
+      (418, 'httpClientError'),
+      (503, 'httpServerError'),
+    ]) {
+      test('HTTP $status is $reason without server text', () async {
+        final error = await failure(
+          (r) => reply(r, status, 'secret server text $_jwt'),
+        );
+        expect((error.stage, error.reason), ('rest.companionList', reason));
+        expect(error.toString(), isNot(contains('secret')));
+        expect(error.toString(), isNot(contains(_jwt)));
+      });
+    }
+
+    test('later requests and response shapes are named', () async {
+      var error = await failure(
+        (r) => r.uri.path == '/api/companion/'
+            ? reply(r, 200, ok(listing))
+            : reply(r, 404, ''),
+      );
+      expect((error.stage, error.reason), ('rest.selfInfo', 'pathNotFound'));
+      error = await failure((r) => reply(r, 200, '<html>'));
+      expect(error.reason, 'invalidJson');
+      error = await failure(
+        (r) => reply(r, 200, jsonEncode({'success': false, 'data': listing})),
+      );
+      expect(error.reason, 'serverRejected');
+      error = await failure((r) => reply(r, 200, ok({'unexpected': true})));
+      expect(
+        (error.stage, error.reason),
+        ('rest.companionList', 'unexpectedData'),
+      );
+      error = await failure((r) => reply(r, 200, ok(<Object>[])));
+      expect(error.reason, 'selectionNotFound');
+      error = await failure(
+        (r) => switch (r.uri.path) {
+          '/api/companion/' => reply(r, 200, ok(listing)),
+          '/api/companion/self_info' => reply(r, 200, ok({})),
+          _ => reply(r, 200, ok('not a list')),
+        },
+      );
+      expect((error.stage, error.reason), ('rest.channels', 'unexpectedData'));
+      error = await failure((r) => reply(r, 200, 'x' * 70000));
+      expect(error.reason, 'responseLimit');
+    });
+
+    test('a refused connection is connectFailed', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = server.port;
+      await server.close();
+      final url = Uri.parse('http://127.0.0.1:$port/');
+      await expectLater(
+        openHopPreflight(
+          OpenHopPeerConfig(_json(url, 'info'), 'info'),
+          _jwt,
+          true,
+        ),
+        throwsA(
+          isA<OpenHopTransportFailure>()
+              .having((e) => e.stage, 'stage', 'rest.companionList')
+              .having((e) => e.reason, 'reason', 'connectFailed'),
+        ),
+      );
+    });
+  });
+
   test(
     'current-time cannot complete or renew an initialization command',
     () async {

@@ -89,7 +89,13 @@ Future<void> main(List<String> arguments) async {
     final jwt = readOpenHopSecret(config.peer.jwtReference)!;
     final b = config.peer.createTransport(jwt);
     final runner = ChannelAuditRunner(
-      createA: () => SerialTransport(portPath: config.aPort),
+      // Use the product CLI's USB initialization policy. For a recognized
+      // Heltec it adds one DEVICE_QUERY completion query after APP_START below
+      // the audit allowlist; hostCommandOpcodes records session commands only.
+      createA: () => createUsbCompanionTransport(
+        config.aPort,
+        appCompletionQueries: false,
+      ),
       createB: () => b,
       aSlots: config.aSlots,
       bSlots: config.bSlots,
@@ -104,7 +110,9 @@ Future<void> main(List<String> arguments) async {
     output.onFailure = () => runner.cancel('outputFailure');
     try {
       final result = await runner.run();
-      output.out(jsonEncode(result));
+      output.out(
+        jsonEncode({...result, 'aUsbInitializationPolicy': 'productCli'}),
+      );
       await output.drain();
       exitCode = output.failed ? 74 : result['exitCode'] as int;
     } finally {

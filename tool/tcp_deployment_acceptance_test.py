@@ -330,6 +330,48 @@ class InputAndPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'source commit'):
             acceptance.validate_plan(reviewable, 'C1-info')
 
+    def test_planning_rejects_bundle_links_that_escape_tree(self):
+        outside = self.h.root / 'outside'
+        outside.mkdir()
+        outside_file = outside / 'artifact'
+        outside_file.write_bytes(b'outside the bundle')
+        # The relay resolves back inside, but would let the bundle depend on an external path.
+        relay = outside / 'relay'
+        relay.symlink_to(self.h.bundle / 'lib/libsqlite3.dylib')
+        app_link = self.h.app / 'Contents/External.framework'
+        for path, target in ((self.h.bundle / 'bin/meshctl', outside_file),
+                             (self.h.bundle / 'lib/libsqlite3.dylib', outside_file),
+                             (self.h.bundle / 'lib/alias.dylib', '../../outside/relay'),
+                             (app_link, outside)):
+            with self.subTest(path=path.name):
+                original = path.read_bytes() if path.exists() else None
+                if original is not None:
+                    path.unlink()
+                path.symlink_to(target)
+                try:
+                    with NoNetwork(), self.assertRaisesRegex(acceptance.AcceptanceError, 'outside the bundle'):
+                        self.h.plan()
+                finally:
+                    path.unlink()
+                    if original is not None:
+                        path.write_bytes(original)
+
+    def test_inventory_preserves_internal_bundle_link_identity(self):
+        framework = self.h.app / 'Contents/Frameworks/Example.framework'
+        version = framework / 'Versions/A'
+        version.mkdir(parents=True)
+        binary = version / 'Example'
+        binary.write_bytes(b'first build')
+        (version.parent / 'Current').symlink_to('A', target_is_directory=True)
+        (framework / 'Example').symlink_to('Versions/Current/Example')
+        _, plan, _ = self.h.plan()
+        files = plan['products']['app']['inventory']
+        self.assertEqual(files[str((framework / 'Example').relative_to(self.h.app))],
+                         'symlink:Versions/Current/Example')
+        self.assertEqual(files[str(binary.relative_to(self.h.app))], acceptance.sha256(b'first build'))
+        binary.write_bytes(b'new build')
+        self.assertNotEqual(acceptance.inventory(self.h.app), files)
+
     def test_dns_target_without_pinned_address_is_blocked(self):
         with NoNetwork():
             _, plan, _ = self.h.plan(lambda data: data['target'].update(
@@ -1209,6 +1251,27 @@ class ExecutionTest(unittest.TestCase):
         (self.h.bundle / 'lib/libsqlite3.dylib').write_bytes(b'changed')
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'bytes'):
             self.h.run(self.plan_path, 'C1-info', auth)
+
+    def test_existing_plan_with_external_link_refuses_execution(self):
+        external = self.h.root / 'outside-library'
+        external.write_bytes(b'new build')
+        library = self.h.bundle / 'lib/libsqlite3.dylib'
+        library.unlink()
+        library.symlink_to(external)
+        legacy = self.plan['products']['cli']['inventory'] | {
+            'lib/libsqlite3.dylib': 'symlink:' + str(external),
+        }
+        inventory = acceptance.inventory
+        # Model a plan prepared before external bundle links were rejected.
+        with mock.patch.object(acceptance, 'inventory', side_effect=lambda path:
+                               legacy if Path(path) == self.h.bundle else inventory(path)):
+            plan_path, _, sha = self.h.plan()
+        self.h.exclusive(plan_path, sha)
+        self.h.scenarios(self.info_ok())
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'outside the bundle'):
+            self.h.run(plan_path, 'C1-info', self.h.authorize(sha, ['C1-info'], sends=0))
+        self.assertEqual(self.h.log.read_text(), '')
+        self.assertTrue(all(entry['event'] != 'started' for entry in acceptance.read_registry(self.h.evidence)))
 
     def test_integrity_problems_disqualify_the_summary(self):
         self.h.exclusive(self.plan_path, self.sha)

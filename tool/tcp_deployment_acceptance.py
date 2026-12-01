@@ -482,16 +482,35 @@ def _check_peer_template(template, need):
 
 # Product identity -----------------------------------------------------------------
 
+def _validate_bundle_link(directory, path, target):
+    destination = path.parent / target
+    label = path.relative_to(directory)
+    if not destination.is_relative_to(directory):
+        raise AcceptanceError(f'Bundle link {label} points outside the bundle.')
+    resolved = directory
+    try:
+        # Check each component so a path cannot leave the bundle and re-enter it.
+        for component in destination.relative_to(directory).parts:
+            resolved = (resolved / component).resolve(strict=True)
+            if not resolved.is_relative_to(directory):
+                raise AcceptanceError(f'Bundle link {label} points outside the bundle.')
+    except (OSError, RuntimeError) as error:
+        raise AcceptanceError(f'Bundle link {label} does not resolve to an existing path.') from error
+
+
 def inventory(directory):
-    """Hash every file in a complete bundle; symbolic links are reported, never followed."""
+    """Hash bundle files and record only links confined to the same tree."""
     directory = Path(directory)
     if not directory.is_dir():
         raise AcceptanceError(f'{directory} is not a bundle directory.')
+    directory = directory.resolve()
     files = {}
     for path in sorted(directory.rglob('*')):
         relative = str(path.relative_to(directory))
         if path.is_symlink():
-            files[relative] = 'symlink:' + os.readlink(path)
+            target = os.readlink(path)
+            _validate_bundle_link(directory, path, target)
+            files[relative] = 'symlink:' + target
         elif path.is_file():
             files[relative] = sha256(path.read_bytes())
     return files

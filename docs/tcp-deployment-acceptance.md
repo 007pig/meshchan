@@ -56,7 +56,9 @@ APP=/path/to/signed/Release/Meshchan.app
 
 `prepare` hashes every file of the complete CLI bundle and App bundle. `execute`
 re-hashes the CLI bundle before and after each case. `ingest` re-hashes the App
-for each App receipt. A changed byte stops execution or fails the case.
+for each App receipt. Bundled symbolic links must resolve within the same
+bundle so their targets are covered by the inventory. A changed byte stops
+execution or fails the case.
 
 ## Write the private input
 

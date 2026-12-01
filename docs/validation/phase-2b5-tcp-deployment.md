@@ -755,6 +755,15 @@ remain in the record. C3 and C5 still await independent listener evidence.
 All 66 acceptance-tool tests passed on `/opt/homebrew/bin/python3` 3.15.2,
 including wrong-target App receipts and incomplete registry entries.
 
+### Review of bundle link containment
+
+The bundle inventory rejects symbolic links that depend on paths outside
+the bundle. Both retained product inventories match their plans, including
+the 12 in-bundle links in the signed App. All 69 acceptance-tool tests passed
+on `/opt/homebrew/bin/python3` 3.15.2, and the retained native CLI passed the
+owned loopback check. Offline reconciliation of the eight plans still
+reports nine qualified workflows, 20 known sends and a 21-send upper bound.
+
 ## Checks run
 
 From the repository root, with `E` set to the private evidence directory:

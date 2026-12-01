@@ -702,6 +702,24 @@ The owned native CLI loopback passed, including C12 with its independent
 Watch disconnect receipt. The eight retained plans also passed offline
 validation.
 
+### Review of listener delivery and accounting
+
+Native C3 and C5 now need a hashed observation that identifies the CLI
+invocation and the specific Listen event for the actual `0x1B` delivery.
+A radio observation alone leaves that delivery unverified. A Listen event
+already emitted before the sender starts cannot satisfy the receipt.
+Failed DNS lookups supersede older successful lookups. A legacy plan that
+records a path through a symlink can still be reconciled, and further
+execution requires a new plan and authorization using the canonical path.
+An App receipt that exceeds its send allocation retains the reported count
+and fails. The reply-isolation ledger requires explicit binding evidence
+for O1, O2 and O4 as well as a passing O3.
+
+On `/opt/homebrew/bin/python3` 3.15.2, 64 acceptance-tool tests passed.
+Offline reconciliation of the eight retained plans passed again and
+reported 13 qualified workflows and 20 known sends. The C3 retest and C5
+remain unverified. No live cases were rerun.
+
 ## Checks run
 
 From the repository root, with `E` set to the private evidence directory:

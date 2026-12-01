@@ -107,10 +107,20 @@ def _private_directory(value, name):
     return path
 
 
+def _planned_evidence_root(plan):
+    planned = plan['context']['evidenceRoot']
+    if not isinstance(planned, str):
+        raise AcceptanceError('The plan needs an evidence directory.')
+    canonical_root = _private_directory(planned, 'Planned evidence')
+    if planned != str(canonical_root):
+        raise AcceptanceError('The plan stores a non-canonical evidence directory. Prepare a new plan with the '
+                              'canonical path to the same directory and obtain new authorization.')
+    return canonical_root
+
+
 def _evidence_root(plan, evidence):
     root = _private_directory(evidence, 'Evidence')
-    planned = plan['context']['evidenceRoot']
-    if not isinstance(planned, str) or root != Path(planned):
+    if root != _planned_evidence_root(plan):
         raise AcceptanceError('Evidence directory differs from the one bound to this plan.')
     return root
 
@@ -978,6 +988,8 @@ def load_plan(path):
 
 def validate_plan(plan, only=None):
     """Offline: rebuild every ready case from its recipe and compare it byte for byte."""
+    if not any(item['field'] == 'run.evidenceRoot' for item in plan['missing']):
+        _planned_evidence_root(plan)
     known = {entry['base']: entry for entry in CATALOG}
     seen = set()
     report = {}
@@ -1349,6 +1361,10 @@ def run_case(case, folder, env, context, interrupt):
                 if ready is None:
                     _not_started(folder, invocations[initiator], 'receiver exited, failed or showed no readiness')
                 else:
+                    if (invocations[initiator]['operation'] == 'send' and
+                            first.invocation['tool'] == 'meshctl' and first.invocation['operation'] == 'listen'):
+                        records, _ = json_lines(first.text()[0])
+                        notes['datagramsBeforeSend'] = len(_listen_datagrams(records))
                     second = start(initiator)
             if second:
                 second.wait()
@@ -1526,13 +1542,17 @@ def resolve(plan_path, evidence):
     address = target.get('resolvedAddress')
     if not address:
         raise AcceptanceError('The DNS plan needs a reviewed resolvedAddress.')
-    # Name resolution only: no connection is attempted.
-    infos = socket.getaddrinfo(target['host'], target['port'], type=socket.SOCK_STREAM)
-    addresses = sorted({str(ipaddress.ip_address(info[4][0])) for info in infos})
-    entry = {'event': 'resolved', 'planSha256': plan_sha, 'utc': utc(), 'executionHost': socket.gethostname(),
-             'addressCount': len(addresses), 'singleAddress': len(addresses) == 1,
-             'address': address if addresses == [address] else None}
     with _lock_evidence(root):
+        # Record failed lookups too. Execution must see the latest attempt
+        # before it can connect to the pinned address.
+        try:
+            infos = socket.getaddrinfo(target['host'], target['port'], type=socket.SOCK_STREAM)
+        except OSError:
+            infos = ()
+        addresses = sorted({str(ipaddress.ip_address(info[4][0])) for info in infos})
+        entry = {'event': 'resolved', 'planSha256': plan_sha, 'utc': utc(), 'executionHost': socket.gethostname(),
+                 'addressCount': len(addresses), 'singleAddress': len(addresses) == 1,
+                 'address': address if addresses == [address] else None}
         (root / f"resolve-{entry['utc'].replace(':', '')}.json").write_text(
             json.dumps({**entry, 'addresses': addresses}, indent=2) + '\n')
         append_registry(root, entry)
@@ -1748,7 +1768,7 @@ def _datagram_facts(facts, records, recorded):
             facts['problems'].append('listen needs exactly one final end record')
             return
         final = ends[0]
-        facts['datagrams'] = [r for r in records if r.get('event') == 'datagram']
+        facts['datagrams'] = _listen_datagrams(records)
     else:
         if len(records) != 1:
             facts['problems'].append('datagram needs exactly one final object')
@@ -1970,16 +1990,22 @@ def evaluate_cli_case(case, facts_by_label, context):
     return 'PASS', reasons, claims
 
 
+def _listen_datagrams(records):
+    return [r for r in records if r.get('event') == 'datagram']
+
+
+def _datagram_matches(datagram, context, side, content_bytes):
+    return (datagram.get('channelIndex') == context['channels'][f'{side}Receive']
+            and datagram.get('dataType') == context['content']['rawDataType']
+            and datagram.get('payloadLength') == content_bytes)
+
+
 def _datagram_received(facts, context, side, content_bytes):
-    channels = context['channels']
-    slot = channels['productReceive'] if side == 'product' else channels['counterpartReceive']
     if facts.get('role') == 'counterpart' and (facts.get('final') or {}).get('tool') == 'openhop_peer':
         exact = ((facts['final'].get('result') or {}).get('exactPayloadMatched') is True)
         facts['tool_exact'] = exact
         return exact
-    datagrams = facts.get('datagrams') or []
-    return any(d.get('channelIndex') == slot and d.get('dataType') == context['content']['rawDataType']
-               and d.get('payloadLength') == content_bytes for d in datagrams)
+    return any(_datagram_matches(d, context, side, content_bytes) for d in facts.get('datagrams', ()))
 
 
 def _persisted(product, facts_by_label, context):
@@ -2067,9 +2093,12 @@ def _validate_body(kind, body):
         _shape(body.get('boundary'), 'boundary', str)
         parse_utc(body.get('actionUtc'), 'actionUtc')
     elif kind == 'raw-rf':
-        digest = body.get('payloadSha256')
-        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
-            raise AcceptanceError('A raw RF receipt needs the observed payload SHA-256.')
+        for field in ('payloadSha256', 'listenerEvidenceSha256'):
+            if field == 'listenerEvidenceSha256' and field not in body:
+                continue  # Retain earlier RF-only receipts for reconciliation.
+            digest = body.get(field)
+            if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise AcceptanceError(f'A raw RF receipt needs a valid {field}.')
         parse_utc(body.get('transmittedUtc'), 'transmittedUtc')
         parse_utc(body.get('receivedUtc'), 'receivedUtc')
     elif kind == 'response-budget':
@@ -2183,7 +2212,34 @@ def _process_window(path):
         return None
 
 
-def _raw_rf_matches(receipt, case, plan, folder):
+def _listener_delivery_matches(receipt, case, context, folder, receipt_folder, listener, earliest, latest):
+    body = receipt['body']
+    digest = body.get('listenerEvidenceSha256')
+    attachment = next((item for item in receipt['evidenceFiles'] if item['sha256'] == digest), None)
+    if receipt_folder is None or attachment is None:
+        return False
+    try:
+        delivery, raw = read_json(receipt_folder / _attachment_name(attachment))
+        if sha256(raw) != digest:
+            return False
+        _require_keys(delivery, 'Listener evidence', ('invocationId', 'deliveredUtc', 'datagramIndex', 'payloadSha256'))
+        if delivery['invocationId'] != folder.name or delivery['payloadSha256'] != body['payloadSha256']:
+            return False
+        if not earliest <= parse_utc(delivery['deliveredUtc'], 'deliveredUtc') <= latest:
+            return False
+        notes, _ = read_json(folder / 'notes.json')
+        before_send = notes.get('datagramsBeforeSend', 0) if isinstance(notes, dict) else None
+        stdout = folder / f"{listener['label']}.stdout.txt"
+        records, bad = json_lines(stdout.read_text(errors='replace'))
+    except (OSError, ValueError):
+        return False
+    datagrams = _listen_datagrams(records)
+    index = delivery['datagramIndex']
+    return (not bad and _int(before_send, 0, len(datagrams)) and _int(index, before_send, len(datagrams) - 1)
+            and _datagram_matches(datagrams[index], context, listener['role'], case['recipe']['content']['bytes']))
+
+
+def _raw_rf_matches(receipt, case, plan, folder, receipt_folder):
     if receipt['attribution']['source'] != plan['context']['observation']['rfReceipt']:
         return False
     body = receipt['body']
@@ -2191,18 +2247,21 @@ def _raw_rf_matches(receipt, case, plan, folder):
         return False
     sent = parse_utc(body['transmittedUtc'], 'transmittedUtc')
     received = parse_utc(body['receivedUtc'], 'receivedUtc')
-    if not parse_utc(receipt['startedUtc'], 'startedUtc') <= sent <= received <= parse_utc(
-            receipt['endedUtc'], 'endedUtc'):
+    receipt_end = parse_utc(receipt['endedUtc'], 'endedUtc')
+    if not parse_utc(receipt['startedUtc'], 'startedUtc') <= sent <= received <= receipt_end:
         return False
-    for operation, when in (('send', sent), ('listen', received)):
-        invocation = next(i for i in case['invocations'] if i['operation'] == operation)
-        window = _process_window(folder / f"{invocation['label']}.process.json")
-        if window is None or not window[0] <= when <= window[1]:
-            return False
-    return True
+    sender = next(i for i in case['invocations'] if i['operation'] == 'send')
+    listener = next(i for i in case['invocations'] if i['operation'] == 'listen')
+    send_window = _process_window(folder / f"{sender['label']}.process.json")
+    listen_window = _process_window(folder / f"{listener['label']}.process.json")
+    if (send_window is None or not send_window[0] <= sent <= send_window[1] or
+            listen_window is None or not listen_window[0] <= received <= listen_window[1]):
+        return False
+    return _listener_delivery_matches(receipt, case, plan['context'], folder, receipt_folder, listener,
+                                     received, min(listen_window[1], receipt_end))
 
 
-def _case_observation_matches(receipt, case, plan, entry, run, root):
+def _case_observation_matches(receipt, case, plan, entry, run, root, *, receipt_folder=None):
     if (not case or not run or not entry or not _independent(receipt)
             or receipt['deploymentDigest'] != plan['context']['deploymentDigest']
             or receipt['touchesCompanion'] or not receipt['evidenceFiles'] or not run.get('startedUtc')):
@@ -2212,7 +2271,7 @@ def _case_observation_matches(receipt, case, plan, entry, run, root):
         return False
     folder = root / case['id'] / entry['invocationId']
     if kind == 'raw-rf':
-        return _raw_rf_matches(receipt, case, plan, folder)
+        return _raw_rf_matches(receipt, case, plan, folder, receipt_folder)
     observed_key = 'actionUtc' if kind == 'fault' else (
         'firstTransmissionUtc' if 'firstTransmissionUtc' in body else 'deferredUtc')
     observed = parse_utc(body[observed_key], observed_key)
@@ -2663,7 +2722,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             key = (item['planSha256'], item['caseId'])
             current = verdicts.get(f'{key[0]}:{key[1]}')
             ok = item['attachmentsVerified'] and _case_observation_matches(
-                receipt, case, plan, started.get(key), current, root)
+                receipt, case, plan, started.get(key), current, root, receipt_folder=item['folder'])
             item['verdict'] = 'PASS' if ok else 'UNVERIFIED'
             if current is not None:
                 current['claims'][OBSERVATION_CLAIMS[receipt['kind']]] = ok
@@ -2682,8 +2741,8 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 verdict, reasons = 'UNVERIFIED', reasons + ['App observations need a controlled observation source']
             limit = APP_SEND_LIMITS[case['base']]
             sends = receipt['body'].get('appSends')
-            known = sends if type(sends) is int and 0 <= sends <= limit else None
-            if type(sends) is int and sends > limit and verdict == 'PASS':
+            known = sends if type(sends) is int and sends >= 0 else None
+            if known is not None and known > limit:
                 verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
             invocations.append({'planSha256': item['planSha256'], 'caseId': item['caseId'], 'label': 'APP',
                                 'role': 'app', 'sendKnown': known, 'sendUpperBound': limit if known is None else known,
@@ -2873,6 +2932,8 @@ def summarize(root, plan_paths):
             status.append('PENDING_VERIFICATION')
         return status
     rf_ok = any(passed(b) for b in rf_bases)
+    reply_isolation = ('PASS' in ownership[3]
+                       and all('PASS' in ownership[n] and 'reply-isolation' in scope[n] for n in (1, 2, 4)))
     ledger_status = {
         'deploymentIdentity': ledger('deploymentIdentity', 'deploymentIdentity', metadata_completes=True),
         'endpointAccess': ledger('endpointAccess', 'endpointAccess', passed('C1-info')),
@@ -2882,7 +2943,7 @@ def summarize(root, plan_paths):
         'clientSlot': ledger('clientSlot', 'clientSlot', 'PASS' in ownership[1]),
         'inbox': ledger('inbox', 'inbox', 'PASS' in ownership[5] and passed('C5-listen')),
         'crossInterfaceOwnership': ledger('crossInterfaceOwnership', 'interfaces', 'PASS' in ownership[5]),
-        'replyIsolation': ledger('replyIsolation', None, all('PASS' in ownership[n] for n in (1, 2, 3, 4))),
+        'replyIsolation': ledger('replyIsolation', None, reply_isolation),
         'delayAndClose': ledger('delayAndClose', 'idleAndDutyCycle', passed('C10-response-timeout') and passed('C12-fault')),
         'rfTopology': ledger('rfTopology', 'rfTopology', metadata.get('rfTopology') == 'CURRENT_METADATA_VERIFIED' and rf_ok),
     }

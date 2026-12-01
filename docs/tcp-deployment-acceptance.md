@@ -91,9 +91,11 @@ into a shell.
 
 For `single-address-verified`, the plan and its authorization cover both the
 hostname and the pinned address. `resolve` checks that the hostname resolves
-to that one address on the execution host. Product TCP invocations connect to
-the pinned address. Use the same address for the App's TCP target. A change to
-the approved address requires a new plan and authorization.
+to that one address on the execution host. A failed lookup replaces any earlier
+successful preflight on that host. Run `resolve` successfully again before
+executing the plan. Product TCP invocations connect to the pinned address.
+Use the same address for the App's TCP target. A change to the approved address
+requires a new plan and authorization.
 
 ## Case matrix
 
@@ -156,6 +158,12 @@ take its exclusive lock. `execute` holds the lock from the gate checks through
 the final registry entry. A second execution against that root is refused while
 the owner is active. `summarize` can read an archived evidence directory.
 
+A legacy plan that recorded a path through a symlink, such as `/tmp` on macOS,
+remains readable by `summarize`. Before `validate` or any further evidence
+writes, prepare a new plan using the canonical path to the same directory and
+obtain authorization for the new plan. Keep the existing registry and evidence
+in that directory so the previous attempts can still be reconciled.
+
 The same gate applies to an App counterpart run, and again after the fact to
 every App receipt. `summarize` also re-checks each CLI PASS against the final
 timeline. Work that is ingested later but happened earlier turns an affected
@@ -201,7 +209,7 @@ ownership and App cases, false otherwise.
 | `quiescence` | Case ID `Q-<label>`, `beforeCase`, and `remoteQuiescence` with `observedUtc` and zero pending commands and queued replies. |
 | `ownership` | `mode` (`reply-binding`, `admission-boundary` or `exclusion`) and ordered `events` with `phase`, `owner` (`A`, `B`, `other`) and optional `destination`. |
 | `app` | `app` (inventory SHA-256, `codesignVerified`, `developmentTransport: false`, `fakeProbe: false`), `targetAlias`, `targetAddress` for a DNS plan, `appSends`, and the case's `check`, `diagnostic` (with `localId` and `peerId`), `history`, `export`, `cancel`, `quit` and `reopen` observations. |
-| `raw-rf` | For C3 or C5 with a native CLI listener, give `payloadSha256`, `transmittedUtc` and `receivedUtc` for the same planned datagram. Attach independent evidence from the configured RF observation source. |
+| `raw-rf` | For C3 or C5 with a native CLI listener, give `payloadSha256`, `transmittedUtc` and `receivedUtc` for the same planned datagram, plus `listenerEvidenceSha256` for the independent listener-delivery attachment. Follow [the native raw datagram guidance](#native-raw-datagram-observations). |
 | `response-budget` | `deferredUtc` within the product PING invocation and `deferredMicroseconds` greater than the short budget, or `firstTransmissionUtc` after the product exits and before the counterpart exits. Attribute the deferral or first transmission to this PING and attach the independent evidence. |
 | `fault` | `boundary` (`tcp-disconnect` or `modem-loss`) must match the plan and authorization. `actionUtc` falls after the executor observes Watch `ready` and before Watch exits. Attach evidence from the source named in the plan's fault method. |
 
@@ -224,7 +232,10 @@ The evaluator follows the 2B.2 fixture verdicts.
 - `reply-binding` passes as `reply-isolation`. `admission-boundary` passes as
   `constrained-admission` only when B is blocked while A has work and is
   admitted after A's replies are handled and remote quiescence is observed.
-  It supports only that constrained flow, not unconstrained replacement.
+  The resulting qualification is limited to that constrained flow.
+- The `replyIsolation` ledger requires `reply-isolation` for O1, O2 and O4
+  together with a passing O3. A `constrained-admission` pass can qualify its
+  own workflow while `replyIsolation` remains pending.
 
 Run these orderings on the real endpoint only in an authorized, test-only
 session from a known starting state. Do not alter the service or bypass an
@@ -262,6 +273,10 @@ its peer ID. Then record:
 
 App receipts pass the same start gate after the fact. An A2 Diagnostic after A1
 Check without O3 or a quiescence receipt is `UNCONFIRMED`.
+
+Report the actual App send count in `appSends`. Reconciliation retains the full
+count when a nonnegative integer exceeds the case allocation and marks that
+case `FAIL`.
 
 ## Server-side observation in practice
 
@@ -302,30 +317,52 @@ A placeholder from another plan never hides evidence.
 For native CLI listeners, C3 and C5 require the matching Listen event and a
 `raw-rf` receipt for that attempt. Listen reports the channel, type and length.
 A queued datagram can have the same values. The receipt ties the observed
-transmission and reception to the planned payload and their respective process
-windows. Use the actual case ID, including any retest suffix, and the planned
-`observation.rfReceipt` source. Attach at least one independently captured file
-with its SHA-256 digest. Compute `payloadSha256` from the observed synthetic
-payload bytes. A capture showing only packet lengths and directions cannot
-establish that digest.
+transmission, RF reception and CLI delivery to the planned payload during the
+attempt. Use the actual case ID, including any retest suffix, and the planned
+`observation.rfReceipt` source. Compute `payloadSha256` from the observed
+synthetic payload bytes.
 
 Start with the common fields in the [receipt example](examples/tcp-deployment-receipt.example.json).
 Set `kind` to `raw-rf`, replace the G1 case, times, attribution and attachments,
-and supply this body with values from the capture:
+and supply this body with values from the independent observation:
 
 ```json
 {
   "payloadSha256": "REPLACE_WITH_SHA256_OF_OBSERVED_SYNTHETIC_PAYLOAD_BYTES",
   "transmittedUtc": "2026-11-30T09:05:10Z",
-  "receivedUtc": "2026-11-30T09:05:11Z"
+  "receivedUtc": "2026-11-30T09:05:11Z",
+  "listenerEvidenceSha256": "REPLACE_WITH_SHA256_OF_THE_LISTENER_DELIVERY_JSON_FILE"
 }
 ```
 
+Add the listener-delivery JSON file to `evidenceFiles` using its path and SHA-256.
+The file contains exactly these four fields:
+
+```json
+{
+  "invocationId": "REPLACE_WITH_THE_RETAINED_EXECUTION_ID",
+  "deliveredUtc": "2026-11-30T09:05:12Z",
+  "datagramIndex": 0,
+  "payloadSha256": "REPLACE_WITH_SHA256_OF_OBSERVED_SYNTHETIC_PAYLOAD_BYTES"
+}
+```
+
+The independent observer must see the actual `0x1B` delivery to that CLI
+listener and correlate it with the specific NDJSON event. `datagramIndex`
+counts only emitted Listen `datagram` events, starting at zero. Radio-only RX
+and the local event's channel, type and length leave CLI delivery unproven.
+Retain only the planned synthetic datagram's digest and attribution fields.
+Keep raw captures containing ordinary chat out of the evidence.
+
+When a run records how many Listen datagrams were emitted before the sender
+started, evidence for any of those events is rejected. Historical runs without
+that count can qualify with a valid independent listener-delivery observation.
+
 For C3 with the development peer as the listener, its exact payload match
 supplies direct evidence. An otherwise passing native C3 or C5 stays
-`UNVERIFIED` until the matching receipt is ingested. The evaluator preserves
-historical attempts and their observations, including those recorded before
-this receipt requirement. `execute` can return 1 while the receipt is pending.
+`UNVERIFIED` until the matching receipt is ingested. Older RF-only receipts
+remain readable and do not establish this qualification. `execute` can return
+1 while the receipt is pending.
 
 ### Response timeout and controlled disconnect
 
@@ -406,8 +443,8 @@ MSG_WAITING notice. Reads are demand-driven and do not poll. This inference
 also applies to a passing C11 Cancel. A Watch `unassociated_response` with
 opcode `0x83` is direct product evidence. Exact bytes over RF come from an exact
 PONG, the development peer's exact payload match, or an independent `raw-rf`
-observation of the planned payload. A product listen reports channel, type and
-length.
+observation of the planned payload and its delivery to the listener. A product
+listen reports channel, type and length.
 
 ## Evidence and privacy
 

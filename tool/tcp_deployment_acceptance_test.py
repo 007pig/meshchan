@@ -672,6 +672,41 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
         self.assertEqual([entry['event'] for entry in acceptance.read_registry(sibling)], ['ingested'])
 
+    def test_legacy_evidence_alias_stays_readable_but_needs_a_new_plan_for_writes(self):
+        canonical = self.h.evidence
+        alias = self.h.root / 'legacy-alias'
+        alias.symlink_to(canonical, target_is_directory=True)
+        legacy_value = json.loads(self.plan_path.read_text())
+        legacy_value['context']['evidenceRoot'] = str(alias)
+        legacy = self.h.root / 'legacy-plan.json'
+        legacy.write_text(json.dumps(legacy_value))
+        legacy_plan, legacy_sha = acceptance.load_plan(legacy)
+        case = 'C1-info'
+        self.h.scenarios(self.info_ok())
+        legacy_auth = self.h.authorize(legacy_sha, [case])
+        # Model evidence produced before the canonical-root requirement.
+        with (mock.patch.object(acceptance, 'validate_plan'),
+              mock.patch.object(acceptance, '_evidence_root', return_value=canonical)):
+            self.h.exclusive(legacy, legacy_sha)
+            self.assertEqual(self.h.run(legacy, case, legacy_auth), 0)
+        expected = r'(?is)(?=.*canonical)(?=.*new plan)(?=.*authoriz)'
+        with self.assertRaisesRegex(acceptance.AcceptanceError, expected):
+            acceptance.validate_plan(legacy_plan)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, expected):
+            self.h.quiet(legacy, legacy_sha, case)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, expected):
+            self.h.run(legacy, case, legacy_auth)
+        summary = acceptance.summarize(canonical, [legacy])
+        self.assertTrue(summary['integrity']['ok'])
+        self.assertEqual(summary['workflows']['cliInfo']['status'], 'QUALIFIED')
+        self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+
+        fresh, fresh_plan, fresh_sha = self.h.plan(lambda data: data['run'].update(evidenceRoot=str(alias)))
+        self.assertEqual(fresh_plan['context']['evidenceRoot'], str(canonical))
+        self.h.quiet(fresh, fresh_sha, case)
+        fresh_auth = self.h.authorize(fresh_sha, [case])
+        self.assertEqual(self.h.run(fresh, case, fresh_auth), 0)
+
     def test_private_writers_refuse_a_symlink_to_the_checkout(self):
         checkout = self.h.root / 'checkout'
         checkout.mkdir()
@@ -713,6 +748,18 @@ class ExecutionTest(unittest.TestCase):
         with mock.patch.object(socket, 'getaddrinfo', return_value=[resolver_record('10.20.30.41')]):
             with self.assertRaises(acceptance.AcceptanceError):
                 acceptance.resolve(p, self.h.evidence)
+        with self.assertRaises(acceptance.AcceptanceError):
+            self.h.run(p, case_id, auth)
+        self.assertEqual(self.h.log.read_text(), '')
+        verify_dns()
+        dns_error = socket.gaierror(socket.EAI_NONAME, 'could not resolve openhop')
+        with mock.patch.object(socket, 'getaddrinfo', side_effect=dns_error):
+            with self.assertRaises(acceptance.AcceptanceError) as raised:
+                acceptance.resolve(p, self.h.evidence)
+        self.assertNotIn('openhop', str(raised.exception))
+        latest = [e for e in acceptance.read_registry(self.h.evidence) if e['event'] == 'resolved'][-1]
+        self.assertIsNone(latest['address'])
+        self.assertFalse(latest['singleAddress'])
         with self.assertRaises(acceptance.AcceptanceError):
             self.h.run(p, case_id, auth)
         self.assertEqual(self.h.log.read_text(), '')
@@ -894,6 +941,31 @@ class ExecutionTest(unittest.TestCase):
                                'event': 'datagram', 'channelIndex': channel, 'dataType': 65535,
                                'payloadLength': self.case(case_id)['recipe']['content']['bytes']}) + '\n'
 
+        def raw_observation(case_id, sender_label, receiver_label):
+            run = self.h.verdict(self.plan_path, self.sha, case_id)
+            self.assertEqual(run['verdict'], 'UNVERIFIED')
+            folder = self.h.evidence / case_id / run['invocationId']
+            sender = json.loads((folder / f'{sender_label}.process.json').read_text())
+            receiver = json.loads((folder / f'{receiver_label}.process.json').read_text())
+            payload = bytes.fromhex(self.case(case_id)['recipe']['content']['hex'])
+            body = {'payloadSha256': acceptance.sha256(payload),
+                    'transmittedUtc': sender['startedUtc'], 'receivedUtc': sender['endedUtc']}
+            return run, folder, receiver, body
+
+        def listener_attachment(case_id, run, body, **overrides):
+            source = self.h.root / f'{case_id}-listener.json'
+            trace = {'invocationId': run['invocationId'], 'payloadSha256': body['payloadSha256'],
+                     'deliveredUtc': body['receivedUtc'], 'datagramIndex': 0, **overrides}
+            source.write_text(json.dumps(trace))
+            digest = acceptance.sha256(source.read_bytes())
+            return {'path': str(source), 'sha256': digest}
+
+        def matches(case_id, run, receipt, retained):
+            entry = next(i for i in acceptance.read_registry(self.h.evidence)
+                         if i['event'] == 'started' and i['caseId'] == case_id)
+            return acceptance._case_observation_matches(
+                receipt, self.case(case_id), self.plan, entry, run, self.h.evidence, receipt_folder=retained)
+
         self.h.scenarios({**self.info_ok(), 'send:tcp': {'stdout': send_stdout},
                           'listen:usb': {'prefixStdout': listen_event(send, 2), 'sleep': 1.5, 'stdout': end_stdout},
                           'send:usb': {'stdout': send_stdout},
@@ -901,39 +973,56 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(self.h.run(self.plan_path, 'C1-info', auth), 0)
         self.h.quiet(self.plan_path, self.sha, send)
         self.assertEqual(self.h.run(self.plan_path, send, auth), 1)
-        old_datagram = self.h.verdict(self.plan_path, self.sha, send)
-        self.assertEqual(old_datagram['verdict'], 'UNVERIFIED')
-        self.assertFalse(old_datagram['claims'].get('rfForward', False))
+        send_run, send_folder, send_receiver, send_body = raw_observation(send, 'P', 'X')
+        self.assertEqual(json.loads((send_folder / 'notes.json').read_text())['datagramsBeforeSend'], 1)
+        self.assertFalse(send_run['claims'].get('rfForward', False))
+        air_only = self.h.receipt(self.plan_path, self.sha, send, 'raw-rf', send_body,
+                                  started=send_receiver['startedUtc'], ended=send_receiver['endedUtc'],
+                                  evidence_files=self.observed_attachment())
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, send)['verdict'], 'UNVERIFIED')
+        early_datagram = listener_attachment(send, send_run, send_body)
+        cached_receipt = json.loads((air_only / 'receipt.json').read_text()) | {
+            'body': dict(send_body, listenerEvidenceSha256=early_datagram['sha256']),
+            'evidenceFiles': [early_datagram],
+        }
+        synthetic = self.h.root / 'cached-receipt'
+        synthetic.mkdir()
+        shutil.copyfile(early_datagram['path'], synthetic / acceptance._attachment_name(early_datagram))
+        self.assertFalse(matches(send, send_run, cached_receipt, synthetic))
 
         self.h.quiet(self.plan_path, self.sha, listen)
         self.assertEqual(self.h.run(self.plan_path, listen, auth), 1)
-        run = self.h.verdict(self.plan_path, self.sha, listen)
-        self.assertEqual(run['verdict'], 'UNVERIFIED')
-        folder = self.h.evidence / listen / run['invocationId']
-        sender = json.loads((folder / 'X.process.json').read_text())
-        receiver = json.loads((folder / 'P.process.json').read_text())
-        start = acceptance.parse_utc(sender['startedUtc'], 'startedUtc')
-        body = {'payloadSha256': acceptance.sha256(bytes.fromhex(self.case(listen)['recipe']['content']['hex'])),
-                'transmittedUtc': sender['startedUtc'], 'receivedUtc': sender['endedUtc']}
+        run, folder, receiver, radio_body = raw_observation(listen, 'X', 'P')
+        self.assertEqual(json.loads((folder / 'notes.json').read_text())['datagramsBeforeSend'], 0)
+        attachment = listener_attachment(listen, run, radio_body)
+        body = dict(radio_body, listenerEvidenceSha256=attachment['sha256'])
         retained = self.h.receipt(self.plan_path, self.sha, listen, 'raw-rf', body,
                                   started=receiver['startedUtc'], ended=receiver['endedUtc'],
-                                  evidence_files=self.observed_attachment())
+                                  evidence_files=[attachment])
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, listen)['verdict'], 'PASS')
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['cliListen']['status'], 'QUALIFIED')
         self.assertEqual(summary['workflows']['cliSend']['status'], 'UNVERIFIED')
 
         receipt = json.loads((retained / 'receipt.json').read_text())
-        entry = next(i for i in acceptance.read_registry(self.h.evidence)
-                     if i['event'] == 'started' and i['caseId'] == listen)
-        bad_bodies = [dict(body, payloadSha256='0' * 64),
+        start = acceptance.parse_utc(radio_body['transmittedUtc'], 'transmittedUtc')
+        bad_bodies = [radio_body, dict(body, payloadSha256='0' * 64),
                       dict(body, transmittedUtc=(start - datetime.timedelta(milliseconds=20)).isoformat()),
                       dict(body, receivedUtc=receiver['startedUtc'])]
         for bad in bad_bodies:
             with self.subTest(body=bad):
-                wrong = dict(receipt, body=bad)
-                self.assertFalse(acceptance._case_observation_matches(
-                    wrong, self.case(listen), self.plan, entry, run, self.h.evidence))
+                self.assertFalse(matches(listen, run, dict(receipt, body=bad), retained))
+        for overrides in ({'invocationId': send_run['invocationId']}, {'datagramIndex': 1},
+                          {'deliveredUtc': receiver['startedUtc']}, {'payloadSha256': '0' * 64},
+                          {'unexpected': 'extra field'}):
+            with self.subTest(delivery=overrides):
+                wrong = listener_attachment(listen, run, radio_body, **overrides)
+                shutil.copyfile(wrong['path'], synthetic / acceptance._attachment_name(wrong))
+                other = dict(receipt, body=dict(body, listenerEvidenceSha256=wrong['sha256']), evidenceFiles=[wrong])
+                self.assertFalse(matches(listen, run, other, synthetic))
+
+        (retained / acceptance._attachment_name(attachment)).unlink()
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, listen)['verdict'], 'UNVERIFIED')
 
     def test_response_budget_requires_one_pong_and_independent_deferral(self):
         case = 'C10-response-timeout'
@@ -1152,6 +1241,27 @@ class ExecutionTest(unittest.TestCase):
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
 
+    def test_app_sends_above_case_limit_are_counted_and_block_remaining_budget(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', dict(self.check_body(), appSends=3),
+                       source='operator-controlled-observation', touches=True,
+                       started=(now - datetime.timedelta(milliseconds=600)).isoformat(),
+                       ended=(now - datetime.timedelta(milliseconds=300)).isoformat())
+        verdict = self.h.verdict(self.plan_path, self.sha, 'A1-app-check')
+        self.assertEqual(verdict['verdict'], 'FAIL')
+        self.assertTrue(any('send' in reason for reason in verdict['reasons']))
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(summary['applicationSends'], {'known': 3, 'upperBound': 3, 'allKnown': True})
+
+        case = 'C1-info'
+        self.h.quiet(self.plan_path, self.sha, case)
+        auth = self.h.authorize(self.sha, ['A1-app-check', case], sends=2)
+        self.h.scenarios(self.info_ok())
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'send ceiling'):
+            self.h.run(self.plan_path, case, auth)
+        self.assertEqual(self.h.log.read_text(), '')
+
     def test_recorded_app_inventory_failure_overrides_the_declared_digest(self):
         self.h.exclusive(self.plan_path, self.sha)
         binary = self.h.app / 'Contents/MacOS/Meshchan'
@@ -1329,6 +1439,44 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(after_witnessed['workflows']['replacement']['status'], 'NOT_QUALIFIED')
         self.assertEqual([a['verdict'] for a in after_witnessed['cases'][running]['attempts']],
                          ['PASS', 'UNCONFIRMED', 'UNCONFIRMED'])
+
+    def test_reply_isolation_ledger_needs_explicit_binding_not_only_admission_boundaries(self):
+        a = event('dispatched', 'A')
+        queued = event('enqueued', 'A', destination='A')
+        blocked = event('admissionBlocked', 'B')
+        disposed = event('discarded', 'A')
+        release = event('localRelease', 'A')
+        quiet = event('remoteQuiescent', 'A')
+        granted = event('admissionGranted', 'B')
+        accepted = event('accepted', 'B')
+        own = event('written', 'B', destination='B')
+
+        def observe(plan_path, plan_sha, case, mode, events):
+            self.h.receipt(plan_path, plan_sha, case, 'ownership', {'mode': mode, 'events': events},
+                           source='server-instrumentation', touches=True)
+
+        running_case, queued_case = 'O1-running-command', 'O2-queued-reply'
+        sequential_case, retry_case = 'O3-check-then-diagnostic', 'O4-manual-retry'
+        for case, events in ((running_case, [a, blocked, disposed, quiet, granted, own]),
+                             (queued_case, [a, queued, blocked, disposed, quiet, granted, own]),
+                             (retry_case, [a, blocked, release, disposed, quiet, granted, own])):
+            observe(self.plan_path, self.sha, case, 'admission-boundary', events)
+        observe(self.plan_path, self.sha, sequential_case, 'reply-binding',
+                [a, event('written', 'A', destination='A'), release, quiet, accepted, own])
+        restricted = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(restricted['workflows']['replacement']['status'], 'QUALIFIED_CONSTRAINED')
+        self.assertEqual(restricted['workflows']['manualRetryAfterTimeout']['status'], 'QUALIFIED_CONSTRAINED')
+        self.assertIn('PENDING_VERIFICATION', restricted['ledger']['replyIsolation'])
+        self.assertNotIn('CURRENT_BEHAVIOR_VERIFIED', restricted['ledger']['replyIsolation'])
+
+        binding_plan, _, binding_sha = self.h.plan(lambda data: data['run'].update(planRevision=2))
+        generated = event('generated', 'A')
+        for case, events in ((running_case, [a, accepted, generated, disposed, own]),
+                             (queued_case, [a, queued, accepted, disposed, own]),
+                             (retry_case, [a, release, accepted, generated, disposed, own])):
+            observe(binding_plan, binding_sha, case, 'reply-binding', events)
+        attributed = acceptance.summarize(self.h.evidence, [binding_plan, self.plan_path])
+        self.assertIn('CURRENT_BEHAVIOR_VERIFIED', attributed['ledger']['replyIsolation'])
 
     def test_malformed_receipts_write_nothing(self):
         with self.assertRaises(acceptance.AcceptanceError):

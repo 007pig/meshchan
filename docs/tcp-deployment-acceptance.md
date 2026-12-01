@@ -25,9 +25,9 @@ I/O.
 | `prepare` | Offline | Validate a private input and write `plan.json`, `commands.txt` and `missing.json`. Missing inputs produce a `draft` plan with blocked cases and no argv. |
 | `validate` | Offline | Rebuild every ready case from its recipe and compare argv, budgets, content, peer configuration and send ceilings. |
 | `retest` | Offline | Derive a one-case plan with new test IDs, content and data directories. The original invocation stays in the evidence. |
-| `resolve` | DNS only | For a `single-address-verified` name target, record the addresses this host resolves. It never connects. |
+| `resolve` | DNS only | Check that a `single-address-verified` name resolves to the plan's one pinned address on this execution host. |
 | `execute` | Product processes | Run one authorized CLI case, or the counterpart of one App case, after every gate passes. |
-| `ingest` | Offline | Register a metadata, exclusivity, quiescence, ownership, App, response-budget or fault receipt with hashes of attached files. |
+| `ingest` | Offline | Register a metadata, exclusivity, quiescence, ownership, App, raw RF, response-budget or fault receipt with hashes of attached files. |
 | `summarize` | Offline | Reconcile the registry with retained files and compute case verdicts, workflow status, capability claims, send totals and ledger statuses. |
 
 The formats are `meshchan-tcp-deployment-input`, `-plan`, `-authorization`,
@@ -66,8 +66,8 @@ and loopback hosts as missing, so a copied template cannot run.
 
 | Section | Rule |
 | --- | --- |
-| `run` | Unique run ID, execution host or guest, and absolute evidence and data roots outside the checkout. |
-| `target` | Explicit host and port with no default. `literal` requires an IP literal. `single-address-verified` requires `resolve` from each execution host before execution. Do not derive the target from a REST URL or an old USB path. |
+| `run` | Unique run ID, execution host or guest, and absolute evidence and data roots outside the checkout. Use the reviewed `evidenceRoot` for every registry write. |
+| `target` | Explicit host and port with no default. `literal` requires an IP literal. For `single-address-verified`, supply the approved hostname and a concrete IP literal in `resolvedAddress`. Run `resolve` on each execution host before execution. Do not derive the target from a REST URL or an old USB path. |
 | `deployment` | Each identity item has `value` and `source`. Leave unknown items null so they stay `UNKNOWN`. |
 | `network` | Redacted binding, boundary, ACL, client-slot policy, and an idle timeout or observed lower bound. Historical `deferredSendSeconds` must exceed `budgets.shortResponseSeconds` to enable C10. This measurement is a planning input and does not change the deployment digest. |
 | `interfaces` | Every interface and client of the Companion. Exactly one is the product TCP listener. Every other one must be `excluded`, `isolated` or `disabled`. |
@@ -89,6 +89,12 @@ Review `commands.txt`. It shows the exact argv of every ready invocation with
 its expected exit, send ceiling and inbox ceiling. Do not paste these commands
 into a shell.
 
+For `single-address-verified`, the plan and its authorization cover both the
+hostname and the pinned address. `resolve` checks that the hostname resolves
+to that one address on the execution host. Product TCP invocations connect to
+the pinned address. Use the same address for the App's TCP target. A change to
+the approved address requires a new plan and authorization.
+
 ## Case matrix
 
 | Case | Entry | Establishes | Expected exit | Send ceiling |
@@ -98,9 +104,9 @@ into a shell.
 | O1–O5 | Ownership receipts | Reply ownership scenarios 1–5 from attributed server events. | — | Per test session |
 | O6 | Reused | Local late-event isolation from 2B.2–2B.4. No deployment claim. | — | 0 |
 | C1, C2 | CLI Info, Watch | Binary query/start, the TCP projection, finite Watch and cleanup. | 0 | 0 |
-| C3 | Product send, counterpart listen | `0x3E` with associated OK, forward RF receipt. | 0 | 1 |
+| C3 | Product send, counterpart listen | `0x3E` with associated OK and a forward RF receipt tied to this payload. | 0 | 1 |
 | C4 | Product send to a reviewed slot | A real service ERR with its code. | 69 | 1 |
-| C5 | Counterpart send, product listen | Complete `CHANNEL_DATA_RECV` retrieval, return RF receipt. | 0 | 1 |
+| C5 | Counterpart send, product listen | Complete `CHANNEL_DATA_RECV` retrieval and a return RF receipt tied to this payload. | 0 | 1 |
 | C6, C8 | Product ping, counterpart respond | Exact PING/PONG and RTT, with synthetic and boundary-length content. | 0 | 2 |
 | C7 | Counterpart ping, product respond | Empty-content PING answered by the product responder. | 0 | 2 |
 | C9 | Recorded product ping, then History and export | Saved result with the same run ID after close. | 0 | 2 |
@@ -145,9 +151,10 @@ before any process starts.
 7. The product bytes, and for the peer its sources and configuration, match
    the plan.
 
-All writes to the evidence registry use an exclusive evidence-root lock.
-`execute` holds it from the gate checks through the final registry entry.
-A second execution against that root is refused while the owner is active.
+Registry writes use the canonical absolute evidence directory in the plan and
+take its exclusive lock. `execute` holds the lock from the gate checks through
+the final registry entry. A second execution against that root is refused while
+the owner is active. `summarize` can read an archived evidence directory.
 
 The same gate applies to an App counterpart run, and again after the fact to
 every App receipt. `summarize` also re-checks each CLI PASS against the final
@@ -163,9 +170,12 @@ running state never establish quiescence. A watchdog reclaim is recorded as
 abnormal and leaves release unconfirmed. It blocks the next case until a
 quiescence receipt covers it. `execute` defers SIGINT, SIGTERM and SIGHUP: it
 starts no new process and settles or reclaims the ones it started. A child
-that fails to start is recorded as not started. If the executor itself is
-killed, its open invocation can never be shown settled. Start a new evidence
-root after independently confirming the processes and the server state.
+that fails to start is recorded as not started. A missing process record
+reserves its full send ceiling and blocks further execution until evidence is
+reconciled. If the executor itself is killed, its open invocation can never be
+shown settled. After independently confirming the processes and server state,
+prepare a new plan with a new evidence root, obtain authorization for that
+plan, and collect a fresh G1 before continuing.
 
 Receivers start first. For the development peer, `execute` waits for its
 `peer_session_ready` or `peer_reception_active` event. The product CLI has no
@@ -190,7 +200,8 @@ ownership and App cases, false otherwise.
 | `exclusive-start` | `interfaces` with states covering every planned interface, `otherClientsExcluded`, `serverIdle` with zero pending commands and queued replies observed within the receipt span, `inboxConsent`, `window`. |
 | `quiescence` | Case ID `Q-<label>`, `beforeCase`, and `remoteQuiescence` with `observedUtc` and zero pending commands and queued replies. |
 | `ownership` | `mode` (`reply-binding`, `admission-boundary` or `exclusion`) and ordered `events` with `phase`, `owner` (`A`, `B`, `other`) and optional `destination`. |
-| `app` | `app` (inventory SHA-256, `codesignVerified`, `developmentTransport: false`, `fakeProbe: false`), `targetAlias`, `appSends`, and the case's `check`, `diagnostic` (with `localId` and `peerId`), `history`, `export`, `cancel`, `quit` and `reopen` observations. |
+| `app` | `app` (inventory SHA-256, `codesignVerified`, `developmentTransport: false`, `fakeProbe: false`), `targetAlias`, `targetAddress` for a DNS plan, `appSends`, and the case's `check`, `diagnostic` (with `localId` and `peerId`), `history`, `export`, `cancel`, `quit` and `reopen` observations. |
+| `raw-rf` | For C3 or C5 with a native CLI listener, give `payloadSha256`, `transmittedUtc` and `receivedUtc` for the same planned datagram. Attach independent evidence from the configured RF observation source. |
 | `response-budget` | `deferredUtc` within the product PING invocation and `deferredMicroseconds` greater than the short budget, or `firstTransmissionUtc` after the product exits and before the counterpart exits. Attribute the deferral or first transmission to this PING and attach the independent evidence. |
 | `fault` | `boundary` (`tcp-disconnect` or `modem-loss`) must match the plan and authorization. `actionUtc` falls after the executor observes Watch `ready` and before Watch exits. Attach evidence from the source named in the plan's fault method. |
 
@@ -224,7 +235,9 @@ approval and creates a new deployment identity.
 
 Run the signed Release App from its normal Device form on the host or guest
 named in the plan. Do not use the fake probe, the development transport or
-the CLI in its place. For A2, start the counterpart first:
+the CLI in its place. For a DNS plan, enter the pinned numeric address in the
+App's Host field and record the same address in the App receipt's
+`body.targetAddress`. For A2, start the counterpart first:
 
 ```sh
 "$PY3" tool/tcp_deployment_acceptance.py execute --plan "$PLAN" --case A2-app-diagnostic \
@@ -284,6 +297,36 @@ evidence.
 Summaries list every attempt of a case across plan revisions and retests.
 A placeholder from another plan never hides evidence.
 
+### Native raw datagram observations
+
+For native CLI listeners, C3 and C5 require the matching Listen event and a
+`raw-rf` receipt for that attempt. Listen reports the channel, type and length.
+A queued datagram can have the same values. The receipt ties the observed
+transmission and reception to the planned payload and their respective process
+windows. Use the actual case ID, including any retest suffix, and the planned
+`observation.rfReceipt` source. Attach at least one independently captured file
+with its SHA-256 digest. Compute `payloadSha256` from the observed synthetic
+payload bytes. A capture showing only packet lengths and directions cannot
+establish that digest.
+
+Start with the common fields in the [receipt example](examples/tcp-deployment-receipt.example.json).
+Set `kind` to `raw-rf`, replace the G1 case, times, attribution and attachments,
+and supply this body with values from the capture:
+
+```json
+{
+  "payloadSha256": "REPLACE_WITH_SHA256_OF_OBSERVED_SYNTHETIC_PAYLOAD_BYTES",
+  "transmittedUtc": "2026-11-30T09:05:10Z",
+  "receivedUtc": "2026-11-30T09:05:11Z"
+}
+```
+
+For C3 with the development peer as the listener, its exact payload match
+supplies direct evidence. An otherwise passing native C3 or C5 stays
+`UNVERIFIED` until the matching receipt is ingested. The evaluator preserves
+historical attempts and their observations, including those recorded before
+this receipt requirement. `execute` can return 1 while the receipt is pending.
+
 ### Response timeout and controlled disconnect
 
 For C10, the product CLI starts its short response timer at send initiation.
@@ -323,10 +366,11 @@ Each invocation keeps its argv, PID, start and end times, actual exit, raw
 stdout and stderr, and an append-only registry entry written before any process
 starts. `summarize` reports integrity problems for unregistered directories,
 duplicate invocations, changed receipts or plans, missing or changed retained
-attachments, and unfinished executions. App receipts must have a successful
-independent bundle inventory check recorded at ingestion.
+attachments, missing process records, and unfinished executions. App receipts
+must have a successful independent bundle inventory check recorded at ingestion.
 With an integrity problem, no workflow is qualified. Pass every retest plan
-with an additional `--plan`.
+with an additional `--plan`. Workflow claims for the selected product build
+use evidence from matching product inventories.
 
 Case verdicts are `PASS`, `FAIL`, `BLOCKED`, `UNVERIFIED`, `UNCONFIRMED` and
 `NOT_RUN`. Workflow status is `QUALIFIED`, `QUALIFIED_CONSTRAINED`,
@@ -360,18 +404,18 @@ termination. If completed reads exceed published entries by at least two,
 an earlier read returned NO_MORE_MESSAGES and a subsequent read needed a
 MSG_WAITING notice. Reads are demand-driven and do not poll. This inference
 also applies to a passing C11 Cancel. A Watch `unassociated_response` with
-opcode `0x83` is direct product evidence. Exact bytes over RF come from an exact PONG or
-the development peer's exact payload match. A product listen proves channel,
-type and length.
+opcode `0x83` is direct product evidence. Exact bytes over RF come from an exact
+PONG, the development peer's exact payload match, or an independent `raw-rf`
+observation of the planned payload. A product listen reports channel, type and
+length.
 
 ## Evidence and privacy
 
 Keep the input, plans, authorization, receipts and evidence outside the
 checkout. They contain the endpoint and internal mappings. Summaries use the
-target alias and digests and refuse to include the host. Do not record
-credentials, channel keys, ordinary chat or unrelated payloads. Development
-peer secrets stay environment references. The tool passes the environment
-through and never reads them.
+public target alias and digests. Do not record credentials, channel keys,
+ordinary chat or unrelated payloads. Development peer secrets stay environment
+references. The tool passes the environment through and never reads them.
 
 ## Owned loopback check
 

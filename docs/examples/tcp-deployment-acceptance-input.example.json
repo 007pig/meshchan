@@ -13,6 +13,7 @@
     "host": "192.0.2.10",
     "port": 5050,
     "addressPolicy": "literal",
+    "resolvedAddress": null,
     "resolutionEvidence": null
   },
   "deployment": {

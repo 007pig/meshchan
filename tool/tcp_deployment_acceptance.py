@@ -97,6 +97,24 @@ def read_json(path, limit=MAX_INPUT_BYTES):
     return json.loads(data), data
 
 
+def _private_directory(value, name):
+    path = Path(value)
+    if not path.is_absolute():
+        raise AcceptanceError(f'{name} must be an absolute private directory outside the checkout.')
+    path = path.resolve()
+    if path.is_relative_to(ROOT):
+        raise AcceptanceError(f'{name} must be outside the checkout.')
+    return path
+
+
+def _evidence_root(plan, evidence):
+    root = _private_directory(evidence, 'Evidence')
+    planned = plan['context']['evidenceRoot']
+    if not isinstance(planned, str) or root != Path(planned):
+        raise AcceptanceError('Evidence directory differs from the one bound to this plan.')
+    return root
+
+
 # Target, route and option rules -------------------------------------------------
 
 _LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?')
@@ -183,6 +201,7 @@ def _int(value, low, high):
 # Input ----------------------------------------------------------------------------
 
 IDENTITY_FIELDS = ('openhopRepeater', 'core', 'companion', 'modemFirmware', 'effectiveConfiguration')
+_SOURCE_COMMIT = re.compile(r'[0-9a-f]{40}')
 NETWORK_FIELDS = ('listenerBinding', 'networkBoundary', 'accessControl', 'clientSlotPolicy')
 TOPOLOGY_FIELDS = ('virtualCompanion', 'bridgeSender', 'modem', 'fabricEgress', 'counterpartRadio', 'source')
 OBSERVATION_FIELDS = ('commandOrigin', 'replyDestination', 'enqueueWriteCompletion', 'remoteQuiescence', 'rfReceipt')
@@ -231,10 +250,10 @@ def load_input(data):
         value = run[key]
         if need(isinstance(value, str) and Path(value).is_absolute() and 'REPLACE' not in value,
                 f'run.{key}', 'absolute private directory outside the checkout'):
-            if Path(value).resolve().is_relative_to(ROOT):
-                raise AcceptanceError(f'run.{key} must be outside the checkout.')
+            run[key] = str(_private_directory(value, f'run.{key}'))
 
-    target = _require_keys(data['target'], 'target', ('alias', 'host', 'port', 'addressPolicy', 'resolutionEvidence'))
+    target = _require_keys(data['target'], 'target', ('alias', 'host', 'port', 'addressPolicy', 'resolutionEvidence'),
+                           optional=('resolvedAddress',))
     if not isinstance(target['alias'], str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', target['alias']):
         raise AcceptanceError('target.alias must be a short public label.')
     host = target['host']
@@ -249,6 +268,16 @@ def load_input(data):
         raise AcceptanceError('target.addressPolicy must be literal or single-address-verified.')
     if host is not None and target['addressPolicy'] == 'literal' and ip_literal(host) is None:
         raise AcceptanceError('A literal address policy requires an IP literal host.')
+    resolved = target.get('resolvedAddress')
+    if target['addressPolicy'] == 'single-address-verified':
+        if host is not None and ip_literal(host) is not None:
+            raise AcceptanceError('The single-address policy requires a DNS host name.')
+        if need(resolved is not None, 'target.resolvedAddress', 'the reviewed IP literal for the DNS target'):
+            if not isinstance(resolved, str) or ip_literal(resolved) is None or placeholder_target(resolved):
+                raise AcceptanceError('target.resolvedAddress must be a non-placeholder IP literal.')
+            target['resolvedAddress'] = str(ip_literal(resolved))
+    elif resolved is not None:
+        raise AcceptanceError('target.resolvedAddress applies only to a DNS target.')
 
     deployment = _require_keys(data['deployment'], 'deployment', IDENTITY_FIELDS)
     for key in IDENTITY_FIELDS:
@@ -372,7 +401,8 @@ def load_input(data):
         if product[key] is not None and not Path(product[key]).is_absolute():
             raise AcceptanceError(f'products.{key} must be absolute.')
     for key in ('cliSourceCommit', 'appSourceCommit'):
-        if product[key] is not None and not re.fullmatch(r'[0-9a-f]{40}', product[key]):
+        if product[key] is not None and (
+                not isinstance(product[key], str) or not _SOURCE_COMMIT.fullmatch(product[key])):
             raise AcceptanceError(f'products.{key} must be a full commit SHA.')
     need(product['cliBundle'] is not None and product['cliSourceCommit'] is not None,
          'products.cli', 'complete native CLI bundle and its source commit')
@@ -394,6 +424,8 @@ def load_input(data):
     # the deployment. Keep the original digest for plans with no measurement.
     deployment_facts['network'] = {**network, 'deferredSendSeconds': None}
     deployment_facts['target'] = {'alias': target['alias'], 'host': host, 'port': target['port']}
+    if resolved is not None:
+        deployment_facts['target']['resolvedAddress'] = target['resolvedAddress']
     context['deploymentDigest'] = sha256(canonical(deployment_facts))
     return context, missing, data
 
@@ -479,6 +511,26 @@ def product_identity(data):
         identity['app'] = {'bundle': products['app'], 'sourceCommit': products['appSourceCommit'],
                            'inventory': files, 'inventorySha256': sha256(canonical(files))}
     return identity
+
+
+def _case_products(case):
+    products = {'app'} if case['kind'] == 'app' else set()
+    for invocation in case.get('invocations') or []:
+        products.add({'meshctl': 'cli', 'openhop-peer': 'peer'}[invocation['tool']])
+    return products
+
+
+def _has_source_commit(product):
+    commit = product.get('sourceCommit')
+    return isinstance(commit, str) and _SOURCE_COMMIT.fullmatch(commit) is not None
+
+
+def _same_product(key, left, right):
+    a, b = left.get(key, {}), right.get(key, {})
+    if key == 'peer':
+        return bool(a.get('sources')) and a['sources'] == b.get('sources')
+    return (_has_source_commit(a) and a['sourceCommit'] == b.get('sourceCommit')
+            and bool(a.get('inventorySha256')) and a['inventorySha256'] == b.get('inventorySha256'))
 
 
 # Case catalog ---------------------------------------------------------------------
@@ -579,12 +631,13 @@ def case_requirements(entry, context, missing, identity):
     blocked = any_prefix('run.', 'target.', 'budgets.commandSeconds', 'budgets.initializationSeconds',
                          'budgets.startupDelayMilliseconds', 'coordination.watchdogMarginSeconds',
                          'interfaces', 'network.clientSlotPolicy')
-    if entry['kind'] == 'cli' and 'cli' not in identity:
+    if entry['kind'] == 'cli' and ('cli' not in identity or 'products.cli' in fields):
         blocked.append('products.cli')
     if entry['kind'] == 'app':
-        if 'app' not in identity:
+        if 'app' not in identity or 'products.app' in fields:
             blocked.append('products.app')
-        if base == 'A2-app-diagnostic' and 'cli' not in identity and context['counterpart']['role'] == 'usb-cli':
+        if (base == 'A2-app-diagnostic' and context['counterpart']['role'] == 'usb-cli'
+                and ('cli' not in identity or 'products.cli' in fields)):
             blocked.append('products.cli')
     if base not in ('C1-info', 'C2-watch', 'C12-fault', 'A1-app-check', 'A3-app-cancel', 'A4-app-quit'):
         blocked += any_prefix('budgets.taskSeconds', 'budgets.maxEntries')
@@ -704,6 +757,10 @@ def _session_options(b):
             f"--startup-delay={b['startupDelayMilliseconds']}"]
 
 
+def _connection_host(target):
+    return target.get('resolvedAddress') or target['host']
+
+
 def build_invocations(case, recipe, context, identity, peer_dir, write=True):
     """Build argv from a recipe. With write=False, compare retained peer configs instead."""
     b, t = context['budgets'], context['target']
@@ -711,7 +768,7 @@ def build_invocations(case, recipe, context, identity, peer_dir, write=True):
     executable = None
     if 'cli' in identity:
         executable = str(Path(identity['cli']['bundle']) / 'bin/meshctl')
-    tcp = [f"--tcp-host={t['host']}", f"--tcp-port={t['port']}"]
+    tcp = [f"--tcp-host={_connection_host(t)}", f"--tcp-port={t['port']}"]
     data_root = Path(context['dataRoot'])
     invocations = []
     product_op, counterpart_op = recipe['productOperation'], recipe['counterpartOperation']
@@ -866,11 +923,7 @@ def _peer_arguments(invocation):
 def prepare(input_path, output):
     data, raw = read_json(input_path)
     context, missing, data = load_input(data)
-    output = Path(output)
-    if not output.is_absolute():
-        raise AcceptanceError('Use an absolute output path.')
-    if output.resolve().is_relative_to(ROOT):
-        raise AcceptanceError('Plans contain the private endpoint; write them outside the checkout.')
+    output = _private_directory(output, 'Plan output')
     identity = product_identity(data)
     for key, label in (('cli', 'products.cli'), ('app', 'products.app')):
         if key not in identity and not any(m['field'] == label for m in missing):
@@ -949,6 +1002,9 @@ def validate_plan(plan, only=None):
             if sum(i['sendLimit'] for i in rebuilt) + case.get('appSendLimit', 0) != case['sendLimit']:
                 raise AcceptanceError(f"{case['id']} declared send limit differs from its argv.")
             _check_content(case)
+        if case['ready'] and any(not _has_source_commit(plan['products'].get(key, {}))
+                                 for key in _case_products(case) - {'peer'}):
+            raise AcceptanceError(f"{case['id']} needs a source commit for each product.")
         total += case.get('sendLimit') or 0
         report[case['id']] = {'kind': case['kind'], 'ready': case['ready'], 'missing': case['missing'],
                               'sendLimit': case.get('sendLimit'), 'inboxLimit': case.get('inboxLimit'),
@@ -991,7 +1047,7 @@ def retest(plan_path, case_id, output, reason):
         raise AcceptanceError('Only a ready CLI or App case can be retested.')
     if not isinstance(reason, str) or not reason.strip():
         raise AcceptanceError('A retest needs a reviewable reason.')
-    output = Path(output)
+    output = _private_directory(output, 'Retest output')
     output.mkdir(parents=True, exist_ok=False)
     revision = 2
     match = re.search(r'\.r([0-9]+)-[0-9a-f]{4}$', case['id'])
@@ -1081,9 +1137,9 @@ def _invocation_id():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(4)
 
 
-def start_gate(case, state, now):
+def start_gate(case, state, now, plan=None):
     """Return the start boundary for a case about to execute, or raise."""
-    boundary, reasons = gate(case, now, state)
+    boundary, reasons = gate(case, now, state, plan=plan)
     if reasons:
         raise AcceptanceError('; '.join(reasons))
     return boundary
@@ -1093,7 +1149,11 @@ def _ended_by(value, started):
     return value is not None and parse_utc(value, 'endedUtc') <= started
 
 
-def gate(case, started, state, *, invocation=None):
+def _ownership_contaminated(verdict):
+    return verdict['verdict'] == 'UNCONFIRMED' and verdict['claims'].get('ownershipContamination') is True
+
+
+def gate(case, started, state, *, invocation=None, plan=None):
     """Evaluate every start precondition of a case at time `started`.
 
     Returns (boundary, reasons). The same rule applies before execution, to App
@@ -1102,8 +1162,11 @@ def gate(case, started, state, *, invocation=None):
     reasons = []
     verdicts = state['verdicts']
     for dependency in case['dependsOn']:
+        product = {'C1-info': 'cli', 'A1-app-check': 'app'}.get(dependency)
         if not any(v['base'] == dependency and v['verdict'] == 'PASS' and _ended_by(v.get('endedUtc'), started)
-                   for v in verdicts.values()):
+                   and (not product or plan is None or _same_product(
+                       product, plan['products'], state['plans'][key.split(':', 1)[0]]['products']))
+                   for key, v in verdicts.items()):
             reasons.append(f'Dependency {dependency} has no PASS verdict that ended before this case started.')
     if not case['touchesCompanion']:
         return 'not-required', reasons
@@ -1127,9 +1190,12 @@ def gate(case, started, state, *, invocation=None):
                 and parse_utc(previous['endedUtc'], 'endedUtc')
                 <= parse_utc(body['remoteQuiescence']['observedUtc'], 'observedUtc') <= started):
             return 'quiescence-receipt', reasons
-    sequential = any(v['base'] == 'O3-check-then-diagnostic' and v['verdict'] == 'PASS'
-                     and _ended_by(v.get('endedUtc'), started) for v in verdicts.values())
-    if sequential and previous['settled'] and previous['unresolvedRemoteWork'] is False:
+    sequential_evidence = [v for v in verdicts.values() if v['base'] == 'O3-check-then-diagnostic'
+                           and _ended_by(v.get('endedUtc'), started)]
+    sequential = (any(v['verdict'] == 'PASS' for v in sequential_evidence)
+                  and not any(_ownership_contaminated(v) for v in sequential_evidence))
+    if (sequential and _ended_by(previous['endedUtc'], started) and previous['settled']
+            and previous['unresolvedRemoteWork'] is False):
         return 'qualified-sequential', reasons
     reasons.append(f"{previous['caseId']} left remote disposition unestablished; ingest an independent "
                    f"quiescence receipt for {case['id']} observed between that work and this start, "
@@ -1344,9 +1410,7 @@ def execute(plan_path, case_id, evidence, authorization_path, role=None):
             raise AcceptanceError('App cases run in the GUI; only their counterpart runs here.')
     elif case['kind'] != 'cli':
         raise AcceptanceError('Receipt cases are ingested, not executed.')
-    root = Path(evidence)
-    if not root.is_absolute() or root.resolve().is_relative_to(ROOT):
-        raise AcceptanceError('Evidence must be an absolute private directory outside the checkout.')
+    root = _evidence_root(plan, evidence)
     # Hold the lock through settlement, so every executor sees the previous
     # reservation or result before it checks authorization or starts a child.
     with _lock_evidence(root):
@@ -1364,7 +1428,7 @@ def _execute_case(plan_path, plan, plan_sha, case, root, authorization_path):
     if state['problems']:
         raise AcceptanceError('Reconcile evidence integrity first: ' + '; '.join(state['problems']))
     # An App counterpart runs just before the GUI attempt, which then touches the Companion.
-    boundary = start_gate(case, state, now)
+    boundary = start_gate(case, state, now, plan)
     used = sum(item['sendUpperBound'] for item in state['invocations'] if item['planSha256'] == plan_sha)
     if used + case['sendLimit'] > auth['maxApplicationSends']:
         raise AcceptanceError('The authorized send ceiling cannot cover this case.')
@@ -1381,10 +1445,14 @@ def _execute_case(plan_path, plan, plan_sha, case, root, authorization_path):
         approved_faults = [f for f in plan['context']['faults'] if f['boundary'] in auth['faults']]
         if not approved_faults:
             raise AcceptanceError('The authorization lists no fault boundary from this plan.')
-    if plan['context']['target']['addressPolicy'] == 'single-address-verified' and not any(
-            e['event'] == 'resolved' and e['planSha256'] == plan_sha and e['singleAddress'] is True
-            and e['executionHost'] == socket.gethostname() for e in registry):
-        raise AcceptanceError('Resolve the name to a single address from this host first.')
+    target = plan['context']['target']
+    if target['addressPolicy'] == 'single-address-verified':
+        address = target.get('resolvedAddress')
+        machine = socket.gethostname()
+        latest = next((e for e in reversed(registry) if e['event'] == 'resolved'
+                       and e['planSha256'] == plan_sha and e['executionHost'] == machine), None)
+        if not address or latest is None or latest.get('address') != address or latest['singleAddress'] is not True:
+            raise AcceptanceError('Resolve the name to the reviewed single address from this host first.')
     _verify_products(plan, case)
     for invocation in case['invocations']:
         for argument in invocation['argv']:
@@ -1454,16 +1522,22 @@ def resolve(plan_path, evidence):
     target = plan['context']['target']
     if target['addressPolicy'] != 'single-address-verified' or target['host'] is None:
         raise AcceptanceError('Only a DNS target with the single-address policy needs this preflight.')
-    root = Path(evidence)
+    root = _evidence_root(plan, evidence)
+    address = target.get('resolvedAddress')
+    if not address:
+        raise AcceptanceError('The DNS plan needs a reviewed resolvedAddress.')
     # Name resolution only: no connection is attempted.
     infos = socket.getaddrinfo(target['host'], target['port'], type=socket.SOCK_STREAM)
-    addresses = sorted({info[4][0] for info in infos})
+    addresses = sorted({str(ipaddress.ip_address(info[4][0])) for info in infos})
     entry = {'event': 'resolved', 'planSha256': plan_sha, 'utc': utc(), 'executionHost': socket.gethostname(),
-             'addressCount': len(addresses), 'singleAddress': len(addresses) == 1}
+             'addressCount': len(addresses), 'singleAddress': len(addresses) == 1,
+             'address': address if addresses == [address] else None}
     with _lock_evidence(root):
         (root / f"resolve-{entry['utc'].replace(':', '')}.json").write_text(
             json.dumps({**entry, 'addresses': addresses}, indent=2) + '\n')
         append_registry(root, entry)
+    if entry['address'] is None:
+        raise AcceptanceError('DNS did not resolve solely to the reviewed address.')
     return entry
 
 
@@ -1494,7 +1568,15 @@ def _leaks(value, host):
         return bool(_ENDPOINT_KEYS & set(value)) or any(_leaks(v, host) for v in value.values())
     if isinstance(value, list):
         return any(_leaks(v, host) for v in value)
-    return isinstance(value, str) and host in value
+    return isinstance(value, str) and _mentions_host(value, host)
+
+
+def _mentions_host(text, host):
+    if ip_literal(host) is not None:
+        return host in text
+    name = re.escape(host.rstrip('.'))
+    return re.search(rf'(?<![A-Za-z0-9_.-]){name}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])',
+                     text, re.IGNORECASE) is not None
 
 
 def _send_facts(result, key='send'):
@@ -1541,7 +1623,8 @@ def _failure_unresolved(failure):
 
 def invocation_facts(record, context):
     """Interpret one invocation against the current product output contracts."""
-    host = context['target']['host']
+    target = context['target']
+    hosts = (host for host in (target['host'], target.get('resolvedAddress')) if host)
     operation = record['operation']
     facts = {'label': record['label'], 'role': record['role'], 'operation': operation,
              'exit': record.get('actualExit'), 'expectedExit': record['expectedExit'], 'problems': [],
@@ -1570,10 +1653,11 @@ def invocation_facts(record, context):
         _history_facts(facts, records, stderr)
     else:
         _datagram_facts(facts, records, record.get('recorded', False))
-    if record['tool'] == 'meshctl' and host:
+    if record['tool'] == 'meshctl':
         visible = [r for r in records if not (operation in ('info', 'watch') and
                                               (r.get('command') == 'info' or r.get('event') == 'ready'))]
-        if _leaks(visible, host) or (record['role'] == 'product' and host in stderr):
+        if any(_leaks(visible, host) or (record['role'] == 'product' and _mentions_host(stderr, host))
+               for host in hosts):
             facts['problems'].append('endpoint appears outside the permitted Info/Watch ready projection')
     return facts
 
@@ -1600,7 +1684,7 @@ def _info_facts(facts, records, stdout, stderr, context):
             facts['problems'].append('Info success needs one JSON object')
             return
         info = records[0]
-        expected = {'kind': 'tcp', 'host': context['target']['host'], 'port': context['target']['port']}
+        expected = {'kind': 'tcp', 'host': _connection_host(context['target']), 'port': context['target']['port']}
         if (info.get('schemaVersion') != 1 or info.get('command') != 'info' or 'port' in info
                 or info.get('connection') != expected or info.get('initializationCompleted') is not True
                 or info.get('sessionClosed') is not True or info.get('appTargetVersion') != 3
@@ -1637,7 +1721,7 @@ def _watch_facts(facts, records, stderr, context):
     if len(ready) > 1:
         facts['problems'].append('Watch printed more than one ready record')
     if ready:
-        expected = {'kind': 'tcp', 'host': context['target']['host'], 'port': context['target']['port']}
+        expected = {'kind': 'tcp', 'host': _connection_host(context['target']), 'port': context['target']['port']}
         if ready[0].get('connection') != expected or ready[0].get('sessionClosed') is not False:
             facts['problems'].append('Watch ready does not match the TCP projection')
     failures = [r for r in records if r.get('event') == 'failure']
@@ -1828,8 +1912,8 @@ def evaluate_cli_case(case, facts_by_label, context):
         accepted = _clean(p) and _accepted(_send_facts(p['final'].get('result')))
         received = _clean(x) and _datagram_received(x, context, 'counterpart', content_bytes)
         ok = accepted and received
-        claims = {'0x3E+OK': accepted, 'rfForward': received,
-                  'exactBytes': x['tool_exact'] if received and 'tool_exact' in x else False}
+        exact = received and x.get('tool_exact') is True
+        claims = {'0x3E+OK': accepted, 'rfForward': bool(exact), 'exactBytes': bool(exact)}
     elif base == 'C4-send-err':
         failure = (p['final'] or {}).get('failure') or {}
         session = failure.get('session') or {}
@@ -1844,7 +1928,7 @@ def evaluate_cli_case(case, facts_by_label, context):
         accepted = _clean(x) and _accepted(_send_facts((x['final'] or {}).get('result')))
         received = _clean(p) and _datagram_received(p, context, 'product', content_bytes)
         ok = accepted and received
-        claims = {'0x1B': received, 'rfReturn': ok}
+        claims = {'0x1B': received, 'rfReturn': False, 'exactBytes': False}
     elif base in ('C6-ping', 'C8-ping-boundary', 'C9-ping-recorded'):
         ok = evaluate_ping(p) and _clean(x) and _responder(x, 1)
         claims = {'exactPingPong': ok, 'rfForward': ok, 'rfReturn': ok, 'contentBytes': content_bytes,
@@ -1916,8 +2000,10 @@ def _persisted(product, facts_by_label, context):
 RECEIPT_COMMON = ('format', 'formatVersion', 'kind', 'caseId', 'planSha256', 'deploymentDigest',
                   'startedUtc', 'endedUtc', 'touchesCompanion', 'unresolvedRemoteWork', 'attribution',
                   'evidenceFiles', 'body')
-RECEIPT_KINDS = {'metadata', 'exclusive-start', 'quiescence', 'ownership', 'app', 'fault', 'response-budget'}
-CASE_OBSERVATION_RECEIPTS = {'C10-response-timeout': 'response-budget', 'C12-fault': 'fault'}
+RECEIPT_KINDS = {'metadata', 'exclusive-start', 'quiescence', 'ownership', 'app', 'fault', 'response-budget', 'raw-rf'}
+CASE_OBSERVATION_RECEIPTS = {'C3-send': 'raw-rf', 'C5-listen': 'raw-rf',
+                             'C10-response-timeout': 'response-budget', 'C12-fault': 'fault'}
+OBSERVATION_CLAIMS = {'fault': 'faultReceipt', 'response-budget': 'responseBudgetReceipt', 'raw-rf': 'rawRfReceipt'}
 
 
 def validate_receipt(receipt):
@@ -1980,6 +2066,12 @@ def _validate_body(kind, body):
     elif kind == 'fault':
         _shape(body.get('boundary'), 'boundary', str)
         parse_utc(body.get('actionUtc'), 'actionUtc')
+    elif kind == 'raw-rf':
+        digest = body.get('payloadSha256')
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise AcceptanceError('A raw RF receipt needs the observed payload SHA-256.')
+        parse_utc(body.get('transmittedUtc'), 'transmittedUtc')
+        parse_utc(body.get('receivedUtc'), 'receivedUtc')
     elif kind == 'response-budget':
         if 'firstTransmissionUtc' in body:
             if {'deferredUtc', 'deferredMicroseconds'} & body.keys():
@@ -1993,6 +2085,7 @@ def _validate_body(kind, body):
 
 def ingest(plan_path, case_id, evidence, receipt_path):
     plan, plan_sha = load_plan(plan_path)
+    root = _evidence_root(plan, evidence)
     case = next((c for c in plan['cases'] if c['id'] == case_id), None)
     receipt, raw = read_json(receipt_path)
     validate_receipt(receipt)
@@ -2017,7 +2110,6 @@ def ingest(plan_path, case_id, evidence, receipt_path):
         if sha256(data) != item['sha256']:
             raise AcceptanceError(f'{source} differs from its recorded hash.')
         attachments.append((_attachment_name(item), data))
-    root = Path(evidence)
     with _lock_evidence(root):
         registry = read_registry(root)
         if any(e['event'] == 'ingested' and e['planSha256'] == plan_sha and e['caseId'] == case_id
@@ -2081,6 +2173,35 @@ def _independent(receipt):
     return source in INDEPENDENT_SOURCES and bool(receipt['attribution']['method'])
 
 
+def _process_window(path):
+    try:
+        meta, _ = read_json(path)
+        if not isinstance(meta, dict) or meta.get('notStarted'):
+            return None
+        return (parse_utc(meta.get('startedUtc'), 'startedUtc'), parse_utc(meta.get('endedUtc'), 'endedUtc'))
+    except (OSError, ValueError):
+        return None
+
+
+def _raw_rf_matches(receipt, case, plan, folder):
+    if receipt['attribution']['source'] != plan['context']['observation']['rfReceipt']:
+        return False
+    body = receipt['body']
+    if body['payloadSha256'] != sha256(bytes.fromhex(case['recipe']['content']['hex'])):
+        return False
+    sent = parse_utc(body['transmittedUtc'], 'transmittedUtc')
+    received = parse_utc(body['receivedUtc'], 'receivedUtc')
+    if not parse_utc(receipt['startedUtc'], 'startedUtc') <= sent <= received <= parse_utc(
+            receipt['endedUtc'], 'endedUtc'):
+        return False
+    for operation, when in (('send', sent), ('listen', received)):
+        invocation = next(i for i in case['invocations'] if i['operation'] == operation)
+        window = _process_window(folder / f"{invocation['label']}.process.json")
+        if window is None or not window[0] <= when <= window[1]:
+            return False
+    return True
+
+
 def _case_observation_matches(receipt, case, plan, entry, run, root):
     if (not case or not run or not entry or not _independent(receipt)
             or receipt['deploymentDigest'] != plan['context']['deploymentDigest']
@@ -2089,16 +2210,17 @@ def _case_observation_matches(receipt, case, plan, entry, run, root):
     body, kind = receipt['body'], receipt['kind']
     if CASE_OBSERVATION_RECEIPTS.get(case['base']) != kind:
         return False
+    folder = root / case['id'] / entry['invocationId']
+    if kind == 'raw-rf':
+        return _raw_rf_matches(receipt, case, plan, folder)
     observed_key = 'actionUtc' if kind == 'fault' else (
         'firstTransmissionUtc' if 'firstTransmissionUtc' in body else 'deferredUtc')
     observed = parse_utc(body[observed_key], observed_key)
-    folder = root / case['id'] / entry['invocationId']
-    product = folder / 'P.process.json'
-    ended = json.loads(product.read_text()).get('endedUtc') if product.exists() else None
-    if (not ended or not parse_utc(receipt['startedUtc'], 'startedUtc') <= observed
+    window = _process_window(folder / 'P.process.json')
+    if (window is None or not parse_utc(receipt['startedUtc'], 'startedUtc') <= observed
             <= parse_utc(receipt['endedUtc'], 'endedUtc')):
         return False
-    product_end = parse_utc(ended, 'endedUtc')
+    _, product_end = window
     source = receipt['attribution']['source']
     if observed_key == 'firstTransmissionUtc':
         return (source == plan['context']['observation']['rfReceipt'] and run.get('endedUtc')
@@ -2201,44 +2323,52 @@ def evaluate_ownership(scenario, receipt):
     # even when the product Session type-matched it as its own result.
     for event in events:
         if event['phase'] in ('written', 'consumed') and event.get('destination') not in (None, event['owner']):
-            return 'UNCONFIRMED', [f"{event['owner']} work reached {event['destination']}"], {}
+            return 'UNCONFIRMED', [f"{event['owner']} work reached {event['destination']}"], {
+                'ownershipContamination': True}
     for position, event in enumerate(events):
         if event['phase'] == 'enqueued' and event.get('destination') not in (None, event['owner']):
             later = events[position + 1:]
             if not any(e['phase'] == 'discarded' and e['owner'] == event['owner'] for e in later):
-                return 'UNCONFIRMED', [f"{event['owner']} reply queued for {event['destination']}"], {}
-
-    def disposed(owner):
-        return (index('written', owner, destination=owner) is not None or index('discarded', owner) is not None)
+                return 'UNCONFIRMED', [f"{event['owner']} reply queued for {event['destination']}"], {
+                    'ownershipContamination': True}
 
     def before(first, second):
         return first is not None and second is not None and first < second
+
+    def disposed_after(owner, after, before_index=None):
+        return after is not None and any(
+            event['owner'] == owner
+            and (event['phase'] == 'discarded'
+                 or (event['phase'] == 'written' and event.get('destination') == owner))
+            for event in events[after + 1:before_index])
+
     a_dispatch = index('dispatched', 'A')
     b_accept = index('accepted', 'B')
     b_own = index('written', 'B', destination='B')
     quiet = index('remoteQuiescent', 'A')
     blocked, granted = index('admissionBlocked', 'B'), index('admissionGranted', 'B')
     admission = (mode == 'admission-boundary' and before(a_dispatch, blocked) and before(blocked, quiet)
-                 and before(quiet, granted) and disposed('A') and b_own is not None and before(granted, b_own))
+                 and before(quiet, granted) and disposed_after('A', blocked, quiet) and before(granted, b_own))
     complete = False
     if scenario == 1:
         a_generated = index('generated', 'A')
         complete = admission or (mode == 'reply-binding' and before(a_dispatch, b_accept)
-                                 and before(b_accept, a_generated) and disposed('A') and b_own is not None)
+                                 and before(b_accept, a_generated) and disposed_after('A', a_generated)
+                                 and before(b_accept, b_own))
     elif scenario == 2:
         a_enqueued = index('enqueued', 'A')
-        complete = admission or (mode == 'reply-binding' and before(a_enqueued, b_accept)
-                                 and disposed('A') and b_own is not None)
+        complete = (admission and before(a_dispatch, a_enqueued) and before(a_enqueued, blocked)) or (
+            mode == 'reply-binding' and before(a_enqueued, b_accept) and disposed_after('A', b_accept)
+            and before(b_accept, b_own))
     elif scenario == 3:
-        complete = (disposed('A') and before(index('localRelease', 'A'), b_accept) and before(quiet, b_accept)
-                    and b_own is not None)
+        complete = (disposed_after('A', a_dispatch, quiet) and before(index('localRelease', 'A'), b_accept)
+                    and before(quiet, b_accept) and before(b_accept, b_own))
     elif scenario == 4:
         release = index('localRelease', 'A')
-        a_late = min([p for p in (index('written', 'A', destination='A'), index('discarded', 'A')) if p is not None],
-                     default=None)
-        complete = before(a_dispatch, release) and (admission or (
-            mode == 'reply-binding' and before(release, b_accept) and before(b_accept, a_late)
-            and b_own is not None))
+        complete = before(a_dispatch, release) and (
+            (admission and before(release, quiet) and disposed_after('A', release, quiet)) or
+            (mode == 'reply-binding' and before(release, b_accept) and disposed_after('A', b_accept)
+             and before(b_accept, b_own)))
     elif scenario == 5:
         excluded = index('excluded', 'other')
         b_dispatch, other = index('dispatched', 'B'), index('dispatched', 'other')
@@ -2291,16 +2421,23 @@ def evaluate_app(case, receipt, plan, verdict_of):
     reasons = []
     if _get(body, 'app.inventorySha256') != app.get('inventorySha256') or _get(body, 'app.codesignVerified') is not True:
         reasons.append('App bytes or signature do not match the planned signed Release App')
+    if not _has_source_commit(app):
+        reasons.append('The App source commit was not recorded.')
     if _get(body, 'app.developmentTransport') is not False or _get(body, 'app.fakeProbe') is not False:
         reasons.append('the App must use its production runtime, worker and factory')
-    if _get(body, 'targetAlias') != plan['context']['target']['alias']:
+    target = plan['context']['target']
+    if _get(body, 'targetAlias') != target['alias']:
         reasons.append('the App attempt is not mapped to the planned endpoint alias')
+    if target['addressPolicy'] == 'single-address-verified' and (
+            not target.get('resolvedAddress') or body.get('targetAddress') != target['resolvedAddress']):
+        reasons.append('the App attempt lacks the reviewed DNS target address')
     if not APP_REQUIRED[case['base']](body):
         reasons.append('App receipt lacks the required observations')
     claims = {}
     if case['base'] == 'A2-app-diagnostic':
         counterpart = verdict_of(case_id=case['id'], counterpart=True)
-        if counterpart is None or counterpart.get('counterpartResponded') is not True:
+        if (counterpart is None or counterpart.get('verdict') != 'PASS'
+                or counterpart.get('counterpartResponded') is not True):
             reasons.append('the counterpart responder evidence is missing or failed')
         elif not (counterpart.get('startedUtc') and counterpart.get('endedUtc')
                   and parse_utc(counterpart['startedUtc'], 'startedUtc') <= parse_utc(receipt['endedUtc'], 'endedUtc')
@@ -2413,26 +2550,45 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             continue
         facts_by_label, times = {}, []
         for invocation in case['invocations']:
-            meta_path = folder / f"{invocation['label']}.process.json"
-            if not meta_path.exists():
+            label, role = invocation['label'], invocation['role']
+            meta_path = folder / f'{label}.process.json'
+            try:
+                meta, _ = read_json(meta_path)
+                if not isinstance(meta, dict) or not meta.get('argv'):
+                    raise AcceptanceError('invalid process record')
+                not_started = meta.get('notStarted')
+                if not_started is not None:
+                    if not isinstance(not_started, str) or not not_started or meta.get('startedUtc') is not None:
+                        raise AcceptanceError('invalid not-started process record')
+                else:
+                    start_time = parse_utc(meta.get('startedUtc'), 'startedUtc')
+                    if complete and parse_utc(meta.get('endedUtc'), 'endedUtc') < start_time:
+                        raise AcceptanceError('process end precedes start')
+            except (OSError, ValueError):
+                problems.append(f'{case_id} {label} process record is missing or malformed')
+                invocations.append({'planSha256': sha, 'caseId': case_id, 'label': label, 'role': role,
+                                    'sendKnown': None, 'sendUpperBound': invocation['sendLimit'],
+                                    'inboxLimit': invocation['inboxLimit']})
+                if role == 'product' and case['touchesCompanion']:
+                    timeline.append({'caseId': case_id, 'identity': identity, 'startedUtc': entry['utc'],
+                                     'endedUtc': None, 'settled': False, 'unresolvedRemoteWork': None})
                 continue
-            meta = json.loads(meta_path.read_text())
             if meta.get('argv') != invocation['argv']:
-                problems.append(f"{case_id} {invocation['label']} argv differs from its plan")
+                problems.append(f'{case_id} {label} argv differs from its plan')
             record = {**invocation, **{k: meta.get(k) for k in ('actualExit', 'forcedTermination', 'notStarted',
                                                                  'startedUtc', 'endedUtc')}}
             for stream in ('stdout', 'stderr'):
-                path = folder / f"{invocation['label']}.{stream}.txt"
+                path = folder / f'{label}.{stream}.txt'
                 record[stream] = path.read_text(errors='replace') if path.exists() else ''
             facts = invocation_facts(record, plan['context'])
-            facts_by_label[invocation['label']] = facts
+            facts_by_label[label] = facts
             upper = facts['sends'] if facts['sends'] is not None else invocation['sendLimit']
-            invocations.append({'planSha256': sha, 'caseId': case_id, 'label': invocation['label'],
-                                'role': invocation['role'], 'sendKnown': facts['sends'], 'sendUpperBound': upper,
+            invocations.append({'planSha256': sha, 'caseId': case_id, 'label': label,
+                                'role': role, 'sendKnown': facts['sends'], 'sendUpperBound': upper,
                                 'inboxLimit': invocation['inboxLimit']})
             if not facts['notStarted']:
-                times.append((meta.get('startedUtc'), meta.get('endedUtc'), invocation['role']))
-            if invocation['role'] == 'product' and case['touchesCompanion'] and not facts['notStarted']:
+                times.append((meta.get('startedUtc'), meta.get('endedUtc'), role))
+            if role == 'product' and case['touchesCompanion'] and not facts['notStarted']:
                 timeline.append({'caseId': case_id, 'identity': identity, 'startedUtc': meta.get('startedUtc'),
                                  'endedUtc': meta.get('endedUtc'),
                                  'settled': facts['exit'] is not None and not facts['forced']
@@ -2461,6 +2617,9 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             claims = {'counterpartResponded': responded}
         else:
             verdict, reasons, claims = evaluate_cli_case(case, facts_by_label, plan['context'])
+        if verdict == 'PASS' and any(not _has_source_commit(plan['products'].get(k, {}))
+                                     for k in _case_products(case) - {'peer'}):
+            verdict, reasons = 'FAIL', reasons + ['a product source commit is missing']
         if notes is None:
             if verdict == 'PASS':
                 verdict, reasons = 'BLOCKED', reasons + ['execution notes are missing']
@@ -2480,10 +2639,14 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
         if not counterpart_only:
             cli_cases[key] = (case, identity)
 
-    def verdict_of(case_id=None, base=None, counterpart=False):
-        found = [v for v in verdicts.values() if bool(v.get('counterpart')) == counterpart
-                 and (case_id is None or v['caseId'] == case_id)
-                 and (base is None or v['base'].split('#')[0] == base)]
+    def app_verdict_of(plan_sha, case_id=None, base=None, counterpart=False):
+        if counterpart:
+            found = [verdicts.get(f'{plan_sha}:{case_id}#counterpart')]
+            found = [v for v in found if v is not None]
+        else:
+            found = [v for key, v in verdicts.items() if not v.get('counterpart') and v['base'] == base
+                     and _same_product('app', plans[plan_sha]['products'],
+                                       plans[key.split(':', 1)[0]]['products'])]
         if not found:
             return None
         best = next((v for v in reversed(found) if v['verdict'] == 'PASS'), found[-1])
@@ -2491,7 +2654,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 'endedUtc': best.get('endedUtc')}
 
     scoped_receipts = [r for r in receipts if r['planSha256'] in scoped]
-    state = {'verdicts': verdicts, 'receipts': scoped_receipts, 'timeline': timeline}
+    state = {'verdicts': verdicts, 'receipts': scoped_receipts, 'timeline': timeline, 'plans': plans}
     for item in sorted(scoped_receipts, key=lambda r: parse_utc(r['receipt']['startedUtc'], 'startedUtc')):
         plan = plans[item['planSha256']]
         receipt = item['receipt']
@@ -2503,10 +2666,10 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 receipt, case, plan, started.get(key), current, root)
             item['verdict'] = 'PASS' if ok else 'UNVERIFIED'
             if current is not None:
-                claim = 'faultReceipt' if receipt['kind'] == 'fault' else 'responseBudgetReceipt'
-                current['claims'][claim] = ok
+                current['claims'][OBSERVATION_CLAIMS[receipt['kind']]] = ok
             continue
-        verdict, reasons, claims = evaluate_receipt(case or {'base': 'quiescence'}, receipt, plan, verdict_of)
+        verdict, reasons, claims = evaluate_receipt(
+            case or {'base': 'quiescence'}, receipt, plan, lambda **lookup: app_verdict_of(item['planSha256'], **lookup))
         if not item['attachmentsVerified']:
             verdict, reasons = 'UNVERIFIED', reasons + ['retained receipt attachments are incomplete or changed']
         touches = bool(case and case['touchesCompanion'])
@@ -2526,7 +2689,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                                 'role': 'app', 'sendKnown': known, 'sendUpperBound': limit if known is None else known,
                                 'inboxLimit': 0})
             # App runs are operator driven; apply the executor's start gate afterward.
-            boundary, gate_reasons = gate(case, parse_utc(receipt['startedUtc'], 'startedUtc'), state)
+            boundary, gate_reasons = gate(case, parse_utc(receipt['startedUtc'], 'startedUtc'), state, plan=plan)
             claims['startBoundary'] = boundary
             if gate_reasons and verdict == 'PASS':
                 verdict, reasons = 'UNCONFIRMED', reasons + gate_reasons
@@ -2540,13 +2703,6 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                              'startedUtc': receipt['startedUtc'],
                              'endedUtc': receipt['endedUtc'], 'settled': receipt['unresolvedRemoteWork'] is False,
                              'unresolvedRemoteWork': receipt['unresolvedRemoteWork']})
-    for value in verdicts.values():
-        if value['verdict'] != 'PASS':
-            continue
-        if value['base'] == 'C12-fault' and value['claims'].get('faultReceipt') is not True:
-            value.update(verdict='UNVERIFIED', reasons=value['reasons'] + ['no matching independent fault receipt'])
-        if value['base'] == 'C10-response-timeout' and value['claims'].get('responseBudgetReceipt') is not True:
-            value.update(verdict='UNVERIFIED', reasons=value['reasons'] + ['no matching independent send deferral receipt'])
     # Re-check every CLI PASS against the complete timeline, including work
     # ingested after the case ran.
     for key, (case, identity) in cli_cases.items():
@@ -2556,10 +2712,24 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
         if not value.get('startedUtc'):
             value.update(verdict='BLOCKED', reasons=value['reasons'] + ['no product start time'])
             continue
-        boundary, gate_reasons = gate(case, parse_utc(value['startedUtc'], 'startedUtc'), state, invocation=identity)
+        boundary, gate_reasons = gate(case, parse_utc(value['startedUtc'], 'startedUtc'), state,
+                                      invocation=identity, plan=plans[identity[0]])
         value['startBoundary'] = boundary
         if gate_reasons:
             value.update(verdict='UNCONFIRMED', reasons=value['reasons'] + gate_reasons)
+            continue
+        base, claims = value['base'], value['claims']
+        if base == 'C12-fault' and claims.get('faultReceipt') is not True:
+            value.update(verdict='UNVERIFIED', reasons=['no matching independent fault receipt'])
+        if base == 'C10-response-timeout' and claims.get('responseBudgetReceipt') is not True:
+            value.update(verdict='UNVERIFIED', reasons=['no matching independent send deferral receipt'])
+        if base in ('C3-send', 'C5-listen') and claims.get('exactBytes') is not True:
+            if claims.get('rawRfReceipt') is True:
+                direction = 'rfForward' if base == 'C3-send' else 'rfReturn'
+                claims.update({direction: True, 'exactBytes': True})
+            else:
+                claims.update(rawRfReceipt=False)
+                value.update(verdict='UNVERIFIED', reasons=['no matching independent raw RF receipt'])
     timeline.sort(key=lambda t: parse_utc(t['startedUtc'], 'startedUtc'))
     return {'problems': problems, 'verdicts': verdicts, 'invocations': invocations, 'timeline': timeline,
             'receipts': scoped_receipts, 'plans': plans, 'digest': digest}
@@ -2583,27 +2753,38 @@ def summarize(root, plan_paths):
     extra = [load_plan(path) for path in plan_paths]
     state = evaluate_evidence(root, extra_plans=extra)
     primary = extra[0][0]
+    product_requirements = {f"{sha}:{case['id']}": _case_products(case)
+                            for sha, plan in state['plans'].items() for case in plan['cases']}
+    matching = set()
     by_base = {}
-    for value in state['verdicts'].values():
+    for key, value in state['verdicts'].items():
+        if value.get('counterpart'):
+            continue
+        products = state['plans'][key.split(':', 1)[0]]['products']
+        if any(not _same_product(kind, products, primary['products'])
+               for kind in product_requirements.get(key, ())):
+            continue
+        matching.add(key)
         by_base.setdefault(value['base'], []).append(value)
 
     def passed(base):
         return any(v['verdict'] == 'PASS' for v in by_base.get(base, []))
 
-    def claim(base, name):
-        return any(v['verdict'] == 'PASS' and v['claims'].get(name) for v in by_base.get(base, []))
+    def claim(base, name, *, local=False):
+        return any(v['claims'].get(name) and (
+            v['verdict'] == 'PASS'
+            or (local and v['verdict'] == 'UNVERIFIED' and v['claims'].get('rawRfReceipt') is False))
+                   for v in by_base.get(base, []))
     # A case ID can appear in several plans (revisions and retests). Evidence
     # always wins over a placeholder, and every evaluated attempt is kept.
     cases, placeholders = {}, {}
     for plan, sha in extra:
         for case in plan['cases']:
-            entries = [v for k, v in state['verdicts'].items() if k == f'{sha}:{case["id"]}']
-            if entries:
+            key = f'{sha}:{case["id"]}'
+            attempt = state['verdicts'].get(key)
+            if attempt is not None:
                 attempts = cases.setdefault(case['id'], {'attempts': []})['attempts']
-                attempts.append({**entries[0], 'planSha256': sha})
-                passing = [a for a in attempts if a['verdict'] == 'PASS']
-                cases[case['id']]['verdict'] = (passing or attempts)[-1]['verdict']
-                cases[case['id']]['reasons'] = (passing or attempts)[-1]['reasons']
+                attempts.append({**attempt, 'planSha256': sha})
             elif not case['ready']:
                 placeholders.setdefault(case['id'], {'verdict': 'BLOCKED',
                                                      'reasons': ['missing: ' + ', '.join(case['missing'])]})
@@ -2612,14 +2793,28 @@ def summarize(root, plan_paths):
                                                      'scope': 'local isolation only; no deployment claim'})
             else:
                 placeholders.setdefault(case['id'], {'verdict': 'NOT_RUN', 'reasons': []})
+    for case_id, value in cases.items():
+        attempts = [a for a in value['attempts'] if f"{a['planSha256']}:{case_id}" in matching]
+        if not attempts:
+            value.update(verdict='UNVERIFIED', reasons=['no attempt matches the selected product build'])
+            continue
+        contaminated = [a for a in attempts if _ownership_contaminated(a)]
+        passing = [a for a in attempts if a['verdict'] == 'PASS']
+        selected = (contaminated or passing or attempts)[-1]
+        value.update(verdict=selected['verdict'], reasons=selected['reasons'])
     for case_id, value in placeholders.items():
         cases.setdefault(case_id, value)
     exclusive = passed('G1-exclusive-start')
-    ownership = {n: [v['verdict'] for v in by_base.get(f'O{n}-{name}', [])] for n, name in (
+    ownership_bases = {n: f'O{n}-{name}' for n, name in (
         (1, 'running-command'), (2, 'queued-reply'), (3, 'check-then-diagnostic'),
         (4, 'manual-retry'), (5, 'cross-interface'))}
-    scope = {n: [v['claims'].get('ownershipScope') for v in by_base.get(f'O{n}-{name}', []) if v['verdict'] == 'PASS']
-             for n, name in ((1, 'running-command'), (2, 'queued-reply'), (4, 'manual-retry'))}
+    ownership = {}
+    for number, base in ownership_bases.items():
+        attempts = by_base.get(base, [])
+        ownership[number] = (['UNCONFIRMED'] if any(_ownership_contaminated(v) for v in attempts)
+                             else [v['verdict'] for v in attempts])
+    scope = {n: [v['claims'].get('ownershipScope') for v in by_base.get(ownership_bases[n], [])
+                 if v['verdict'] == 'PASS'] for n in (1, 2, 4)}
 
     def workflow(ok, constrained=False, evidence=()):
         if ok:
@@ -2656,7 +2851,8 @@ def summarize(root, plan_paths):
     rf_bases = ('C3-send', 'C5-listen', 'C6-ping', 'C7-respond', 'C8-ping-boundary', 'C9-ping-recorded')
     reception_bases = rf_bases + ('C11-cancel',)
     capability = {
-        '0x3E+OK': claim('C3-send', '0x3E+OK'), 'ERR': passed('C4-send-err'), '0x1B': claim('C5-listen', '0x1B'),
+        '0x3E+OK': claim('C3-send', '0x3E+OK', local=True), 'ERR': passed('C4-send-err'),
+        '0x1B': claim('C5-listen', '0x1B', local=True),
         '0x0A-empty': any(claim(b, '0x0A-empty') for b in reception_bases),
         '0x83': any(claim(b, '0x83') for b in reception_bases + ('C2-watch',)),
     }
@@ -2709,8 +2905,9 @@ def summarize(root, plan_paths):
             if item['status'].startswith('QUALIFIED'):
                 item['status'] = 'UNVERIFIED'
         summary['note'] = 'Evidence integrity failed; no workflow is qualified until it is reconciled.'
-    host = primary['context']['target']['host']
-    if host and host in json.dumps(summary):
+    target = primary['context']['target']
+    public = json.dumps(summary)
+    if any(_mentions_host(public, host) for host in (target['host'], target.get('resolvedAddress')) if host):
         raise AcceptanceError('Summary would expose the private endpoint.')
     return summary
 
@@ -2762,7 +2959,8 @@ def main(argv=None):
         elif args.command == 'retest':
             print(retest(args.plan, args.case, args.output, args.reason))
         elif args.command == 'resolve':
-            print(json.dumps(resolve(args.plan, args.evidence)))
+            result = resolve(args.plan, args.evidence)
+            print(json.dumps({key: value for key, value in result.items() if key != 'address'}))
         elif args.command == 'execute':
             return execute(args.plan, args.case, args.evidence, args.authorization, args.role)
         elif args.command == 'ingest':

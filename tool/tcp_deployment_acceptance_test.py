@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -315,6 +316,28 @@ class InputAndPlanTest(unittest.TestCase):
         commands = (plan_path.parent / 'commands.txt').read_text()
         self.assertIn('Do not paste these into a shell', commands)
 
+    def test_present_product_bundles_need_source_commits(self):
+        _, plan, _ = self.h.plan(lambda data: data['products'].update(cliSourceCommit=None, appSourceCommit=None))
+        for case in plan['cases']:
+            if case['kind'] not in ('cli', 'app'):
+                continue
+            with self.subTest(case=case['id']):
+                self.assertFalse(case['ready'])
+                self.assertIn('products.' + case['kind'], case['missing'])
+                self.assertFalse(case.get('invocations'))
+        _, reviewable, _ = self.h.plan()
+        reviewable['products']['cli']['sourceCommit'] = None
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'source commit'):
+            acceptance.validate_plan(reviewable, 'C1-info')
+
+    def test_dns_target_without_pinned_address_is_blocked(self):
+        with NoNetwork():
+            _, plan, _ = self.h.plan(lambda data: data['target'].update(
+                host='openhop', addressPolicy='single-address-verified', resolvedAddress=None))
+            case = next(c for c in plan['cases'] if c['id'] == 'C1-info')
+            self.assertFalse(case['ready'])
+            self.assertIn('target.resolvedAddress', case['missing'])
+
     def test_deferral_measurement_preserves_identity_and_bounds_c10(self):
         _, before, _ = self.h.plan(lambda data: data['network'].update(deferredSendSeconds=None))
         _, after, _ = self.h.plan()
@@ -555,6 +578,25 @@ class OwnershipTest(unittest.TestCase):
         early = events[:1] + [event('admissionGranted', 'B')] + events[2:]
         self.assertEqual(acceptance.evaluate_ownership(4, self.receipt(early, 'admission-boundary'))[0], 'UNVERIFIED')
 
+    def test_queued_admission_boundary_needs_enqueue_and_prior_disposition(self):
+        dispatched, enqueued = event('dispatched', 'A'), event('enqueued', 'A', destination='A')
+        blocked, disposed = event('admissionBlocked', 'B'), event('discarded', 'A')
+        quiet, granted = event('remoteQuiescent', 'A'), event('admissionGranted', 'B')
+        reply = event('written', 'B', destination='B')
+        allowed = [dispatched, enqueued, blocked, disposed, quiet, granted, reply]
+        status, _, claims = acceptance.evaluate_ownership(2, self.receipt(allowed, 'admission-boundary'))
+        self.assertEqual((status, claims['ownershipScope']), ('PASS', 'constrained-admission'))
+        traces = {
+            'no queue': [dispatched, blocked, disposed, quiet, granted, reply],
+            'queued after block': [dispatched, blocked, enqueued, disposed, quiet, granted, reply],
+            'disposed before block': [dispatched, enqueued, disposed, blocked, quiet, granted, reply],
+            'disposal after admission': [dispatched, enqueued, blocked, quiet, granted, disposed, reply],
+        }
+        for explanation, trace in traces.items():
+            with self.subTest(explanation=explanation):
+                self.assertEqual(acceptance.evaluate_ownership(2, self.receipt(trace, 'admission-boundary'))[0],
+                                 'UNVERIFIED')
+
     def test_retry_and_cross_interface_need_overlap(self):
         sequential = [event('dispatched', 'A'), event('localRelease', 'A'), event('generated', 'A'),
                       event('discarded', 'A'), event('accepted', 'B'), event('dispatched', 'B'),
@@ -611,6 +653,77 @@ class ExecutionTest(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'retest'):
             self.h.run(self.plan_path, 'C1-info', auth)
 
+    def test_evidence_directory_is_bound_to_the_plan(self):
+        case = 'C1-info'
+        self.h.exclusive(self.plan_path, self.sha)
+        sibling = self.h.root / 'other-evidence'
+        shutil.copytree(self.h.evidence, sibling)
+        auth = self.h.authorize(self.sha, [case])
+        self.h.scenarios(self.info_ok())
+        spelling = self.h.root / 'same-evidence'
+        spelling.symlink_to(self.h.evidence, target_is_directory=True)
+        self.h.evidence = spelling
+        self.assertEqual(self.h.run(self.plan_path, case, auth), 0)
+        self.h.evidence = sibling
+        with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)evidence'):
+            self.h.run(self.plan_path, case, auth)
+        with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)evidence'):
+            self.h.quiet(self.plan_path, self.sha, 'C2-watch')
+        self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+        self.assertEqual([entry['event'] for entry in acceptance.read_registry(sibling)], ['ingested'])
+
+    def test_private_writers_refuse_a_symlink_to_the_checkout(self):
+        checkout = self.h.root / 'checkout'
+        checkout.mkdir()
+        alias = self.h.root / 'aliased-checkout'
+        alias.symlink_to(checkout, target_is_directory=True)
+        self.h.evidence = alias / 'evidence'
+        dns, _, _ = self.h.plan(lambda data: data['target'].update(
+            host='openhop', addressPolicy='single-address-verified', resolvedAddress=HOST))
+        with mock.patch.object(acceptance, 'ROOT', checkout), NoNetwork():
+            with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)outside the checkout'):
+                acceptance.retest(self.plan_path, 'C1-info', alias / 'retest', 'recheck')
+            with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)outside the checkout'):
+                self.h.exclusive(self.plan_path, self.sha)
+            with self.assertRaisesRegex(acceptance.AcceptanceError, '(?i)outside the checkout'):
+                acceptance.resolve(dns, self.h.evidence)
+        self.assertEqual(list(checkout.iterdir()), [])
+
+    def test_dns_preflight_observes_and_execution_uses_pinned_address(self):
+        pinned = HOST
+        p, plan, sha = self.h.plan(lambda data: data['target'].update(
+            host='openhop', addressPolicy='single-address-verified', resolvedAddress=pinned))
+        case_id = 'C1-info'
+        case = next(c for c in plan['cases'] if c['id'] == case_id)
+        self.assertIn(f'--tcp-host={pinned}', case['invocations'][0]['argv'])
+        self.h.exclusive(p, sha)
+        auth = self.h.authorize(sha, [case_id])
+        self.h.scenarios(self.info_ok())
+
+        def resolver_record(address):
+            return (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (address, PORT))
+
+        def verify_dns():
+            with mock.patch.object(socket, 'getaddrinfo', return_value=[resolver_record(pinned)]) as lookup:
+                resolution = acceptance.resolve(p, self.h.evidence)
+            lookup.assert_called_once_with('openhop', PORT, type=socket.SOCK_STREAM)
+            self.assertEqual(resolution['address'], pinned)
+
+        verify_dns()
+        with mock.patch.object(socket, 'getaddrinfo', return_value=[resolver_record('10.20.30.41')]):
+            with self.assertRaises(acceptance.AcceptanceError):
+                acceptance.resolve(p, self.h.evidence)
+        with self.assertRaises(acceptance.AcceptanceError):
+            self.h.run(p, case_id, auth)
+        self.assertEqual(self.h.log.read_text(), '')
+        verify_dns()
+        with mock.patch.object(socket, 'getaddrinfo', side_effect=AssertionError('unexpected DNS lookup')):
+            self.assertEqual(self.h.run(p, case_id, auth), 0)
+        self.assertEqual(self.h.verdict(p, sha, case_id)['verdict'], 'PASS')
+        summary = acceptance.summarize(self.h.evidence, [p])
+        self.assertEqual(summary['deployment']['alias'], 'openhop-direct-tcp')
+        self.assertNotIn(pinned, json.dumps(summary))
+
     def test_follow_on_case_needs_independent_quiescence(self):
         self.h.exclusive(self.plan_path, self.sha)
         auth = self.h.authorize(self.sha, ['C1-info', 'C6-ping'])
@@ -626,6 +739,23 @@ class ExecutionTest(unittest.TestCase):
         self.h.quiet(self.plan_path, self.sha, 'C6-ping.alt')  # wrong target case
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'quiescence'):
             self.h.run(self.plan_path, 'C6-ping', auth)
+
+    def test_o3_sequential_fallback_requires_the_previous_end(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        interval = datetime.timedelta(milliseconds=100)
+        state = self.h.state(self.plan_path)
+        state['verdicts']['o3'] = {'base': 'O3-check-then-diagnostic', 'verdict': 'PASS',
+                                   'endedUtc': (now - 2 * interval).isoformat()}
+        previous = {'identity': (self.sha, 'prior'), 'caseId': 'C1-info',
+                    'startedUtc': (now - interval).isoformat(), 'endedUtc': (now + interval).isoformat(),
+                    'settled': True, 'unresolvedRemoteWork': False}
+        state['timeline'].append(previous)
+        boundary, reasons = acceptance.gate(self.case('A1-app-check'), now, state)
+        self.assertIsNone(boundary)
+        self.assertTrue(reasons)
+        previous['endedUtc'] = now.isoformat()
+        self.assertEqual(acceptance.gate(self.case('A1-app-check'), now, state), ('qualified-sequential', []))
 
     def test_repeated_case_id_in_another_plan_needs_new_quiescence(self):
         self.h.exclusive(self.plan_path, self.sha)
@@ -706,7 +836,10 @@ class ExecutionTest(unittest.TestCase):
                 self.h.run(self.plan_path, 'C1-info', auth)
         state = self.h.state(self.plan_path)
         self.assertIn('C1-info invocation did not record completion', state['problems'])
-        self.assertEqual(state['timeline'], [])
+        [unsettled] = state['timeline']
+        self.assertEqual(unsettled['caseId'], 'C1-info')
+        self.assertIsNone(unsettled['endedUtc'])
+        self.assertFalse(unsettled['settled'])
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'did not record completion'):
             self.h.run(self.plan_path, 'C2-watch', auth)
         self.assertEqual(self.h.log.read_text(), '')
@@ -747,6 +880,60 @@ class ExecutionTest(unittest.TestCase):
         path = self.h.root / 'observation.json'
         path.write_text('{"source":"test observer"}\n')
         return [{'path': str(path), 'sha256': acceptance.sha256(path.read_bytes())}]
+
+    def test_native_listen_needs_independent_receipt_for_this_raw_datagram(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        send, listen = 'C3-send', 'C5-listen'
+        auth = self.h.authorize(self.sha, ['C1-info', send, listen], sends=2)
+        send_stdout = datagram('send', {'send': send_facts()})
+        listen_end = json.loads(datagram('listen', {'reception': reception()})) | {'event': 'end'}
+        end_stdout = json.dumps(listen_end) + '\n'
+
+        def listen_event(case_id, channel):
+            return json.dumps({'schemaVersion': 1, 'command': 'datagram', 'operation': 'listen',
+                               'event': 'datagram', 'channelIndex': channel, 'dataType': 65535,
+                               'payloadLength': self.case(case_id)['recipe']['content']['bytes']}) + '\n'
+
+        self.h.scenarios({**self.info_ok(), 'send:tcp': {'stdout': send_stdout},
+                          'listen:usb': {'prefixStdout': listen_event(send, 2), 'sleep': 1.5, 'stdout': end_stdout},
+                          'send:usb': {'stdout': send_stdout},
+                          'listen:tcp': {'sleep': 1.5, 'stdout': listen_event(listen, 1) + end_stdout}})
+        self.assertEqual(self.h.run(self.plan_path, 'C1-info', auth), 0)
+        self.h.quiet(self.plan_path, self.sha, send)
+        self.assertEqual(self.h.run(self.plan_path, send, auth), 1)
+        old_datagram = self.h.verdict(self.plan_path, self.sha, send)
+        self.assertEqual(old_datagram['verdict'], 'UNVERIFIED')
+        self.assertFalse(old_datagram['claims'].get('rfForward', False))
+
+        self.h.quiet(self.plan_path, self.sha, listen)
+        self.assertEqual(self.h.run(self.plan_path, listen, auth), 1)
+        run = self.h.verdict(self.plan_path, self.sha, listen)
+        self.assertEqual(run['verdict'], 'UNVERIFIED')
+        folder = self.h.evidence / listen / run['invocationId']
+        sender = json.loads((folder / 'X.process.json').read_text())
+        receiver = json.loads((folder / 'P.process.json').read_text())
+        start = acceptance.parse_utc(sender['startedUtc'], 'startedUtc')
+        body = {'payloadSha256': acceptance.sha256(bytes.fromhex(self.case(listen)['recipe']['content']['hex'])),
+                'transmittedUtc': sender['startedUtc'], 'receivedUtc': sender['endedUtc']}
+        retained = self.h.receipt(self.plan_path, self.sha, listen, 'raw-rf', body,
+                                  started=receiver['startedUtc'], ended=receiver['endedUtc'],
+                                  evidence_files=self.observed_attachment())
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, listen)['verdict'], 'PASS')
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(summary['workflows']['cliListen']['status'], 'QUALIFIED')
+        self.assertEqual(summary['workflows']['cliSend']['status'], 'UNVERIFIED')
+
+        receipt = json.loads((retained / 'receipt.json').read_text())
+        entry = next(i for i in acceptance.read_registry(self.h.evidence)
+                     if i['event'] == 'started' and i['caseId'] == listen)
+        bad_bodies = [dict(body, payloadSha256='0' * 64),
+                      dict(body, transmittedUtc=(start - datetime.timedelta(milliseconds=20)).isoformat()),
+                      dict(body, receivedUtc=receiver['startedUtc'])]
+        for bad in bad_bodies:
+            with self.subTest(body=bad):
+                wrong = dict(receipt, body=bad)
+                self.assertFalse(acceptance._case_observation_matches(
+                    wrong, self.case(listen), self.plan, entry, run, self.h.evidence))
 
     def test_response_budget_requires_one_pong_and_independent_deferral(self):
         case = 'C10-response-timeout'
@@ -901,6 +1088,28 @@ class ExecutionTest(unittest.TestCase):
         problems = acceptance.evaluate_evidence(self.h.evidence, [(self.plan, self.sha)])['problems']
         self.assertTrue(any('changed' in p for p in problems))
 
+    def test_completed_invocation_with_missing_process_record_retains_send_ceiling(self):
+        case = 'C4-send-err'
+        self.h.exclusive(self.plan_path, self.sha)
+        send = send_facts(accepted=False) | {'localWriteCompleted': True}
+        failure = {'session': {'kind': 'deviceRejected', 'commandOpcode': 0x3E, 'deviceErrorCode': 2}}
+        self.h.scenarios({**self.info_ok(), 'send:tcp': {
+            'stdout': datagram('send', {'send': send}, 69, 'task_failure', failure), 'exit': 69,
+        }})
+        auth = self.h.authorize(self.sha, [case, 'C1-info'], sends=1)
+        self.assertEqual(self.h.run(self.plan_path, case, auth), 0)
+        self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])['applicationSends'],
+                         {'known': 1, 'upperBound': 1, 'allKnown': True})
+        next((self.h.evidence / case).iterdir()).joinpath('P.process.json').unlink()
+        state = self.h.state(self.plan_path)
+        self.assertTrue(any(case in problem and 'process' in problem for problem in state['problems']))
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 1, 'allKnown': False})
+        with self.assertRaisesRegex(acceptance.AcceptanceError, 'integrity'):
+            self.h.run(self.plan_path, 'C1-info', auth)
+        self.assertEqual(len(self.h.log.read_text().splitlines()), 1)
+
     def test_reconciliation_checks_every_retained_attachment_without_the_originals(self):
         attachments = []
         for label in ('first', 'second'):
@@ -1000,6 +1209,16 @@ class ExecutionTest(unittest.TestCase):
                               'startedUtc': counterpart['startedUtc'], 'endedUtc': counterpart['endedUtc']}
         receipt = {'body': wrong_ids, 'startedUtc': counterpart['startedUtc'], 'endedUtc': counterpart['endedUtc']}
         self.assertEqual(acceptance.evaluate_app(case, receipt, self.plan, lookup)[0], 'FAIL')
+        rejected = lambda **kwargs: dict(lookup(**kwargs), verdict='FAIL')
+        self.assertEqual(acceptance.evaluate_app(case, dict(receipt, body=body), self.plan, rejected)[0], 'FAIL')
+
+        later_path, _, later_sha = self.h.plan(lambda data: data['run'].update(planRevision=2))
+        self.h.quiet(later_path, later_sha, case['id'])
+        later_auth = self.h.authorize(later_sha, [case['id']])
+        self.assertEqual(self.h.run(later_path, case['id'], later_auth, role='counterpart'), 0)
+        later_counterpart = self.h.verdict(later_path, later_sha, case['id'] + '#counterpart')
+        self.assertGreater(later_counterpart['startedUtc'], counterpart['endedUtc'])
+        self.assertEqual(self.h.verdict(self.plan_path, self.sha, case['id'])['verdict'], 'PASS')
 
     def test_app_identity_and_quit_without_diagnostic_fail(self):
         mismatched = dict(self.check_body(), app=dict(self.app_common()['app'], inventorySha256='0' * 64))
@@ -1051,6 +1270,65 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(summary['workflows']['exclusiveInitialStart']['status'], 'UNVERIFIED')
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'G1'):
             self.h.run(other_path, 'C2-watch', self.h.authorize(other_sha, ['C2-watch']))
+
+    def test_product_qualification_uses_the_summary_build_identity(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        self.h.scenarios(self.info_ok())
+        self.h.run(self.plan_path, 'C1-info', self.h.authorize(self.sha, ['C1-info']))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self.h.quiet(self.plan_path, self.sha, 'A1-app-check', observed=now)
+        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                       source='operator-controlled-observation', touches=True, started=now.isoformat(),
+                       ended=(now + datetime.timedelta(milliseconds=1)).isoformat())
+        old = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(old['workflows']['cliInfo']['status'], 'QUALIFIED')
+        self.assertEqual(old['workflows']['appCheck']['status'], 'QUALIFIED')
+
+        (self.h.bundle / 'lib/libsqlite3.dylib').write_bytes(b'new CLI bytes')
+        newer_cli, cli_plan, _ = self.h.plan(lambda data: data['products'].update(cliSourceCommit='c' * 40))
+        self.assertEqual(cli_plan['context']['deploymentDigest'], self.plan['context']['deploymentDigest'])
+        summary = acceptance.summarize(self.h.evidence, [newer_cli, self.plan_path])
+        self.assertEqual(summary['workflows']['cliInfo']['status'], 'UNVERIFIED')
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'QUALIFIED')
+        self.assertEqual(summary['products']['cli']['sourceCommit'], 'c' * 40)
+        self.assertEqual(summary['cases']['C1-info']['verdict'], 'UNVERIFIED')
+        self.assertEqual([attempt['verdict'] for attempt in summary['cases']['C1-info']['attempts']], ['PASS'])
+
+        (self.h.app / 'Contents/MacOS/Meshchan').write_bytes(b'new App bytes')
+        newer_app, _, _ = self.h.plan(lambda data: data['products'].update(appSourceCommit='d' * 40))
+        summary = acceptance.summarize(self.h.evidence, [newer_app, self.plan_path])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+        self.assertEqual(summary['products']['app']['sourceCommit'], 'd' * 40)
+        self.assertEqual(summary['cases']['A1-app-check']['verdict'], 'UNVERIFIED')
+        self.assertEqual([attempt['verdict'] for attempt in summary['cases']['A1-app-check']['attempts']], ['PASS'])
+
+    def test_confirmed_ownership_contamination_overrides_old_qualification(self):
+        running, queued = 'O1-running-command', 'O2-queued-reply'
+        ownership = OwnershipTest()
+        self.h.receipt(self.plan_path, self.sha, running, 'ownership',
+                       ownership.receipt(ownership.scenario_one(True))['body'],
+                       source='server-instrumentation', touches=True)
+        self.h.receipt(self.plan_path, self.sha, queued, 'ownership', ownership.receipt([
+            event('dispatched', 'A'), event('enqueued', 'A', destination='A'), event('accepted', 'B'),
+            event('discarded', 'A'), event('written', 'B', destination='B'),
+        ])['body'], source='server-instrumentation', touches=True)
+        first = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertEqual(first['workflows']['replacement']['status'], 'QUALIFIED')
+
+        incomplete, _, incomplete_sha = self.h.plan(lambda data: data['run'].update(planRevision=2))
+        self.h.receipt(incomplete, incomplete_sha, running, 'ownership',
+                       ownership.receipt(ownership.scenario_one(False))['body'], source='product-session', touches=True)
+        after_incomplete = acceptance.summarize(self.h.evidence, [self.plan_path, incomplete])
+        self.assertEqual(after_incomplete['workflows']['replacement']['status'], 'QUALIFIED')
+
+        witnessed, _, witnessed_sha = self.h.plan(lambda data: data['run'].update(planRevision=3))
+        self.h.receipt(witnessed, witnessed_sha, running, 'ownership',
+                       ownership.receipt(ownership.scenario_one(False))['body'],
+                       source='server-instrumentation', touches=True)
+        after_witnessed = acceptance.summarize(self.h.evidence, [self.plan_path, incomplete, witnessed])
+        self.assertEqual(after_witnessed['workflows']['replacement']['status'], 'NOT_QUALIFIED')
+        self.assertEqual([a['verdict'] for a in after_witnessed['cases'][running]['attempts']],
+                         ['PASS', 'UNCONFIRMED', 'UNCONFIRMED'])
 
     def test_malformed_receipts_write_nothing(self):
         with self.assertRaises(acceptance.AcceptanceError):

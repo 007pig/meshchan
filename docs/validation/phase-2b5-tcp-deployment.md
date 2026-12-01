@@ -22,8 +22,10 @@ and past authorizations were not reused as current inputs. On December 1, with
 user-supplied inputs and written authorization, it executed the CLI and signed
 App cases against the user's openHop deployment. Those results are under
 [live deployment status](#live-deployment-status) and the
-[authorized live follow-up](#authorized-live-follow-up). Replacement, manual
-retry, cross-interface ownership and the fault boundary remain unqualified.
+[authorized live follow-up](#authorized-live-follow-up). The latest
+[review reconciliation](#review-of-execution-and-qualification-boundaries)
+records the current qualification. Replacement, manual retry, cross-interface
+ownership and the fault boundary remain unqualified.
 [Acceptance guide](../tcp-deployment-acceptance.md) ·
 [Contract](../protocol/tcp-transport.md#deployment-qualification) ·
 [2B.1 ledger](phase-2b1-tcp-contract.md#first-deployment-qualification)
@@ -510,8 +512,9 @@ counted 18 application sends, all known.
 | Workflow | Status | Basis |
 | --- | --- | --- |
 | Exclusive initial start | QUALIFIED | A fresh G1 based on a server-observed clean disconnect, followed by C1 in plan r5 |
-| CLI Info, Watch, send with OK, controlled ERR, listen, ping, respond, recorded, Cancel | QUALIFIED | C1–C9 and C11 on this deployment, each with server-log attribution |
-| Real RF | QUALIFIED for zero-hop Direct on `#ioi-test` in both directions | C3, C5–C9, C11 |
+| CLI Info, Watch, controlled ERR, ping, respond, recorded, Cancel | QUALIFIED | C1, C2, C4, C6–C9 and C11 |
+| Raw send and listen over RF | Qualification withheld | The C3 retest and C5 establish local send or receive facts. The retained capture lacks the planned payload correlation required for each attempt. |
+| Real RF for exact diagnostic round trips | QUALIFIED for zero-hop Direct on `#ioi-test` in both directions | C6–C9 and C11 |
 | App Check, recorded Diagnostic with History and export, Cancel, normal Quit and reopen | QUALIFIED | A1–A4, each started after a captured or logged quiescence boundary |
 | Sequential Check → Diagnostic without a server boundary | NOT QUALIFIED | O3 cannot be observed with INFO logs. A2 passed only after an independent boundary. |
 | Replacement, manual retry after timeout or Cancel | NOT SUPPORTED | Source review shows late replies reach the current client. Behavior was not exercised. |
@@ -673,6 +676,31 @@ On Python 3.15.2, `python3 -B -m unittest discover -s tool -p
 CLI loopback passed again. Offline reconciliation of the eight retained
 plans produced the same case verdicts, workflow status, ledger, and 20
 known sends. This review follow-up used no live deployment calls.
+
+### Review of execution and qualification boundaries
+
+The plan now fixes the evidence directory used for execution and registry
+writes. Missing or malformed process records reserve their planned send
+ceilings and block another execution. For DNS targets the product connects
+to the reviewed numeric address. Qualification uses the product identity
+that ran. App A2 requires a passing responder from the same plan, and a
+sequential start requires the preceding Companion session to have ended
+before the new start. Confirmed reply contamination withdraws the affected
+ownership claim for that deployment.
+
+The eight retained plans reconciled with valid integrity and 20 known sends.
+The current evaluator reports 13 qualified workflows. The C3 retest and C5
+are `UNVERIFIED` because their product and server observations identify the
+packet shape and direction but lack an independent capture that ties the
+planned payload to both events. The initial failed C3 remains in the
+registry. The individual `0x3E+OK` and `0x1B` protocol observations are
+retained, along with exact diagnostic round trips and the C10 and A1–A4
+qualifications. No live cases were rerun.
+
+On `/opt/homebrew/bin/python3` 3.15.2, all 61 acceptance-tool tests passed.
+The owned native CLI loopback passed, including C12 with its independent
+Watch disconnect receipt. The eight retained plans also passed offline
+validation.
 
 ## Checks run
 

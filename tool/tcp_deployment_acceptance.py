@@ -2995,7 +2995,9 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 if verdict == 'PASS':
                     verdict = 'UNCONFIRMED'
         if not item['attachmentsVerified']:
-            verdict, reasons = 'UNVERIFIED', reasons + ['retained receipt attachments are incomplete or changed']
+            reasons += ['retained receipt attachments are incomplete or changed']
+            if item['appIntegrity'] != 'changed':
+                verdict = 'UNVERIFIED'
         if sends_exceed_allocation:
             verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
         item['verdict'] = verdict

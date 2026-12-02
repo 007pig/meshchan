@@ -1464,16 +1464,29 @@ class ExecutionTest(unittest.TestCase):
     def test_recorded_app_inventory_failure_overrides_the_declared_digest(self):
         self.h.exclusive(self.plan_path, self.sha)
         binary = self.h.app / 'Contents/MacOS/Meshchan'
+        attachment = self.observed_attachment()[0]
         original = binary.read_bytes()
         binary.write_bytes(b'changed after planning')
         folder = self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
-                                source='operator-controlled-observation', touches=True)
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment])
         binary.write_bytes(original)
         verdict = self.h.verdict(self.plan_path, self.sha, 'A1-app-check')
         self.assertEqual(verdict['verdict'], 'FAIL')
         self.assertTrue(any('not independently verified' in reason for reason in verdict['reasons']))
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+
+        retained = folder / acceptance._attachment_name(attachment)
+        retained.unlink()
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        case = summary['cases']['A1-app-check']
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(case['verdict'], 'FAIL')
+        self.assertTrue(any('not independently verified' in reason for reason in case['reasons']))
+        self.assertIn('retained receipt attachments are incomplete or changed', case['reasons'])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+        shutil.copyfile(attachment['path'], retained)
 
         sidecar = folder / 'app-integrity.json'
         sidecar.write_text(sidecar.read_text().replace('changed', 'verified'))

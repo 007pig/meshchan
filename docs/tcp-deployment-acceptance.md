@@ -453,11 +453,11 @@ cannot establish what ingestion observed.
 
 With an integrity problem, no workflow is qualified. An intact App receipt
 whose attachment is missing or changed still contributes its recorded sends
-when it identifies the attempt. A confirmed send count above the case
-allocation still yields `FAIL`. The incomplete evidence leaves reserved work
-unsettled. An unreadable or changed App receipt keeps its registry-backed
-attempt, with unknown sends,
-the planned upper bound, and unresolved Companion work. Pass every retest
+when it identifies the attempt. A verified inventory mismatch or a confirmed
+send count above the case allocation still yields `FAIL`. The incomplete
+evidence leaves reserved work unsettled. An unreadable or changed App receipt
+keeps its registry-backed attempt, with unknown sends, the planned upper bound,
+and unresolved Companion work. Pass every retest
 plan with an additional `--plan`. The top-level `products` describe the first
 supplied plan used to select matching product inventories. Use each attempt's
 `planSha256` to identify its actual inputs.

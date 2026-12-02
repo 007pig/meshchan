@@ -27,10 +27,22 @@ are available through the GitHub attempt logs. Hosted runners produce their
 own check output and have no access to the accepted image on the maintainer's
 Mac.
 
+For the [2B.6 TCP integration](../validation/phase-2b6-integration-regression.md),
+the arm64 macOS report also requires, in order, `tcp_process`, `native_cli`, and
+`tcp_deployment_loopback`. Their logs retain the semantic reports and available
+owned fixture diagnostics on failure. The new native CLI build is software
+verification input. The older Linux gate retains its existing check IDs.
+
+For CI evidence retained by a previous workflow, run the matching collector
+and verifier from that workflow's tested checkout or archived tool inputs. The
+recorded workflow digest and captured check list establish the scope of each
+attempt. Previous artifacts provide evidence only for their own check list.
+
 `tool/release_ci_evidence.py collect` uses the authenticated GitHub CLI to
 read the exact attempt, all job and artifact pages, workflow bytes, and
-original logs. Use an account with read access. For a new retention-tool push
-run, require both artifacts. Downloaded ZIPs must match the GitHub artifact
+original logs. Use an account with read access. For current TCP integration
+evidence, use `--require-artifacts` in both `collect` and `verify` to require both
+jobs' artifacts. Downloaded ZIPs must match the GitHub artifact
 size and SHA-256, and their report, workflow, and log contents must match the
 selected job identities. The collector prints a SHA-256 for the local
 snapshot manifest. Preserve it separately from the snapshot directory.

@@ -1340,8 +1340,9 @@ class ExecutionTest(unittest.TestCase):
         copies = [folder / f"file-{item['sha256'][:16]}-observation.txt" for item in attachments]
         for item in attachments:
             Path(item['path']).unlink()
-        self.assertEqual(self.h.verdict(self.plan_path, self.sha, 'G1-exclusive-start')['verdict'], 'PASS')
-        self.assertEqual(self.h.state(self.plan_path)['problems'], [])
+        with NoNetwork():
+            self.assertEqual(self.h.verdict(self.plan_path, self.sha, 'G1-exclusive-start')['verdict'], 'PASS')
+            self.assertEqual(self.h.state(self.plan_path)['problems'], [])
 
         copies[0].write_text('mutated')
         copies[1].unlink()
@@ -1351,6 +1352,16 @@ class ExecutionTest(unittest.TestCase):
             self.assertIn(f'retained attachment {index} for G1-exclusive-start is missing or changed',
                           state['problems'])
         self.assertFalse(acceptance.summarize(self.h.evidence, [self.plan_path])['integrity']['ok'])
+
+    def test_attachment_mapping_rejects_a_colliding_prefix_and_basename(self):
+        for basename in ('observation.txt', 'Observation.txt'):
+            with self.subTest(basename=basename):
+                attachments = [
+                    {'path': '/fixture/first/observation.txt', 'sha256': 'a' * 16 + 'b' * 48},
+                    {'path': f'/fixture/second/{basename}', 'sha256': 'a' * 16 + 'c' * 48},
+                ]
+                with self.assertRaisesRegex(acceptance.AcceptanceError, 'ambiguous retained attachment'):
+                    self.h.exclusive(self.plan_path, self.sha, evidence_files=attachments)
 
     def test_receipt_registry_missing_identity_is_an_integrity_problem(self):
         self.h.exclusive(self.plan_path, self.sha)
@@ -1453,10 +1464,11 @@ class ExecutionTest(unittest.TestCase):
     def test_recorded_app_inventory_failure_overrides_the_declared_digest(self):
         self.h.exclusive(self.plan_path, self.sha)
         binary = self.h.app / 'Contents/MacOS/Meshchan'
+        attachment = self.observed_attachment()[0]
         original = binary.read_bytes()
         binary.write_bytes(b'changed after planning')
         folder = self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
-                                source='operator-controlled-observation', touches=True)
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment])
         binary.write_bytes(original)
         verdict = self.h.verdict(self.plan_path, self.sha, 'A1-app-check')
         self.assertEqual(verdict['verdict'], 'FAIL')
@@ -1464,11 +1476,184 @@ class ExecutionTest(unittest.TestCase):
         summary = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
 
+        retained = folder / acceptance._attachment_name(attachment)
+        retained.unlink()
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        case = summary['cases']['A1-app-check']
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(case['verdict'], 'FAIL')
+        self.assertTrue(any('not independently verified' in reason for reason in case['reasons']))
+        self.assertIn('retained receipt attachments are incomplete or changed', case['reasons'])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+        shutil.copyfile(attachment['path'], retained)
+
         sidecar = folder / 'app-integrity.json'
         sidecar.write_text(sidecar.read_text().replace('changed', 'verified'))
         state = self.h.state(self.plan_path)
-        self.assertEqual(state['verdicts'][f'{self.sha}:A1-app-check']['verdict'], 'FAIL')
+        self.assertEqual(state['verdicts'][f'{self.sha}:A1-app-check']['verdict'], 'UNVERIFIED')
         self.assertIn('App integrity record for A1-app-check is missing, malformed or changed', state['problems'])
+
+    def test_inconsistent_planned_app_inventory_blocks_validation_and_ingest(self):
+        self.plan['products']['app']['inventory']['Contents/MacOS/Meshchan'] = '0' * 64
+        self.plan_path.write_bytes(acceptance.canonical(self.plan))
+        _, self.sha = acceptance.load_plan(self.plan_path)
+        with NoNetwork():
+            with self.assertRaisesRegex(acceptance.AcceptanceError, 'App inventory.*digest'):
+                acceptance.validate_plan(self.plan)
+            with self.assertRaisesRegex(acceptance.AcceptanceError, 'App inventory.*digest'):
+                self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                               source='operator-controlled-observation', touches=True)
+        self.assertEqual(acceptance.read_registry(self.h.evidence), [])
+        self.assertFalse((self.h.evidence / 'receipts').exists())
+
+    def test_retained_app_measurement_cannot_confirm_an_inconsistent_plan(self):
+        app = self.plan['products']['app']
+        app['inventory']['Contents/MacOS/Meshchan'] = '0' * 64
+        self.plan_path.write_bytes(acceptance.canonical(self.plan))
+        _, self.sha = acceptance.load_plan(self.plan_path)
+        self.h.exclusive(self.plan_path, self.sha)
+        # Model a v2 sidecar registered before the plan's inventory was checked.
+        with NoNetwork(), mock.patch.object(
+            acceptance, '_planned_app_inventory_digest', return_value=app['inventorySha256']
+        ):
+            self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                           source='operator-controlled-observation', touches=True,
+                           started=acceptance.utc(), ended=acceptance.utc())
+            self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])
+                             ['workflows']['appCheck']['status'], 'QUALIFIED')
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+        self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 0, 'allKnown': True})
+
+    def test_unavailable_app_receipt_plan_blocks_qualification_and_execution(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                       source='operator-controlled-observation', touches=True,
+                       started=acceptance.utc(), ended=acceptance.utc())
+        second_path, _, second_sha = self.h.plan(lambda data: data['run'].update(planRevision=2))
+        case = 'A3-app-cancel'
+        folder = self.h.receipt(second_path, second_sha, case, 'app', dict(self.app_common(), appSends=1),
+                                source='operator-controlled-observation', touches=True, unresolved=True,
+                                started=acceptance.utc(), ended=acceptance.utc())
+        entries = acceptance.read_registry(self.h.evidence)
+        del entries[-1]['planPath']
+        registry = self.h.evidence / 'registry.jsonl'
+        registry.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertIn(f'Retained App receipt for {case} has no available matching plan',
+                          summary['integrity']['problems'])
+            self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+            self.assertTrue(acceptance.summarize(self.h.evidence, [self.plan_path, second_path])['integrity']['ok'])
+
+            (folder / 'app-integrity.json').unlink()
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+            with self.assertRaisesRegex(acceptance.AcceptanceError, 'Reconcile evidence integrity'):
+                self.h.run(self.plan_path, 'C1-info', self.h.authorize(self.sha, ['C1-info']))
+
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path, second_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertIn(f'App integrity record for {case} is missing, malformed or changed',
+                          summary['integrity']['problems'])
+            self.assertEqual(summary['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+
+    def test_missing_app_attachment_keeps_confirmed_send_overrun(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        case = 'A1-app-check'
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', dict(self.check_body(), appSends=1),
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment],
+                                started=acceptance.utc(), ended=acceptance.utc())
+        (folder / acceptance._attachment_name(attachment)).unlink()
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['cases'][case]['verdict'], 'FAIL')
+        self.assertIn('App sends exceed the case allocation', summary['cases'][case]['reasons'])
+        self.assertIn('retained receipt attachments are incomplete or changed', summary['cases'][case]['reasons'])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+        self.assertEqual(summary['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+
+    def test_app_measurement_offline_binds_the_receipt_and_does_not_rescan(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        case = 'A1-app-check'
+        started = acceptance.utc()
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', self.check_body(),
+                                source='operator-controlled-observation', touches=True,
+                                started=started, ended=acceptance.utc())
+        path = folder / 'app-integrity.json'
+        measured = path.read_bytes()
+        registry = self.h.evidence / 'registry.jsonl'
+        original = acceptance.read_registry(self.h.evidence)
+        shutil.rmtree(self.h.app)
+        with NoNetwork():
+            self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])
+                             ['workflows']['appCheck']['status'], 'QUALIFIED')
+        for defect in ('missing', 'malformed', 'foreign', 'unbound'):
+            with self.subTest(defect=defect), NoNetwork():
+                entry = original[-1].copy()
+                if defect == 'missing':
+                    path.unlink()
+                elif defect == 'malformed':
+                    path.write_bytes(b'{')
+                elif defect == 'foreign':
+                    record = json.loads(measured) | {'receiptId': 'other-receipt'}
+                    path.write_bytes(acceptance.canonical(record))
+                    entry['appIntegritySha256'] = acceptance.sha256(path.read_bytes())
+                else:
+                    old_record = {key: json.loads(measured)[key] for key in ('checkedUtc', 'inventory')}
+                    path.write_bytes(acceptance.canonical(old_record))
+                    del entry['appIntegritySha256']
+                registry.write_text(''.join(json.dumps(row) + '\n' for row in [*original[:-1], entry]))
+                summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+                self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+                self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 0, 'allKnown': True})
+                self.assertEqual(summary['integrity']['ok'], defect == 'unbound')
+                if defect == 'unbound':
+                    self.assertTrue(any('unbound' in reason for reason in summary['cases'][case]['reasons']))
+                    # The prior format also exists with a digest in its receipt registry row.
+                    entry['appIntegritySha256'] = acceptance.sha256(path.read_bytes())
+                    registry.write_text(''.join(json.dumps(row) + '\n' for row in [*original[:-1], entry]))
+                    self.assertEqual(self.h.verdict(self.plan_path, self.sha, case)['verdict'], 'PASS')
+
+    def test_corrupt_unreserved_app_receipt_retains_unknown_send_and_timeline(self):
+        case = 'A3-app-cancel'
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', dict(self.app_common(), appSends=1),
+                                source='operator-controlled-observation', touches=True, unresolved=True)
+        self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])['applicationSends'],
+                         {'known': 1, 'upperBound': 1, 'allKnown': True})
+        path = folder / 'receipt.json'
+        path.write_text(path.read_text().replace('"appSends": 1', '"appSends": 7'))
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertEqual(summary['cases'][case]['verdict'], 'UNVERIFIED')
+            self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 1, 'allKnown': False})
+            [window] = self.h.state(self.plan_path)['timeline']
+            self.assertEqual(window['caseId'], case)
+            self.assertFalse(window['settled'])
+            self.assertIsNone(window['endedUtc'])
+
+    def test_missing_app_attachment_keeps_known_sends_but_cannot_settle_work(self):
+        case = 'A3-app-cancel'
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', dict(self.app_common(), appSends=1),
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment])
+        (folder / acceptance._attachment_name(attachment)).unlink()
+        summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['cases'][case]['verdict'], 'UNVERIFIED')
+        self.assertEqual(summary['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+        [window] = self.h.state(self.plan_path)['timeline']
+        self.assertFalse(window['settled'])
+        self.assertIsNone(window['unresolvedRemoteWork'])
 
     def test_app_diagnostic_after_check_is_bound_and_gated(self):
         delta = datetime.timedelta
@@ -1499,9 +1684,10 @@ class ExecutionTest(unittest.TestCase):
                                'peerId': ids[1], 'roundTripSucceeded': True, 'exactContentValidated': True,
                                'localAcceptance': True, 'cleanup': 'succeeded'},
                 'history': {'runIdVisible': True}, 'export': {'runIdPresent': True, 'endpointAbsent': True}}
-        self.h.receipt(self.plan_path, self.sha, 'A2-app-diagnostic', 'app', body,
-                       source='operator-controlled-observation', touches=True,
-                       started=counterpart['startedUtc'], ended=counterpart['endedUtc'])
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, 'A2-app-diagnostic', 'app', body,
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment],
+                                started=counterpart['startedUtc'], ended=counterpart['endedUtc'])
         verdict = self.h.verdict(self.plan_path, self.sha, 'A2-app-diagnostic')
         self.assertEqual((verdict['verdict'], verdict['claims']['startBoundary']), ('PASS', 'quiescence-receipt'))
         sends = [i for i in self.h.state(self.plan_path)['invocations'] if i['caseId'] == 'A2-app-diagnostic']
@@ -1526,6 +1712,17 @@ class ExecutionTest(unittest.TestCase):
         later_counterpart = self.h.verdict(later_path, later_sha, case['id'] + '#counterpart')
         self.assertGreater(later_counterpart['startedUtc'], counterpart['endedUtc'])
         self.assertEqual(self.h.verdict(self.plan_path, self.sha, case['id'])['verdict'], 'PASS')
+        (folder / acceptance._attachment_name(attachment)).unlink()
+        with NoNetwork():
+            invalid = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertEqual(invalid['cases'][case['id']]['verdict'], 'UNVERIFIED')
+            self.assertFalse(invalid['integrity']['ok'])
+            self.assertEqual(invalid['applicationSends'], {'known': 3, 'upperBound': 4, 'allKnown': False})
+            state = self.h.state(self.plan_path)
+            [window] = [row for row in state['timeline'] if row['identity'][0] == self.sha
+                        and row['caseId'] == case['id']]
+            self.assertTrue(window['appReceiptPending'])
+            self.assertFalse(window['settled'])
 
     def test_a2_only_matching_receipt_releases_app_reservations(self):
         app_case, controlled_err = 'A2-app-diagnostic', 'C4-send-err'
@@ -1595,7 +1792,7 @@ class ExecutionTest(unittest.TestCase):
                 [wrong_path] = set(self.h.root.glob('receipt-*.json')) - sources
                 wrong_receipt, raw = acceptance.read_json(wrong_path)
                 acceptance._retain_receipt(
-                    self.h.evidence, self.plan_path, self.plan, self.sha, wrong_receipt, raw, [])
+                    self.h.evidence, self.plan_path, self.plan, self.sha, wrong_receipt, raw, {})
                 self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])['applicationSends'],
                                  pending['applicationSends'])
                 with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
@@ -1610,7 +1807,7 @@ class ExecutionTest(unittest.TestCase):
         # A legacy same-scope report without independent attribution cannot settle the reservation either.
         [unverified_path] = set(self.h.root.glob('receipt-*.json')) - sources
         unverified_receipt, raw = acceptance.read_json(unverified_path)
-        acceptance._retain_receipt(self.h.evidence, self.plan_path, self.plan, self.sha, unverified_receipt, raw, [])
+        acceptance._retain_receipt(self.h.evidence, self.plan_path, self.plan, self.sha, unverified_receipt, raw, {})
         still_pending = acceptance.summarize(self.h.evidence, [self.plan_path])
         self.assertEqual(still_pending['applicationSends'], pending['applicationSends'])
         with self.assertRaisesRegex(acceptance.AcceptanceError, 'App receipt'):
@@ -1672,6 +1869,39 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(verdict['verdict'], 'FAIL')
         # The catalog value still places the attempt on the Companion timeline.
         self.assertTrue(any(t['caseId'] == 'A1-app-check' for t in self.h.state(self.plan_path)['timeline']))
+
+    def test_missing_app_evidence_does_not_mask_a_conflicting_touch_flag(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        case = 'A1-app-check'
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', self.check_body(),
+                                source='operator-controlled-observation', touches=False, evidence_files=[attachment],
+                                started=acceptance.utc(), ended=acceptance.utc())
+        retained = folder / acceptance._attachment_name(attachment)
+        for defect in ('missing attachment', 'unbound inventory'):
+            with self.subTest(defect=defect), NoNetwork():
+                if defect == 'missing attachment':
+                    retained.unlink()
+                else:
+                    shutil.copyfile(attachment['path'], retained)
+                    sidecar = folder / 'app-integrity.json'
+                    measured = json.loads(sidecar.read_bytes())
+                    sidecar.write_bytes(acceptance.canonical({
+                        key: measured[key] for key in ('checkedUtc', 'inventory')
+                    }))
+                    entries = acceptance.read_registry(self.h.evidence)
+                    del entries[-1]['appIntegritySha256']
+                    (self.h.evidence / 'registry.jsonl').write_text(
+                        ''.join(json.dumps(entry) + '\n' for entry in entries))
+
+                summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+                verdict = summary['cases'][case]
+                self.assertEqual(summary['integrity']['ok'], defect == 'unbound inventory')
+                self.assertEqual(verdict['verdict'], 'FAIL')
+                self.assertIn('touchesCompanion differs from the case definition', verdict['reasons'])
+                self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+                reason = 'attachments are incomplete' if defect == 'missing attachment' else 'inventory record is unbound'
+                self.assertTrue(any(reason in text for text in verdict['reasons']))
 
     def test_other_deployment_evidence_is_not_pooled(self):
         self.h.exclusive(self.plan_path, self.sha)

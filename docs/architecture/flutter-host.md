@@ -1,5 +1,10 @@
 # Flutter host contract (1D.1)
 
+The current App implements explicit USB or TCP Check and recorded diagnostics
+with one worker-owned device gate. See the [2B source delivery](../releases/phase-2b-delivery.md)
+and [current device contract](#explicit-device-selection-and-finite-checks).
+The dated 1D and 1E sections preserve their original design and build facts.
+
 ## Status and reviewed baseline
 
 Phase 1 / 1D / Step 1 fixes the Flutter UI scope and host responsibilities for
@@ -43,15 +48,16 @@ HEAD.
 
 ## Current version identity supplement (1E.2)
 
-The engineering candidate is `0.1.0-rc.1+6`. The
-[version input contract](../development.md#product-version-and-native-identity-1e2)
-keeps full SemVer, Apple numeric `0.1.0`, and build `6` separate and checks source,
-raw build inputs, generated plist and compiled runtime. Standard About retains RC
-identity. Bundle ID `org.meshchan.meshchan`, Application Support `meshchan`,
+The 1E.2 engineering candidate was `0.1.0-rc.1+6`. The version input contract
+separated full SemVer, Apple numeric `0.1.0`, and build `6`. It checked source,
+raw build inputs, generated plist and compiled runtime. Standard About retains
+RC identity. Bundle ID `org.meshchan.meshchan`, Application Support `meshchan`,
 explicit-directory precedence and pre-resource validation, one-owner sequential
 GUI/CLI handoff, Sandbox/signing/deployment configuration and all data/protocol
 formats remain as adopted. This supplement does not relabel earlier acceptance
 as evidence for the new RC or decide the minimum supported macOS.
+The current [version input contract](../development.md#product-version-and-native-identity-1e2)
+records the source identity and frozen public build separately.
 
 ## Product scope and decision status
 
@@ -270,6 +276,8 @@ USB Refresh uses `SerialPorts.listPorts()`. The worker uses the public
 Companion transport factory and `MeshCoreSession` from
 [meshcore_link](../../packages/meshcore_link/lib/meshcore_link.dart).
 Check uses no inbox reads and produces historical information.
+[TCP App contract](../protocol/tcp-transport.md#macos-app-contract) ·
+[2B.4 App verification](../validation/phase-2b4-app-tcp.md)
 
 Keep these independent display values:
 

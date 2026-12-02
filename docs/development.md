@@ -9,12 +9,14 @@ for test selection and reporting.
 
 ## Companion connection development
 
-The [Phase 2A delivery](releases/phase-2a-delivery.md) indexes the migrated USB
-entry points, their evidence, and the handoff to production TCP in 2B. Use the
-[Companion architecture](architecture/companion-connections.md) for target,
-factory, session, and host responsibilities, the [transport baseline](architecture/companion-transport-baseline.md)
-for protocol and backend qualification, and the [Step 9 validation record](validation/phase-2a9-integration-regression.md)
-for exact integration inputs and results.
+Start with the [Phase 2B source delivery](releases/phase-2b-delivery.md) for
+the implemented TCP entry points, controlled deployment limits, and 2C–2F
+handoffs. Use the [Companion architecture](architecture/companion-connections.md)
+for target, factory, session, and host responsibilities and the
+[transport baseline](architecture/companion-transport-baseline.md) for protocol
+and backend qualification. The [Phase 2A delivery](releases/phase-2a-delivery.md)
+and [2A integration record](validation/phase-2a9-integration-regression.md)
+preserve the earlier USB migration and its evidence.
 
 For Phase 2B, use the [direct TCP contract](protocol/tcp-transport.md), the
 [2B.2 implementation and validation](validation/phase-2b2-tcp-transport.md), and
@@ -31,8 +33,8 @@ loopback and a separate recorded data directory. See the
 The [2B.4 App integration record](validation/phase-2b4-app-tcp.md) covers
 the shared Device form, worker admission, local result projections, and
 release and exit observations. Run the App default-factory process check
-against its owned loopback fixture, then use the complete signed Release App
-in the configured macOS VM for the product flow. Keep the endpoint in the
+against its owned loopback fixture. For the signed App GUI flow, use the
+complete Release App in the configured macOS VM. Keep the endpoint in the
 guest and use a separate data directory. See the
 [App TCP software and GUI checks](testing.md#macos-app-tcp-2b4).
 
@@ -42,6 +44,12 @@ evidence stay outside the checkout. The offline subcommands never connect, and
 `execute` runs one authorized case at a time. See the
 [deployment acceptance guide](tcp-deployment-acceptance.md) and its
 [software checks](testing.md#product-tcp-deployment-acceptance-2b5).
+
+Keep the two [2B.6 TCP process gates](testing.md#tcp-integration-and-ci-evidence-2b6)
+and their outputs separate. The macOS workflow exercises the App worker with
+its default factory and builds a native CLI for the deployment loopback check.
+The [2B.6 integration record](validation/phase-2b6-integration-regression.md)
+maps local runs, observed CI status, and historical per-product evidence.
 
 ## Release tooling
 
@@ -93,11 +101,13 @@ SDK and validation sections below retain their historical versions.
 
 ## Product version and native identity (1E.2)
 
-The current Release build candidate is product `0.1.0-rc.1`, App build `9`.
-Its embedded Flutter engine omits the host library runpath. Build `7` added
-automatic GPL notices, following the engineering build `6` recorded in 1E.2. This local progression does not establish a remote
-build allocator or imply final distribution acceptance. Never reuse a build for
-changed distributable content. Keep historical evidence and stored run versions.
+Current source identity is product `0.1.0-rc.1`, App build `10`, and SQLite
+schema `1`. The frozen public Build 10 predates the 2A and 2B source changes.
+Build `9` removed the host library runpath from the embedded Flutter engine.
+Build `7` added automatic GPL notices after engineering build `6` in 1E.2.
+Allocate a new App build number when making changed distributable content.
+Keep historical evidence and stored run versions tied to their own builds.
+[Build 10 publication record](releases/phase-1e12-publication.md)
 
 The four member manifests and five internal constraints, CLI `meshctlVersion`,
 App `appBuildName` / `appBuildNumber`, and tracked native

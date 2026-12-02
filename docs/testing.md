@@ -8,7 +8,8 @@ for commands, server-side disconnect evidence, and deployment limits.
 
 The CLI suite and the shared smoke exercise explicit TCP through both product
 entry points. See [product CLI TCP](#product-cli-tcp-2b3) for the fixtures and
-software evidence boundaries.
+software evidence boundaries. The [2B.6 integration gates](#tcp-integration-and-ci-evidence-2b6)
+exercise the App worker and native CLI deployment harness on macOS.
 
 The source-only openHop peer has explicit bounded delayed-OK compatibility via
 `session.sendConfirmationSeconds`; it does not change USB defaults or require
@@ -533,7 +534,7 @@ the [first deployment qualification](validation/phase-2b1-tcp-contract.md#first-
 
 Run the App tests with the installed Flutter SDK and no hardware. The focused
 Device, Diagnostics, desktop, worker admission, and Quit tests use controlled
-fixtures to cover attempt identity, IME, and the shared gate. Run the new
+fixtures to cover attempt identity, IME, and the shared gate. Run the
 production-factory process check from the root with a new evidence directory:
 
 ```sh
@@ -587,6 +588,35 @@ Live cases are never part of CI. Run them only through the
 [deployment acceptance guide](tcp-deployment-acceptance.md) with a current
 authorization. [2B.5 record](validation/phase-2b5-tcp-deployment.md)
 
+## TCP integration and CI evidence (2B.6)
+
+Run the [App TCP process](#macos-app-tcp-2b4) and
+[native deployment loopback](#product-tcp-deployment-acceptance-2b5) checks
+in separate fresh evidence roots. Build the native CLI for the host that runs
+the second check. From `apps/meshctl`, run
+`dart build cli --target=lib/src/meshctl.dart --output=build/dist` and pass
+the whole `apps/meshctl/build/dist/bundle` from the workspace root with the
+commit that supplied its source. Use `--expected-version 0.1.0-rc.1` for the
+shared CLI smoke and add `--app-build 10` when checking source identity with
+`tool/check_product_version.py`.
+
+The arm64 `macos-app` job requires `tcp_process`, `native_cli`, and
+`tcp_deployment_loopback` in that order. The Ubuntu `check` job retains its
+source and native CLI TCP smoke. Review the process check outputs and CI
+report, workflow, and captured logs for the actual checkout and run attempt.
+For `release_ci_evidence.py collect` and `verify`, pass `--require-artifacts`
+for both jobs. Use the matching archived workflow and verifier contract for
+earlier snapshots. [CI and retention](releases/phase-1e8-ci-retention.md) ·
+[Integration results](validation/phase-2b6-integration-regression.md)
+
+The App check exercises the worker without launching a GUI. Its independent
+storage process verifies History and export after shutdown. The native CLI
+check uses an owned IPv4 loopback endpoint for the executor path, including a
+short response budget and synthetic C12 disconnect. Verify peer EOF and
+resource release from the normal process observations. Cleanup by the test
+watchdog records a failed check. Finder/AppKit LAN access, live C12, and RF
+require their own evidence.
+
 ## Shared smoke contract and CI
 
 `python3 tool/smoke_cli.py --help` describes the four required paths. Paths are
@@ -632,8 +662,9 @@ the relocated CLI assets are checked again. The separate development bundle's
 asset is also checked. No library path is redirected to a
 pub cache. Only the script-owned relocation copy is removed automatically.
 
-CI retains one Ubuntu job, fixed Flutter/action versions, locked dependencies,
-format/analyze, the existing Python suite, and all three Dart member suites.
+The Ubuntu `check` job retains fixed Flutter/action versions, locked
+dependencies, format/analyze, the Python suite, and the three pure Dart
+member suites as well as Flutter tests.
 After resolution it generates the offline dependency fixture in its member
 directory, verifies that the generated file is tracked, and rejects a diff
 before analysis/tests. It retains the two existing native builds and builds a

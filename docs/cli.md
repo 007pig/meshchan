@@ -1,14 +1,16 @@
 # Meshctl diagnostics
 
-The engineering CLI version is `0.1.0-rc.1`. The Build 10 candidate pairs the
-complete `meshctl/` directory with App `0.1.0-rc.1+10`. Use the
+The engineering CLI version is `0.1.0-rc.1`. The published Build 10 pairs the
+complete `meshctl/` directory with App `0.1.0-rc.1+10` and provides USB access.
+It comes from frozen commit `c5cd5021da5e62c60127678b650d970721263296`. Use the
 [Build 10 user guide](releases/rc1-build10-engineering-guide.md) for the
 co-located installation and native approval steps for the complete CLI. The
 [validation summary](releases/rc1-build10-validation-summary.md) records
 the installed SQLite and synthetic serial library checks. The
 [Build 9 guide](releases/rc1-engineering-guide.md) applies to the retained
-original image. The source commands and protocol details below describe the
-repository checkout.
+original image. The commands below describe the repository checkout, which
+keeps that version string and adds explicit direct TCP to the six Companion
+commands. [Phase 2B source delivery](releases/phase-2b-delivery.md)
 
 The CLI includes the 1A `ports`, `port-check`, `info`, and `watch` diagnostics
 and the 1B.7 finite `datagram send/listen/ping/respond` commands. 1B.8 adds
@@ -487,8 +489,13 @@ meshctl datagram respond --tcp-host 2001:db8::25 --tcp-port 5050 \
 ```
 
 Use direct TCP on a controlled network. The adapter exchanges raw Companion
-frames and relies on deployment access controls. See the [direct TCP contract](protocol/tcp-transport.md)
-for security, reply ownership, and qualification boundaries.
+frames and relies on deployment access controls. Establish an exclusive,
+known-quiescent start under the deployment procedure, with sole inbox access
+for receive operations. Keep operation budgets explicit where needed and
+read local write, device acceptance, peer receipt and cleanup as separate
+results. The [direct TCP contract](protocol/tcp-transport.md) and
+[2B deployment scope](releases/phase-2b-delivery.md#controlled-deployment-qualification)
+describe the evidence required before use.
 
 ## Structured output and privacy
 

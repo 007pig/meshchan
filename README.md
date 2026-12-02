@@ -24,6 +24,9 @@ deployment with an exclusive, known-quiescent start.
 [TCP guide](docs/protocol/tcp-transport.md) ·
 [2A delivery](docs/releases/phase-2a-delivery.md)
 
+Phase 2C.1 defines the macOS App BLE contract and acceptance scope.
+[2C development plan](docs/releases/phase-2c-plan.md)
+
 The [Build 9 user guide](docs/releases/rc1-engineering-guide.md),
 [release notes](docs/releases/rc1-engineering-release-notes.md), and
 [source and license index](docs/releases/rc1-engineering-source-materials.md)

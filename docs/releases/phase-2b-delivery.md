@@ -8,9 +8,16 @@ specific workflows on one controlled openHop deployment. The
 identifies each product and plan, the observed local and CI checks, and
 the evidence limits.
 
+The original plan has ten steps. The six delivery batches below retain the
+labels `2B.1`–`2B.6` and the PR history from #63 through #68. Original
+steps 7 and 8 were both delivered in batch `2B.4` (PR #66). They cover App
+TCP selection and Device Check, and App diagnostics, Cancel, and Quit,
+respectively. The [original plan reconciliation](../validation/phase-2b-original-plan-reconciliation.md)
+maps all ten steps and records the remaining deployment work.
+
 ## Software implementation and regression
 
-| Step | Delivered | Evidence |
+| Delivery batch | Delivered | Evidence |
 | --- | --- | --- |
 | 2B.1 | Direct TCP contract, typed target, lifecycle and ownership rules, and first deployment qualification ledger. | [Contract](../protocol/tcp-transport.md) · [Frozen ledger](../validation/phase-2b1-tcp-contract.md#first-deployment-qualification) |
 | 2B.2 | Production stream adapter and default factory, with framing, time budgets, bounded input, and release and local event ownership checks. | [Transport validation](../validation/phase-2b2-tcp-transport.md) |

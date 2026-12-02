@@ -10,6 +10,11 @@ management, native Wi-Fi or Ethernet firmware, or serial bridges.
 [First deployment ledger](validation/phase-2b1-tcp-contract.md#first-deployment-qualification) ·
 [2B.5 record](validation/phase-2b5-tcp-deployment.md)
 
+The [2B original plan reconciliation](validation/phase-2b-original-plan-reconciliation.md)
+records current qualification, open reservations, and the next limited App
+Device Check package. Review its [A1 admission inputs](validation/phase-2b-original-plan-reconciliation.md#a1-objective-and-inputs)
+before preparing a new deployment window.
+
 The 1B.9 [openHop development acceptance](openhop-acceptance.md) and its H0–H7
 tools stay unchanged as historical USB and development-peer evidence. This
 workflow uses separate formats and a separate tool.

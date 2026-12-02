@@ -19,7 +19,8 @@ Phase 2B.5 records the controlled deployment and 2B.6 closes the software
 regression and evidence handoff. Production BLE belongs to 2C, and saved
 connections and database migration belong to 2D.
 [TCP transport specification](../protocol/tcp-transport.md) ·
-[2B source delivery](../releases/phase-2b-delivery.md)
+[2B source delivery](../releases/phase-2b-delivery.md) ·
+[2C development plan](../releases/phase-2c-plan.md)
 
 The baseline is macOS arm64, an explicitly selected device per operation, and
 finite device checks and diagnostic tasks. CLI watch is a session observer
@@ -346,10 +347,11 @@ pair. The App's single gate and resource settlement cover both transports.
 In 2C, the factory can construct a fresh worker-local BLE proxy
 synchronously. Its asynchronous `open()` can ask the Flutter root isolate to
 validate the opaque selection, map it to a peripheral, and acquire the
-native connection. The root owns the plugin, native callbacks, and physical
+native connection. The root owns the plugin, native callbacks, and App connection
 release. The worker owns the proxy, session, gate, storage, and recording.
-The production bridge and message contract remain 2C design work. The Step 4
-tokens and bridge protocol are private to the probe.
+The [2C.1 BLE contract](../protocol/ble-transport.md) specifies the production
+bridge and release semantics for later implementation. The Step 4 tokens
+and bridge protocol remain private to the probe.
 [BLE execution location decision](../validation/phase-2a4-ble-worker.md#execution-location-decision)
 
 ## Behavior to preserve

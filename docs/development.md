@@ -18,6 +18,11 @@ and backend qualification. The [Phase 2A delivery](releases/phase-2a-delivery.md
 and [2A integration record](validation/phase-2a9-integration-regression.md)
 preserve the earlier USB migration and its evidence.
 
+For Phase 2C, use the [macOS App BLE plan](releases/phase-2c-plan.md) for
+implementation order and acceptance, the [BLE transport contract](protocol/ble-transport.md)
+for behavior, and the [2C.1 record](validation/phase-2c1-ble-contract.md)
+for reviewed source and evidence.
+
 For Phase 2B, use the [direct TCP contract](protocol/tcp-transport.md), the
 [2B.2 implementation and validation](validation/phase-2b2-tcp-transport.md), and
 the [2B.1 deployment ledger](validation/phase-2b1-tcp-contract.md#first-deployment-qualification).

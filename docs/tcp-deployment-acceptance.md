@@ -446,16 +446,17 @@ the planned and measured inventory digests,
 receipt ID and digest, plan digest, and check time. Its digest is stored with
 the receipt in the registry. Version 1 receipts, plans, summaries, and
 authorizations keep their formats. Earlier two-field sidecars with a registry
-digest remain usable. A two-field sidecar without a registry digest leaves the
-App verdict `UNVERIFIED` and preserves the historical observation. Later
-reconciliation uses only the retained measurement. A scan of the bundle today
-cannot establish what ingestion observed.
+digest remain usable. A two-field sidecar without a registry digest preserves
+the historical observation as unverified. Later reconciliation uses only the
+retained measurement. A scan of the bundle today cannot establish what
+ingestion observed.
 
 With an integrity problem, no workflow is qualified. An intact App receipt
 whose attachment is missing or changed still contributes its recorded sends
-when it identifies the attempt. A verified inventory mismatch or a confirmed
-send count above the case allocation still yields `FAIL`. The incomplete
-evidence leaves reserved work unsettled. An unreadable or changed App receipt
+when it identifies the attempt. A `touchesCompanion` conflict with the plan,
+a verified inventory mismatch, or a confirmed send count above the case
+allocation still yields `FAIL`. The incomplete evidence leaves reserved work
+unsettled. An unreadable or changed App receipt
 keeps its registry-backed attempt, with unknown sends, the planned upper bound,
 and unresolved Companion work. Pass every retest
 plan with an additional `--plan`. The top-level `products` describe the first

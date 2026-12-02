@@ -2959,14 +2959,14 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
         verdict, reasons, claims = evaluate_receipt(
             case or {'base': 'quiescence'}, receipt, plan, lambda **lookup: app_verdict_of(item['planSha256'], **lookup))
         touches = bool(case and case['touchesCompanion'])
+        confirmed_failures = []
         if receipt['touchesCompanion'] is not touches:
-            verdict, reasons = 'FAIL', reasons + ['touchesCompanion differs from the case definition']
+            confirmed_failures.append('touchesCompanion differs from the case definition')
         unresolved = receipt['unresolvedRemoteWork'] if item['attachmentsVerified'] else None
         settled = unresolved is False
-        sends_exceed_allocation = False
         if is_app:
             if item['appIntegrity'] == 'changed':
-                verdict, reasons = 'FAIL', reasons + ['App bundle inventory was not independently verified at ingest']
+                confirmed_failures.append('App bundle inventory was not independently verified at ingest')
             elif item['appIntegrity'] != 'verified':
                 explanation = {
                     'unavailable': 'The App bundle inventory could not be measured at ingest.',
@@ -2978,7 +2978,8 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             limit = APP_SEND_LIMITS[case['base']]
             sends = receipt['body'].get('appSends')
             known = sends if type(sends) is int and sends >= 0 else None
-            sends_exceed_allocation = known is not None and known > limit
+            if known is not None and known > limit:
+                confirmed_failures.append('App sends exceed the case allocation')
             start = parse_utc(receipt['startedUtc'], 'startedUtc')
             app_invocations[key] = _app_invocation(key[0], case, known)
             # App runs are operator driven; apply the executor's start gate afterward.
@@ -2995,11 +2996,10 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                 if verdict == 'PASS':
                     verdict = 'UNCONFIRMED'
         if not item['attachmentsVerified']:
-            reasons += ['retained receipt attachments are incomplete or changed']
-            if item['appIntegrity'] != 'changed':
-                verdict = 'UNVERIFIED'
-        if sends_exceed_allocation:
-            verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
+            verdict, reasons = 'UNVERIFIED', reasons + ['retained receipt attachments are incomplete or changed']
+        # Apply failures established by intact evidence after the proof checks.
+        if confirmed_failures:
+            verdict, reasons = 'FAIL', reasons + confirmed_failures
         item['verdict'] = verdict
         verdicts[verdict_key] = {
             'base': case['base'] if case else 'quiescence', 'caseId': item['caseId'], 'kind': receipt['kind'],

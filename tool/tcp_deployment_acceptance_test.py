@@ -1870,6 +1870,39 @@ class ExecutionTest(unittest.TestCase):
         # The catalog value still places the attempt on the Companion timeline.
         self.assertTrue(any(t['caseId'] == 'A1-app-check' for t in self.h.state(self.plan_path)['timeline']))
 
+    def test_missing_app_evidence_does_not_mask_a_conflicting_touch_flag(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        case = 'A1-app-check'
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', self.check_body(),
+                                source='operator-controlled-observation', touches=False, evidence_files=[attachment],
+                                started=acceptance.utc(), ended=acceptance.utc())
+        retained = folder / acceptance._attachment_name(attachment)
+        for defect in ('missing attachment', 'unbound inventory'):
+            with self.subTest(defect=defect), NoNetwork():
+                if defect == 'missing attachment':
+                    retained.unlink()
+                else:
+                    shutil.copyfile(attachment['path'], retained)
+                    sidecar = folder / 'app-integrity.json'
+                    measured = json.loads(sidecar.read_bytes())
+                    sidecar.write_bytes(acceptance.canonical({
+                        key: measured[key] for key in ('checkedUtc', 'inventory')
+                    }))
+                    entries = acceptance.read_registry(self.h.evidence)
+                    del entries[-1]['appIntegritySha256']
+                    (self.h.evidence / 'registry.jsonl').write_text(
+                        ''.join(json.dumps(entry) + '\n' for entry in entries))
+
+                summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+                verdict = summary['cases'][case]
+                self.assertEqual(summary['integrity']['ok'], defect == 'unbound inventory')
+                self.assertEqual(verdict['verdict'], 'FAIL')
+                self.assertIn('touchesCompanion differs from the case definition', verdict['reasons'])
+                self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+                reason = 'attachments are incomplete' if defect == 'missing attachment' else 'inventory record is unbound'
+                self.assertTrue(any(reason in text for text in verdict['reasons']))
+
     def test_other_deployment_evidence_is_not_pooled(self):
         self.h.exclusive(self.plan_path, self.sha)
         auth = self.h.authorize(self.sha, ['C1-info'])

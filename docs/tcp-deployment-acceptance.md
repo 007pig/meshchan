@@ -438,8 +438,11 @@ digests map to the same filename on a case-insensitive, Unicode-normalizing
 volume, ingestion rejects the receipt before copying.
 
 App qualification requires both the receipt's reported signature check and a
-successful local inventory measurement recorded at ingestion. The version 2
-`app-integrity.json` sidecar records the planned and measured inventory digests,
+successful local inventory measurement recorded at ingestion. The planned App
+inventory must match its recorded SHA-256 digest. If an App receipt has no
+available matching plan, reconciliation reports an integrity error until the
+operator supplies the plan. The version 2 `app-integrity.json` sidecar records
+the planned and measured inventory digests,
 receipt ID and digest, plan digest, and check time. Its digest is stored with
 the receipt in the registry. Version 1 receipts, plans, summaries, and
 authorizations keep their formats. Earlier two-field sidecars with a registry
@@ -450,8 +453,10 @@ cannot establish what ingestion observed.
 
 With an integrity problem, no workflow is qualified. An intact App receipt
 whose attachment is missing or changed still contributes its recorded sends
-when it identifies the attempt, but cannot settle reserved work. An unreadable
-or changed App receipt keeps its registry-backed attempt, with unknown sends,
+when it identifies the attempt. A confirmed send count above the case
+allocation still yields `FAIL`. The incomplete evidence leaves reserved work
+unsettled. An unreadable or changed App receipt keeps its registry-backed
+attempt, with unknown sends,
 the planned upper bound, and unresolved Companion work. Pass every retest
 plan with an additional `--plan`. The top-level `products` describe the first
 supplied plan used to select matching product inventories. Use each attempt's

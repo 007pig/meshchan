@@ -1481,6 +1481,93 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(state['verdicts'][f'{self.sha}:A1-app-check']['verdict'], 'UNVERIFIED')
         self.assertIn('App integrity record for A1-app-check is missing, malformed or changed', state['problems'])
 
+    def test_inconsistent_planned_app_inventory_blocks_validation_and_ingest(self):
+        self.plan['products']['app']['inventory']['Contents/MacOS/Meshchan'] = '0' * 64
+        self.plan_path.write_bytes(acceptance.canonical(self.plan))
+        _, self.sha = acceptance.load_plan(self.plan_path)
+        with NoNetwork():
+            with self.assertRaisesRegex(acceptance.AcceptanceError, 'App inventory.*digest'):
+                acceptance.validate_plan(self.plan)
+            with self.assertRaisesRegex(acceptance.AcceptanceError, 'App inventory.*digest'):
+                self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                               source='operator-controlled-observation', touches=True)
+        self.assertEqual(acceptance.read_registry(self.h.evidence), [])
+        self.assertFalse((self.h.evidence / 'receipts').exists())
+
+    def test_retained_app_measurement_cannot_confirm_an_inconsistent_plan(self):
+        app = self.plan['products']['app']
+        app['inventory']['Contents/MacOS/Meshchan'] = '0' * 64
+        self.plan_path.write_bytes(acceptance.canonical(self.plan))
+        _, self.sha = acceptance.load_plan(self.plan_path)
+        self.h.exclusive(self.plan_path, self.sha)
+        # Model a v2 sidecar registered before the plan's inventory was checked.
+        with NoNetwork(), mock.patch.object(
+            acceptance, '_planned_app_inventory_digest', return_value=app['inventorySha256']
+        ):
+            self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                           source='operator-controlled-observation', touches=True,
+                           started=acceptance.utc(), ended=acceptance.utc())
+            self.assertEqual(acceptance.summarize(self.h.evidence, [self.plan_path])
+                             ['workflows']['appCheck']['status'], 'QUALIFIED')
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+        self.assertEqual(summary['applicationSends'], {'known': 0, 'upperBound': 0, 'allKnown': True})
+
+    def test_unavailable_app_receipt_plan_blocks_qualification_and_execution(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        self.h.receipt(self.plan_path, self.sha, 'A1-app-check', 'app', self.check_body(),
+                       source='operator-controlled-observation', touches=True,
+                       started=acceptance.utc(), ended=acceptance.utc())
+        second_path, _, second_sha = self.h.plan(lambda data: data['run'].update(planRevision=2))
+        case = 'A3-app-cancel'
+        folder = self.h.receipt(second_path, second_sha, case, 'app', dict(self.app_common(), appSends=1),
+                                source='operator-controlled-observation', touches=True, unresolved=True,
+                                started=acceptance.utc(), ended=acceptance.utc())
+        entries = acceptance.read_registry(self.h.evidence)
+        del entries[-1]['planPath']
+        registry = self.h.evidence / 'registry.jsonl'
+        registry.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertIn(f'Retained App receipt for {case} has no available matching plan',
+                          summary['integrity']['problems'])
+            self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+            self.assertTrue(acceptance.summarize(self.h.evidence, [self.plan_path, second_path])['integrity']['ok'])
+
+            (folder / 'app-integrity.json').unlink()
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertEqual(summary['workflows']['appCheck']['status'], 'UNVERIFIED')
+            with self.assertRaisesRegex(acceptance.AcceptanceError, 'Reconcile evidence integrity'):
+                self.h.run(self.plan_path, 'C1-info', self.h.authorize(self.sha, ['C1-info']))
+
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path, second_path])
+            self.assertFalse(summary['integrity']['ok'])
+            self.assertIn(f'App integrity record for {case} is missing, malformed or changed',
+                          summary['integrity']['problems'])
+            self.assertEqual(summary['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+
+    def test_missing_app_attachment_keeps_confirmed_send_overrun(self):
+        self.h.exclusive(self.plan_path, self.sha)
+        case = 'A1-app-check'
+        attachment = self.observed_attachment()[0]
+        folder = self.h.receipt(self.plan_path, self.sha, case, 'app', dict(self.check_body(), appSends=1),
+                                source='operator-controlled-observation', touches=True, evidence_files=[attachment],
+                                started=acceptance.utc(), ended=acceptance.utc())
+        (folder / acceptance._attachment_name(attachment)).unlink()
+        with NoNetwork():
+            summary = acceptance.summarize(self.h.evidence, [self.plan_path])
+        self.assertFalse(summary['integrity']['ok'])
+        self.assertEqual(summary['cases'][case]['verdict'], 'FAIL')
+        self.assertIn('App sends exceed the case allocation', summary['cases'][case]['reasons'])
+        self.assertIn('retained receipt attachments are incomplete or changed', summary['cases'][case]['reasons'])
+        self.assertEqual(summary['workflows']['appCheck']['status'], 'NOT_QUALIFIED')
+        self.assertEqual(summary['applicationSends'], {'known': 1, 'upperBound': 1, 'allKnown': True})
+
     def test_app_measurement_offline_binds_the_receipt_and_does_not_rescan(self):
         self.h.exclusive(self.plan_path, self.sha)
         case = 'A1-app-check'

@@ -543,6 +543,16 @@ def product_identity(data):
     return identity
 
 
+def _planned_app_inventory_digest(plan):
+    app = plan['products'].get('app')
+    if app is None:
+        return None
+    files = app.get('inventory') if isinstance(app, dict) else None
+    if not isinstance(files, dict) or sha256(canonical(files)) != app.get('inventorySha256'):
+        raise AcceptanceError('Planned App inventory does not match its SHA-256 digest.')
+    return app['inventorySha256']
+
+
 def _case_products(case):
     products = {'app'} if case['kind'] == 'app' else set()
     for invocation in case.get('invocations') or []:
@@ -1010,6 +1020,7 @@ def validate_plan(plan, only=None):
     """Offline: rebuild every ready case from its recipe and compare it byte for byte."""
     if not any(item['field'] == 'run.evidenceRoot' for item in plan['missing']):
         _planned_evidence_root(plan)
+    _planned_app_inventory_digest(plan)
     known = {entry['base']: entry for entry in CATALOG}
     seen = set()
     report = {}
@@ -2250,7 +2261,7 @@ def _retain_receipt(root, plan_path, plan, plan_sha, receipt, raw, attachments, 
     app_integrity = None
     if receipt['kind'] == 'app':
         app = plan['products'].get('app') or {}
-        planned = app.get('inventorySha256')
+        planned = _planned_app_inventory_digest(plan)
         try:
             observed = sha256(canonical(inventory(app['bundle']))) if app else None
         except (OSError, AcceptanceError):
@@ -2285,6 +2296,7 @@ def _retained_attachment_matches(path, digest):
 
 
 def _retained_app_integrity(folder, entry, plan):
+    planned = _planned_app_inventory_digest(plan)
     path = folder / 'app-integrity.json'
     if path.is_symlink() or not path.is_file():
         raise AcceptanceError('App integrity record is missing or is not a retained file.')
@@ -2299,7 +2311,6 @@ def _retained_app_integrity(folder, entry, plan):
             raise AcceptanceError('Unknown App inventory result.')
         return 'unbound' if expected is None else record['inventory']
     identity = {key: entry[key] for key in ('planSha256', 'receiptId', 'receiptSha256')}
-    planned = (plan['products'].get('app') or {}).get('inventorySha256')
     identity['plannedInventorySha256'] = planned
     _require_keys(record, 'App integrity record',
                   ('version', 'checkedUtc', 'inventory', 'observedInventorySha256', *identity))
@@ -2744,11 +2755,15 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             elif attachments_ok and receipt['kind'] == 'raw-rf' and 'listenerEvidenceSha256' not in receipt['body']:
                 rf_originals[(*receipt_key, entry['receiptId'])] = receipt
             app_integrity = None
-            if receipt['kind'] == 'app' and (plan := plans.get(entry['planSha256'])) is not None:
-                try:
-                    app_integrity = _retained_app_integrity(folder, entry, plan)
-                except (OSError, ValueError):
-                    problems.append(f"App integrity record for {entry['caseId']} is missing, malformed or changed")
+            if receipt['kind'] == 'app':
+                plan = plans.get(entry['planSha256'])
+                if plan is None:
+                    problems.append(f"Retained App receipt for {entry['caseId']} has no available matching plan")
+                else:
+                    try:
+                        app_integrity = _retained_app_integrity(folder, entry, plan)
+                    except (OSError, ValueError):
+                        problems.append(f"App integrity record for {entry['caseId']} is missing, malformed or changed")
             receipts.append({'caseId': entry['caseId'], 'planSha256': entry['planSha256'], 'receipt': receipt,
                              'receiptId': entry['receiptId'], 'folder': folder, 'attachmentsVerified': attachments_ok,
                              'appIntegrity': app_integrity})
@@ -2948,6 +2963,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             verdict, reasons = 'FAIL', reasons + ['touchesCompanion differs from the case definition']
         unresolved = receipt['unresolvedRemoteWork'] if item['attachmentsVerified'] else None
         settled = unresolved is False
+        sends_exceed_allocation = False
         if is_app:
             if item['appIntegrity'] == 'changed':
                 verdict, reasons = 'FAIL', reasons + ['App bundle inventory was not independently verified at ingest']
@@ -2962,8 +2978,7 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
             limit = APP_SEND_LIMITS[case['base']]
             sends = receipt['body'].get('appSends')
             known = sends if type(sends) is int and sends >= 0 else None
-            if known is not None and known > limit:
-                verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
+            sends_exceed_allocation = known is not None and known > limit
             start = parse_utc(receipt['startedUtc'], 'startedUtc')
             app_invocations[key] = _app_invocation(key[0], case, known)
             # App runs are operator driven; apply the executor's start gate afterward.
@@ -2981,6 +2996,8 @@ def evaluate_evidence(root, extra_plans=(), digest=None):
                     verdict = 'UNCONFIRMED'
         if not item['attachmentsVerified']:
             verdict, reasons = 'UNVERIFIED', reasons + ['retained receipt attachments are incomplete or changed']
+        if sends_exceed_allocation:
+            verdict, reasons = 'FAIL', reasons + ['App sends exceed the case allocation']
         item['verdict'] = verdict
         verdicts[verdict_key] = {
             'base': case['base'] if case else 'quiescence', 'caseId': item['caseId'], 'kind': receipt['kind'],

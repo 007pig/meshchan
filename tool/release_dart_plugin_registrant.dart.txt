@@ -1,0 +1,27 @@
+// Run with the selected Flutter SDK's flutter_tools package configuration.
+// The SDK's own generator supplies the same input as the App kernel target.
+import 'package:flutter_tools/src/base/template.dart';
+import 'package:flutter_tools/src/cache.dart';
+import 'package:flutter_tools/src/context_runner.dart';
+import 'package:flutter_tools/src/dart/package_map.dart';
+import 'package:flutter_tools/src/flutter_plugins.dart';
+import 'package:flutter_tools/src/globals.dart' as globals;
+import 'package:flutter_tools/src/isolated/mustache_template.dart';
+import 'package:flutter_tools/src/project.dart';
+
+Future<void> main(List<String> args) async {
+  Cache.flutterRoot = args.single;
+  await runInContext(() async {
+    final directory = globals.fs.currentDirectory;
+    final project = FlutterProject.fromDirectory(directory);
+    final config = await loadPackageConfigWithLogging(
+      findPackageConfigFileOrDefault(directory),
+      logger: globals.logger,
+    );
+    await generateMainDartWithPluginRegistrant(
+      project,
+      config,
+      directory.childDirectory('lib').childFile('main.dart'),
+    );
+  }, overrides: {TemplateRenderer: () => const MustacheTemplateRenderer()});
+}

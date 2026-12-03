@@ -30,6 +30,10 @@ from candidate_common import ROOT, digest, production_closure, versions
 PRODUCTS = ('meshchan_app', 'meshctl')
 FIRST_PARTY = {'meshchan_app', 'meshctl', 'meshchan_core', 'meshcore_link'}
 NOTICE = re.compile(r'^(license|copying|notice|copyright)([._-].*)?$', re.I)
+DARWIN_BLE_NAME = 'bluetooth_low_energy_darwin'
+DARWIN_BLE_VERSION = '6.2.1'
+DARWIN_BLE_PATH = 'third_party/'+DARWIN_BLE_NAME
+DARWIN_BLE_ARCHIVE = f'{DARWIN_BLE_NAME}-{DARWIN_BLE_VERSION}.tar.gz'
 VM_SKILL = '.agents/skills/macos-vm-gui-testing/'
 RELEASE_ENTRY_SOURCE_FILES = ('.gitignore', 'tool/build_release.py', 'docs/releases/phase-1e4-build.md',
                               'docs/macos-vm-gui-testing.md',
@@ -46,6 +50,11 @@ SHADER_INCLUDE_SOURCE = 'engine/src/flutter/impeller/compiler/shader_lib'
 FRAMEWORK_SHADERS = ('packages/flutter/lib/src/material/shaders/ink_sparkle.frag',
                      'packages/flutter/lib/src/widgets/shaders/stretch_effect.frag')
 PACKAGE_CONFIG = '.dart_tool/package_config.json'
+APP_DART_PLUGIN_REGISTRANT = 'apps/meshchan_app/.dart_tool/flutter_build/dart_plugin_registrant.dart'
+APP_DART_PLUGIN_REGISTRANT_EVIDENCE = 'app-dart-plugin-registrant.dart'
+DART_PLUGIN_REGISTRANT_RECIPE = 58
+APP_COMPILER_PACKAGE_CONFIG_EVIDENCE = 'app-compiler-package-config.json'
+APP_REGISTRANT_PACKAGE_URI_RECIPE = 59
 HOOK_CACHE = '.dart_tool/hooks_runner'
 NATIVE_HOOK_SNAPSHOT = 'native-hooks'
 FRESH_HOOK_RECIPE = 45
@@ -298,12 +307,22 @@ def flutter_shader_includes(shader, app, root, sdk_includes, *, external_roots=(
     return local
 
 
-def compilation_inputs(root, members, *, flutter=None):
+def darwin_ble_root(root, entry):
+    if (entry.get('source') != 'path' or entry.get('version') != DARWIN_BLE_VERSION
+            or entry.get('description') != {'path': DARWIN_BLE_PATH, 'relative': True}):
+        raise ValueError('Darwin BLE source requires the reviewed workspace path and version')
+    folder = root/DARWIN_BLE_PATH
+    if folder.resolve() != folder or not folder.is_dir():
+        raise ValueError('Darwin BLE source must be a physical directory in the workspace')
+    return folder
+
+
+def compilation_inputs(root, members, *, flutter=None, lock=None):
     """Derive product inputs from source layout/pubspecs, never a build record.
 
     SDK, hosted native hooks and generated build settings have separate identity
-    checks. This inventory covers first-party source, generation configuration,
-    declared resources and stable native project inputs for both macOS products.
+    checks. This inventory covers repository-controlled source, generation
+    configuration, declared resources and stable native project inputs.
     """
     if set(members) != FIRST_PARTY:
         raise ValueError('Compilation inventory requires four workspace members')
@@ -380,6 +399,12 @@ def compilation_inputs(root, members, *, flutter=None):
                                            'macos/Runner.xcodeproj/project.pbxproj'))
         elif name == 'meshctl':
             files.add(folder/'bin/meshctl.dart')
+    if entry := (lock or {}).get('packages', {}).get(DARWIN_BLE_NAME):
+        folder = darwin_ble_root(root, entry)
+        add(folder/'pubspec.yaml')
+        add_declarations(folder)
+        add(folder/'lib')
+        add(folder/'darwin', native=True)
     if flutter is not None:
         for relative in FRAMEWORK_SHADERS:
             shader = flutter/relative
@@ -497,6 +522,28 @@ def verify_build_receipt(root, path, inputs, checksums, app, cli):
             if not stat.S_ISREG(companion.lstat().st_mode) or digest(companion) != receipt[key]:
                 raise ValueError('Build receipt binding differs for '+name)
             companions[name] = companion
+    if receipt.get('recipeVersion', 0) >= DART_PLUGIN_REGISTRANT_RECIPE:
+        prebuild = receipt_prebuild_identities(path, receipt)
+        configuration = prebuild.get('configuration', {})
+        if not isinstance(configuration, dict):
+            raise ValueError('Invalid generated configuration in the prebuild evidence')
+        if APP_DART_PLUGIN_REGISTRANT in configuration:
+            order = [step.get('name') for step in receipt.get('steps', [])]
+            names = ('configure-release', 'generate-dart-plugin-registrant', 'app-build')
+            if not (all(order.count(name) == 1 for name in names)
+                    and order.index(names[0]) < order.index(names[1]) < order.index(names[2])):
+                raise ValueError('Build receipt lacks prebuild Dart plugin registrant generation')
+            name = APP_DART_PLUGIN_REGISTRANT_EVIDENCE
+            registrant = require_material_file(path.parent, name)
+            if digest(registrant) != configuration[APP_DART_PLUGIN_REGISTRANT]:
+                raise ValueError('Generated Dart plugin registrant differs from the prebuild configuration')
+            companions[name] = registrant
+            if receipt['recipeVersion'] >= APP_REGISTRANT_PACKAGE_URI_RECIPE:
+                name = APP_COMPILER_PACKAGE_CONFIG_EVIDENCE
+                app_package_config = require_material_file(path.parent, name)
+                if digest(app_package_config) != prebuild.get('appCompilerPackageConfigSha256'):
+                    raise ValueError('App compiler package config differs from the prebuild evidence')
+                companions[name] = app_package_config
     if compiler := companions.get('compiler-inputs.json'):
         report = json.loads(compiler.read_text())
         if receipt.get('recipeVersion', 0) >= 41:
@@ -756,7 +803,7 @@ def validate_product_link(folder, link):
     return target
 
 
-def product_inventory(folder):
+def product_inventory(folder, *, link_validator=validate_product_link):
     """Record all product modes and bytes without opening special entries."""
     root_mode = folder.lstat().st_mode
     if not stat.S_ISDIR(root_mode):
@@ -773,7 +820,7 @@ def product_inventory(folder):
             metadata = path.lstat()
             mode = metadata.st_mode
             if stat.S_ISLNK(mode):
-                entry = {'type': 'symlink', 'symlink': validate_product_link(folder, path)}
+                entry = {'type': 'symlink', 'symlink': link_validator(folder, path)}
             elif stat.S_ISDIR(mode):
                 entry = {'type': 'directory'}
             elif stat.S_ISREG(mode):
@@ -1255,6 +1302,55 @@ class Collector:
         if relative is not None:
             self.put('licenses/'+name+'/'+relative, originals[relative], url, relative)
 
+    def darwin_ble_sources(self, entry, root_uri, package, folder, source_hashes):
+        root = self.args.repo
+        uri = urlparse(root_uri)
+        if (folder != darwin_ble_root(root, entry) or uri.scheme != 'file' or uri.netloc or uri.query
+                or uri.fragment or Path(unquote(uri.path)) != folder):
+            raise ValueError('Resolved Darwin BLE source differs from the reviewed workspace path')
+        pin = json.loads((root/'tool/release_materials_sources.json').read_text())[DARWIN_BLE_ARCHIVE]
+        url = pin['url']
+        if (url != 'https://pub.dev/api/archives/'+DARWIN_BLE_ARCHIVE
+                or not re.fullmatch('[0-9a-f]{64}', pin['sha256'])
+                or not re.fullmatch('[0-9a-f]{40}', pin['upstreamCommit'])):
+            raise ValueError('Invalid original Darwin BLE source pin')
+        archive = self.fetch(url, DARWIN_BLE_ARCHIVE).read_bytes()
+        if sha(archive) != pin['sha256']:
+            raise ValueError('Original Darwin BLE archive changed during material collection')
+        prefix = DARWIN_BLE_PATH+'/'
+        derivative = {name.removeprefix(prefix): value for name, value in source_hashes.items()
+                      if name.startswith(prefix)}
+        if not {'LICENSE', 'MESHCHAN_SOURCE.md', 'pubspec.yaml'} <= derivative.keys():
+            raise ValueError('Source snapshot lacks Darwin BLE derivative provenance or license')
+        originals = {}
+        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
+            for member in tar:
+                if member.isdir():
+                    continue
+                path = safe(member.name.removeprefix('./'))
+                if not member.isfile() or path in originals:
+                    raise ValueError('Unsupported or duplicate Darwin BLE archive member: '+path)
+                originals[path] = tar.extractfile(member).read()
+        notice_paths = tuple(flutter_package_notice_paths(root_uri, package.get('packageUri', ''), folder))
+        notice = hosted_notice_identity(root_uri, package, folder)
+        selected = verify_hosted_notice(DARWIN_BLE_NAME, notice, notice_paths, originals,
+                                        case_sensitive=hosted_notice_case_sensitive(folder))
+        if selected is None or 'LICENSE' not in originals:
+            raise ValueError('Missing original Darwin BLE license')
+        notices = []
+        for path, data in sorted(originals.items()):
+            if is_notice_declaration(PurePosixPath(path).name):
+                target = require_material_file(folder, path)
+                if derivative.get(path) != sha(data) or digest(target) != sha(data):
+                    raise ValueError('Modified or missing original Darwin BLE declaration: '+path)
+                notices.append(self.put('licenses/'+DARWIN_BLE_NAME+'/'+path, data, url, path))
+        original_archive = self.put('source-materials/archives/'+DARWIN_BLE_ARCHIVE, archive, url, DARWIN_BLE_ARCHIVE)
+        return {'identity': 'Meshchan Darwin BLE derivative', 'root': DARWIN_BLE_PATH,
+                'sourceSnapshot': 'source-materials/meshchan/meshchan-source.tar.gz',
+                'sourceInputHashes': derivative, 'noticeFiles': notices,
+                'upstreamLicenseExpression': 'MIT', 'meshchanLicenseExpression': 'GPL-3.0-only',
+                'originalArchive': {**pin, 'file': original_archive}}
+
     def collect(self):
         a, root, flutter = self.args, self.args.repo, self.args.flutter
         self.project = json.loads((root/'docs/releases/project-license-decision.json').read_text())
@@ -1278,8 +1374,9 @@ class Collector:
         config = json.loads(config_bytes)
         inputs = json.loads(run(input_parser_argv(root, dart/'bin/dart'), root))
         graph = json.loads(run([dart/'bin/dart', 'pub', 'deps', '--json'], root))
-        locations = {p['name']: Path(unquote(urlparse(urljoin(config_path.as_uri(), p['rootUri'])).path)).resolve()
-                     for p in config['packages']}
+        configured_packages = {p['name']: p for p in config['packages']}
+        locations = {name: Path(unquote(urlparse(urljoin(config_path.as_uri(), p['rootUri'])).path)).resolve()
+                     for name, p in configured_packages.items()}
         locked_packages = inputs['lock'].get('packages', {})
         hosted_notices, hosted_notice_paths, notice_case = {}, {}, {}
         for p in config['packages']:
@@ -1323,7 +1420,7 @@ class Collector:
         if any(plist.get(k) != v for k, v in expected.items()):
             raise ValueError('App candidate version mismatch')
         # Bind candidate inputs to independently recorded build-time hashes.
-        required_inputs = compilation_inputs(root, inputs['members'], flutter=flutter)
+        required_inputs = compilation_inputs(root, inputs['members'], flutter=flutter, lock=inputs['lock'])
         archive_inputs = required_inputs
         products['requiredCompilationInputs'] = required_inputs
         if record.exists():
@@ -1430,6 +1527,14 @@ class Collector:
                                                     compiler_files=hosted_inputs.get(name), native_files=native_inputs.get(name),
                                                     notice=hosted_notices[name], notice_paths=hosted_notice_paths[name],
                                                     case_sensitive=notice_case[name])
+            elif name == DARWIN_BLE_NAME and component['source'] == 'path':
+                if component['products'] != ['meshchan_app']:
+                    raise ValueError('Darwin BLE dependency must belong only to the App')
+                package = configured_packages[name]
+                root_uri = urljoin(config_path.as_uri(), package['rootUri'])
+                component['derivative'] = self.darwin_ble_sources(locked_packages[name], root_uri, package, folder,
+                                                                  source_hashes)
+                component['noticeFiles'] = component['derivative']['noticeFiles']
             elif component['source'] == 'sdk':
                 if not folder.is_relative_to(flutter):
                     raise ValueError('SDK package outside selected Flutter SDK: '+name)
@@ -1446,6 +1551,7 @@ class Collector:
             else:
                 raise ValueError('Unreviewed dependency source: '+name)
             component['licenseExpression'] = {'libserialport_plus': 'MIT', 'sqlite3': 'MIT',
+                DARWIN_BLE_NAME: 'MIT AND GPL-3.0-only',
                 'material_ui': 'BSD-3-Clause', 'flutter': 'BSD-3-Clause',
                 'flutter_localizations': 'BSD-3-Clause'}.get(name)
             if name in ('libserialport_plus', 'sqlite3') and component['version'] != {'libserialport_plus': '1.0.5', 'sqlite3': '3.9.1'}[name]:
@@ -1604,6 +1710,11 @@ class Collector:
                 'Third-party licenses remain applicable.\n\nNative libserialport')
         for c in scope['components']:
             notices += f"| {c['name']} | {c['version']} | {', '.join(c['products'])} | {c['role']} | licenses/{c['name']}/ |\n"
+        if any(c.get('derivative') for c in scope['components']):
+            notices += ('\nDarwin BLE uses the Meshchan derivative of the upstream MIT package. '
+                        'Meshchan additions and modifications follow GPL-3.0-only. '
+                        f'The original Pub release is in source-materials/archives/{DARWIN_BLE_ARCHIVE}. '
+                        f'The derivative is in {DARWIN_BLE_PATH} in the Meshchan source snapshot.\n')
         notices += ('\nApp engine/Dart aggregate: licenses/sky_engine/LICENSE. CLI uses the same official '
                     'SDK-wide aggregate, separately bound to AOT runtime sections and SDK revision.\n')
         notices += ('\nMaterial Icons font: Copyright 2019 Google LLC. All Rights Reserved. '
@@ -1644,7 +1755,8 @@ class Collector:
     def gpl_sources(self, source_hashes, sdk, required_inputs, *, source_metadata=None):
         root, flutter = self.args.repo, self.args.flutter
         names = [n for n in source_hashes if n in ('README.md', 'CLA.md', 'CONTRIBUTING.md', 'pubspec.yaml',
-            'pubspec.lock', 'analysis_options.yaml') or n.startswith(('apps/', 'packages/', 'tool/', '.github/'))
+            'pubspec.lock', 'analysis_options.yaml') or n.startswith(('apps/', 'packages/', 'tool/', '.github/',
+                                                                     DARWIN_BLE_PATH+'/'))
             or ('/' not in n and is_notice_declaration(n))
             or n in RELEASE_ENTRY_SOURCE_FILES
             or n in ('docs/development.md', 'docs/releases/phase-1e3-licenses.md',

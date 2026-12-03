@@ -17,6 +17,28 @@ SPEC.loader.exec_module(host)
 
 
 class CollectionTest(unittest.TestCase):
+    def test_passive_ble_verification_requires_every_stage_and_exact_counts(self):
+        observations = [
+            {'verification': 'meshchan.ble.passive.2c2', 'stage': stage, 'passed': True,
+             'state': 'uninitialized', 'authorization': 'unknown',
+             'centralAllocations': 0, 'peripheralAllocations': 0}
+            for stage in ('registered', 'offlineReady', 'beforeQuit')
+        ]
+        self.assertEqual(host.verify_passive_ble_reports([*observations, {'runtime': 'shutdown'}]),
+                         observations)
+        invalid = [
+            observations[1:],
+            list(reversed(observations)),
+            [*observations, observations[-1]],
+            [*observations[:2], {**observations[-1], 'centralAllocations': 1}],
+            [*observations[:2], {**observations[-1], 'peripheralAllocations': False}],
+            [*observations[:2], {**observations[-1], 'authorization': 'notDetermined'}],
+            [*observations[:2], {**observations[-1], 'passed': False}],
+        ]
+        for reports in invalid:
+            with self.subTest(reports=reports), self.assertRaises(ValueError):
+                host.verify_passive_ble_reports(reports)
+
     def test_fixture_is_collected_only_after_explicit_os_exit(self):
         for state, error in [('live', ''), ('closed', ''), ('unknown', ''), ('closed', 'ps denied')]:
             with self.subTest(state=state, error=error), tempfile.TemporaryDirectory() as directory:

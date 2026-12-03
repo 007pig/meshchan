@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'app.dart';
+import 'ble/ble_backend.dart';
+import 'ble/darwin_ble_backend.dart';
 import 'desktop/commands.dart';
 import 'desktop/host_dispatch.dart';
 import 'drafts/quit_coordinator.dart';
@@ -15,6 +17,7 @@ import 'platform_probe.dart';
 import 'probe_request.dart';
 import 'launch_configuration.dart';
 import 'runtime/controller.dart';
+import 'runtime/protocol.dart';
 import 'runtime/verification.dart';
 
 const _hostChannel = MethodChannel('org.meshchan.host/platform');
@@ -108,6 +111,19 @@ void main(List<String> arguments) {
       );
       return;
     }
+    // The App root owns this backend. Construction installs only the channel
+    // handler. Future explicit scan admission will call activate().
+    final bleBackend = DarwinBleBackend();
+    Future<void>? lastBleReceipt;
+    StreamSubscription<RuntimeSnapshot>? bleVerification;
+    void recordBleFacts(String stage) {
+      final previous = lastBleReceipt;
+      lastBleReceipt = () async {
+        await previous;
+        await _publishBlePassiveFacts(bleBackend, stage);
+      }();
+    }
+
     // Explicit verification-only directory barrier. It owns no resources and
     // is released after quit intent is saved, making startup races repeatable.
     final directoryGate =
@@ -130,6 +146,15 @@ void main(List<String> arguments) {
       },
       fixtureWrites: config.verification == 'write',
     );
+    if (config.verifyPassiveBle) {
+      recordBleFacts('registered');
+      bleVerification = runtime.changes.listen((snapshot) {
+        if (snapshot.phase == RuntimePhase.ready) {
+          unawaited(bleVerification?.cancel());
+          recordBleFacts('offlineReady');
+        }
+      });
+    }
     final quitCoordinator = DraftQuitCoordinator(
       runtime,
       afterShutdownIntent: () {
@@ -161,6 +186,11 @@ void main(List<String> arguments) {
         final result = await runtime.shutdown();
         if (!reportedShutdown) {
           reportedShutdown = true;
+          if (config.verifyPassiveBle) {
+            await bleVerification?.cancel();
+            recordBleFacts('beforeQuit');
+            await lastBleReceipt;
+          }
           try {
             stdout.writeln(
               jsonEncode({
@@ -182,6 +212,7 @@ void main(List<String> arguments) {
             // Logging cannot change the already confirmed resource conclusion.
           }
         }
+        if (result.canExit) await bleBackend.detach();
         return result.canExit;
       },
       onFailure: runtime.reportHostFailure,
@@ -273,6 +304,36 @@ void main(List<String> arguments) {
         home: Scaffold(body: Center(child: Text(error.message))),
       ),
     );
+  }
+}
+
+Future<void> _publishBlePassiveFacts(BleBackend backend, String stage) async {
+  final report = <String, Object?>{
+    'verification': 'meshchan.ble.passive.2c2',
+    'stage': stage,
+    'passed': false,
+  };
+  try {
+    final facts = await backend.snapshot().timeout(const Duration(seconds: 3));
+    report.addAll({
+      'state': facts.state.name,
+      'authorization': facts.authorization.name,
+      'centralAllocations': facts.centralAllocations,
+      'peripheralAllocations': facts.peripheralAllocations,
+      'passed':
+          facts.state == BleAdapterState.uninitialized &&
+          facts.authorization == BleAuthorization.unknown &&
+          facts.centralAllocations == 0 &&
+          facts.peripheralAllocations == 0,
+    });
+  } catch (_) {
+    report['error'] = 'ble_passive_observation_failed';
+  }
+  try {
+    stdout.writeln(jsonEncode(report));
+    await stdout.flush();
+  } catch (_) {
+    // Verification output cannot change the App's resource ownership.
   }
 }
 

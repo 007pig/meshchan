@@ -31,7 +31,10 @@ from urllib.parse import unquote, urljoin, urlparse
 from candidate_common import ROOT, versions
 from product_identity import check_app, check_source_identity, config_values
 from regression_1d10 import DeferredInterrupts, GateInterrupted, OwnedGate, process_table
-from release_materials import (HOOK_CACHE, MATERIAL_ICONS_FONT, NATIVE_HOOK_SNAPSHOT, NATIVE_SOURCE_PACKAGES, PACKAGE_CONFIG,
+from release_materials import (APP_COMPILER_PACKAGE_CONFIG_EVIDENCE, APP_DART_PLUGIN_REGISTRANT,
+                               APP_DART_PLUGIN_REGISTRANT_EVIDENCE, APP_REGISTRANT_PACKAGE_URI_RECIPE,
+                               DARWIN_BLE_NAME, DARWIN_BLE_PATH, HOOK_CACHE, MATERIAL_ICONS_FONT,
+                               NATIVE_HOOK_SNAPSHOT, NATIVE_SOURCE_PACKAGES, PACKAGE_CONFIG,
                                RELEASE_ENTRY_SOURCE_FILES, SHADER_INCLUDE_DIR, VALIDATION_REPORTS,
                                Collector, compilation_inputs, contains_macho_local_path, controlled_environment, digest,
                                encoded, flutter_asset_files,
@@ -45,19 +48,24 @@ from release_materials import (HOOK_CACHE, MATERIAL_ICONS_FONT, NATIVE_HOOK_SNAP
                                verify_build_receipt, verify_native_hook_cache, verify_product_path_steps)
 from release_sdk_sources import SPEC, dart_sdk_metadata_file, source_identity, validate_probe_write_paths
 
-RECIPE_VERSION = 57
+RECIPE_VERSION = APP_REGISTRANT_PACKAGE_URI_RECIPE
 PRIVATE_PATH_AUDIT_RECIPE = 56
 REPORT = 'docs/validation/phase-1e4-build.md'
 MACOS_FLUTTER = 'apps/meshchan_app/macos/Flutter'
 MACOS_EPHEMERAL = MACOS_FLUTTER+'/ephemeral'
 MACOS_PLUGIN_REGISTRANT = MACOS_FLUTTER+'/GeneratedPluginRegistrant.swift'
 APP_FLUTTER_CACHE = 'apps/meshchan_app/.dart_tool/flutter_build'
+APP_REGISTRANT_PACKAGE = 'meshchan_generated_plugins'
 APP_KERNEL_DEPFILE = 'kernel_snapshot_program.d'
 APP_ASSET_DEPFILE = 'flutter_assets.d'
 GENERATED = ('Flutter-Generated.xcconfig', 'flutter_export_environment.sh')
-PACKAGE_METADATA = (PACKAGE_CONFIG, '.dart_tool/package_graph.json')
+PACKAGE_GRAPH = '.dart_tool/package_graph.json'
+PACKAGE_METADATA = (PACKAGE_CONFIG, PACKAGE_GRAPH)
 PUB_WRITE_FILES = (*PACKAGE_METADATA, '.dart_tool/version')
 SWIFT_MANIFESTS = ('FlutterGeneratedPluginSwiftPackage/Package.swift', '.packages/FlutterFramework/Package.swift')
+DARWIN_SWIFT_PACKAGE = f'{DARWIN_BLE_PATH}/darwin/{DARWIN_BLE_NAME}'
+DARWIN_SWIFT_MANIFEST = f'{DARWIN_SWIFT_PACKAGE}/Package.swift'
+DARWIN_SWIFT_LINK = f'.packages/{DARWIN_BLE_NAME}'
 RELEASE_PLATFORM_KERNEL = 'bin/cache/artifacts/engine/common/flutter_patched_sdk_product/platform_strong.dill'
 CLI_PRODUCT_KERNEL = 'lib/_internal/vm_platform_product.dill'
 FLUTTER_TOOL_SNAPSHOT = 'bin/cache/flutter_tools.snapshot'
@@ -66,6 +74,7 @@ FLUTTER_VERSION_CACHE = 'bin/cache/flutter.version.json'
 FLUTTER_TOOL_PUBSPEC = 'packages/flutter_tools/pubspec.yaml'
 FLUTTER_TOOL_LOCK = 'packages/flutter_tools/pubspec.lock'
 FLUTTER_TOOL_PACKAGE_CONFIG = 'packages/flutter_tools/.dart_tool/package_config.json'
+DART_PLUGIN_GENERATOR = 'release_dart_plugin_registrant.dart.txt'
 FLUTTER_LAUNCHER_CACHE = (FLUTTER_TOOL_SNAPSHOT, FLUTTER_TOOL_STAMP, FLUTTER_TOOL_LOCK)
 # The pinned launcher checks informative artifacts on every call. Pub and
 # assemble also check universal artifacts, and macOS builds check desktop ones.
@@ -96,7 +105,8 @@ MACH_O_64_OR_FAT = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe
 MH_DYLIB = 6
 HELPERS = ('build_release.py', 'candidate_common.py', 'product_identity.py',
            'check_product_version.py', 'regression_1d10.py', 'release_materials.py',
-           'release_materials_inputs.dart', 'release_sdk_sources.py', 'release_sdk_sources.json')
+           'release_materials_inputs.dart', 'release_sdk_sources.py', 'release_sdk_sources.json',
+           DART_PLUGIN_GENERATOR)
 CLI_SQLITE_LIBRARY = 'lib/libsqlite3.dylib'
 CLI_LIBRARIES = ('lib/liblibserialport_plus.dylib', CLI_SQLITE_LIBRARY)
 CLI_RELEASE_ENTRY = 'lib/src/meshctl.dart'
@@ -578,12 +588,13 @@ def toolchain(flutter, command, probe_name='flutter-version', *, root=ROOT, env=
 
 def inputs(root, dart, command, name, *, flutter=None):
     parsed = json.loads(command(name, input_parser_argv(root, dart)))
-    return compilation_inputs(root, parsed['members'], flutter=flutter)
+    return compilation_inputs(root, parsed['members'], flutter=flutter, lock=parsed['lock'])
 
 
 def validate_flutter_outputs(root):
     """Check Flutter's mutable configuration and App build cache paths."""
-    validate_flutter_tree(root, MACOS_EPHEMERAL, 'configuration')
+    validate_flutter_tree(root, MACOS_EPHEMERAL, 'configuration',
+                          link_validator=lambda link: validate_darwin_swift_link(root, link))
     validate_mutable_file(root/MACOS_PLUGIN_REGISTRANT, 'Flutter plugin registrant')
     validate_flutter_tree(root, APP_FLUTTER_CACHE, 'App build cache')
 
@@ -601,7 +612,17 @@ def existing_checkout_directory(root, relative, label):
     return folder
 
 
-def validate_flutter_tree(root, relative, purpose):
+def validate_darwin_swift_link(root, link):
+    # Flutter 3.50 uses the absolute Swift package path for this local plugin.
+    # Check the literal target and every physical parent without following the link.
+    target = os.readlink(link)
+    if link != root/MACOS_EPHEMERAL/'Packages'/DARWIN_SWIFT_LINK or target != str(root/DARWIN_SWIFT_PACKAGE):
+        raise ValueError(f'Aliased or invalid Flutter configuration output: {link}')
+    require_material_file(root, DARWIN_SWIFT_MANIFEST)
+    return target
+
+
+def validate_flutter_tree(root, relative, purpose, *, link_validator=None):
     folder = existing_checkout_directory(root, relative, 'Flutter '+purpose)
     if folder is None:
         return
@@ -613,6 +634,9 @@ def validate_flutter_tree(root, relative, purpose):
         for name in dirs + files:
             entry = directory/name
             metadata = entry.lstat()
+            if stat.S_ISLNK(metadata.st_mode) and link_validator is not None:
+                link_validator(entry)
+                continue
             if not (stat.S_ISDIR(metadata.st_mode) or
                     (stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1)):
                 raise ValueError(f'Aliased or invalid Flutter {purpose} output: {entry}')
@@ -737,17 +761,74 @@ def validate_workspace_pub_metadata(root, dart, command):
             validate_mutable_file(cache/'package_config.json', 'workspace Pub metadata')
 
 
-def configuration(root):
+def app_compiler_package_config(root, config):
+    workspace_config = require_material_file(root, PACKAGE_CONFIG)
+    data = workspace_config.read_bytes()
+    require_equal(config[PACKAGE_CONFIG], sha(data), 'workspace package configuration')
+    packages = json.loads(data)
+    entries = packages['packages']
+    if any(entry['name'] == APP_REGISTRANT_PACKAGE for entry in entries):
+        raise ValueError('App compiler package name collides with a resolved package')
+    app = next(entry for entry in entries if entry['name'] == 'meshchan_app')
+    # Flutter 3.50 asks the package map for the registrant URI before falling
+    # back to file:. Only the generated source directory needs a package name.
+    entries.append({'name': APP_REGISTRANT_PACKAGE, 'rootUri': f'../{APP_FLUTTER_CACHE}/',
+                    'packageUri': '', 'languageVersion': app['languageVersion']})
+    return encoded(packages)
+
+
+@contextmanager
+def temporary_app_package_config(root, package_config, config):
+    workspace_config = require_material_file(root, PACKAGE_CONFIG)
+    require_equal(config[PACKAGE_CONFIG], digest(workspace_config), 'workspace package configuration')
+    # Flutter locates the package graph and native hook cache alongside this
+    # config. Keep its location so both products use the audited hook cache.
+    staging = Path(tempfile.mkdtemp(prefix='.meshchan-app-packages-', dir=workspace_config.parent))
+    previous = staging/'workspace.json'
+    replacement = staging/'app.json'
+    try:
+        replacement.write_bytes(package_config)
+        replacement.chmod(stat.S_IMODE(workspace_config.stat().st_mode))
+        overlay = replacement.stat()
+        workspace_config.rename(previous)
+        try:
+            replacement.rename(workspace_config)
+            yield
+            require_equal(sha(package_config), digest(require_material_file(root, PACKAGE_CONFIG)),
+                          'App compiler package configuration')
+        finally:
+            try:
+                installed = workspace_config.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not os.path.samestat(overlay, installed):
+                    raise ValueError(f'App compiler package configuration was replaced. Original saved at {previous}')
+            previous.replace(workspace_config)
+    finally:
+        if not previous.exists():
+            shutil.rmtree(staging)
+
+
+def configuration(root, compilation=()):
     validate_flutter_outputs(root)
     validate_package_metadata(root)
     folder = root/MACOS_EPHEMERAL
     result = {str((folder/n).relative_to(root)): digest(folder/n) for n in GENERATED}
     for name in PACKAGE_METADATA:
         result[name] = digest(root/name)
+    if os.path.lexists(root/APP_DART_PLUGIN_REGISTRANT):
+        result[APP_DART_PLUGIN_REGISTRANT] = digest(require_material_file(root, APP_DART_PLUGIN_REGISTRANT))
     packages = folder/'Packages'
     if not packages.is_dir() or packages.resolve() != packages:
         raise ValueError('Missing or aliased generated Swift packages: '+str(packages))
-    inventory = full_inventory(packages)
+    inventory = full_inventory(packages, link_validator=lambda _, link: validate_darwin_swift_link(root, link))
+    darwin_link = inventory.get(DARWIN_SWIFT_LINK, {}).get('type')
+    if DARWIN_SWIFT_MANIFEST in compilation:
+        if darwin_link != 'symlink':
+            raise ValueError('Missing generated link to lock-selected Darwin BLE Swift package')
+    elif darwin_link is not None:
+        raise ValueError('Unexpected generated Darwin BLE package without a locked compilation input')
     for name in SWIFT_MANIFESTS:
         if inventory.get(name, {}).get('type') != 'file':
             raise ValueError('Missing generated Swift package manifest: '+name)
@@ -882,13 +963,21 @@ def compiler_depfile(path):
     return targets[0], dependencies
 
 
-def bind_compiler_inputs(root, dependencies, source, config, flutter, sdk_files, external, description):
+def bind_compiler_inputs(root, dependencies, source, config, flutter, sdk_files, external, description,
+                         *, app_registrant=False):
     """Bind the reported files to the identities captured before compilation."""
     first_party = {}
     hosted_inputs = {}
     hosted = [(name, Path(package['path']), Path(package.get('configuredPath', package['path'])), package['files'])
               for name, package in external.items() if 'files' in package]
+    registrant = root/APP_DART_PLUGIN_REGISTRANT
+    if app_registrant and APP_DART_PLUGIN_REGISTRANT in config and registrant not in dependencies:
+        raise ValueError('App compiler depfile lacks the generated Dart plugin registrant')
     for dep in dependencies:
+        if app_registrant and dep == registrant:
+            if digest(require_material_file(root, APP_DART_PLUGIN_REGISTRANT)) != config.get(APP_DART_PLUGIN_REGISTRANT):
+                raise ValueError('App Dart plugin registrant differs from the prebuild configuration')
+            continue
         actual = dep.resolve(strict=True)
         for file in {dep, actual}:
             value = digest(file) if file.is_file() else None
@@ -918,14 +1007,15 @@ def bind_compiler_inputs(root, dependencies, source, config, flutter, sdk_files,
     return first_party, hosted_inputs
 
 
-def compiler_inputs(root, depfiles, entry, source, config, flutter, sdk_files, external):
+def compiler_inputs(root, depfiles, entry, source, config, flutter, sdk_files, external, *, app_registrant=False):
     dependencies = set()
     for path, expected_target in depfiles:
         target, inputs = compiler_depfile(path)
         if target != expected_target or entry not in inputs:
             raise ValueError('Dart compiler depfile does not identify this build: '+str(path))
         dependencies.update(inputs)
-    return bind_compiler_inputs(root, dependencies, source, config, flutter, sdk_files, external, 'Dart compiler')
+    return bind_compiler_inputs(root, dependencies, source, config, flutter, sdk_files, external, 'Dart compiler',
+                                app_registrant=app_registrant)
 
 
 def app_asset_dependencies(root, assets, depfiles, flutter, external):
@@ -1431,6 +1521,11 @@ def build(args):
             require_ready_flutter_launcher(flutter)
             runner.command('configure-release', [flutter/'bin/flutter', '--no-version-check', 'build', 'macos',
                                                  '--release', '--no-pub', '--config-only'], root/'apps/meshchan_app')
+            validate_flutter_outputs(root)
+            runner.command('generate-dart-plugin-registrant',
+                           [dart, '--packages='+str(flutter/FLUTTER_TOOL_PACKAGE_CONFIG),
+                            root/'tool'/DART_PLUGIN_GENERATOR, flutter],
+                           root/'apps/meshchan_app')
             before = inputs(root, dart, runner.command, 'snapshot-before-build', flutter=flutter)
             require_equal(before_config, before, 'Release configuration')
             require_equal(source, repository_source_hashes(root, [out], command=runner.command,
@@ -1440,15 +1535,25 @@ def build(args):
                 require_committed_compilation(source, before)
             compiler_source = before | source if args.allow_dirty else source
             write(evidence/'compilation-input-hashes.json', before)
-            config = configuration(root)
+            config = configuration(root, before)
+            app_package_config = None
+            if expected := config.get(APP_DART_PLUGIN_REGISTRANT):
+                registrant = evidence/APP_DART_PLUGIN_REGISTRANT_EVIDENCE
+                shutil.copyfile(require_material_file(root, APP_DART_PLUGIN_REGISTRANT), registrant)
+                require_equal(expected, digest(registrant), 'generated Dart plugin registrant snapshot')
+                app_package_config = app_compiler_package_config(root, config)
+                (evidence/APP_COMPILER_PACKAGE_CONFIG_EVIDENCE).write_bytes(app_package_config)
             external = external_sources(root, flutter, lambda argv, cwd: runner.command('sdk-notices-before-build', argv, cwd))
             sdk_dart_sources = set(runner.command('sdk-dart-source-paths',
                 ['git', 'ls-tree', '-r', '-z', '--name-only', tools['flutter']['frameworkRevision'], '--', 'packages'],
                 flutter).split('\0'))
             graph = json.loads(runner.command('resolved-graph', [flutter/'bin/cache/dart-sdk/bin/dart', 'pub', 'deps', '--json']))
             write(evidence/'resolved-graph.json', graph)
-            write(evidence/'prebuild-identities.json', {'toolchain': tools, 'helpers': helper_hashes, 'configuration': config, 'source': source,
-                                                       'sourceMetadata': source_metadata, 'externalSources': external})
+            prebuild = {'toolchain': tools, 'helpers': helper_hashes, 'configuration': config, 'source': source,
+                        'sourceMetadata': source_metadata, 'externalSources': external}
+            if app_package_config is not None:
+                prebuild['appCompilerPackageConfigSha256'] = sha(app_package_config)
+            write(evidence/'prebuild-identities.json', prebuild)
             app, cli = product_paths(out)
             native_hooks = hooks.enter_context(fresh_native_hook_cache(root, out))
             compiler_dir = evidence/'compiler'
@@ -1479,7 +1584,7 @@ def build(args):
                                                      CLI_SDK_RUNPATH, cli_executable])
             runner.command('cli-sign-ad-hoc', ['/usr/bin/codesign', '--force', '--sign', '-',
                                                '--preserve-metadata=identifier,entitlements,flags', cli_executable])
-            require_equal(config, configuration(root), 'generated configuration before App build')
+            require_equal(config, configuration(root, before), 'generated configuration before App build')
             derived = out/'app-derived'
             validate_flutter_tree(root, HOOK_CACHE, 'native hook cache')
             require_equal(external, external_sources(root, flutter, lambda argv, cwd: runner.command(
@@ -1489,12 +1594,15 @@ def build(args):
             asset_plan = json.loads(runner.command('app-asset-plan',
                 [*input_parser_argv(root, dart), '--asset-plan']))
             previous_app_depfiles = app_kernel_depfiles(root)
-            runner.command('app-build', [
-                '/usr/bin/xcrun', 'xcodebuild', '-workspace', 'Runner.xcworkspace', '-scheme', 'Runner',
-                '-configuration', 'Release', '-destination', 'generic/platform=macOS', '-derivedDataPath', derived,
-                'OBJROOT='+str(derived/'Build/Intermediates.noindex'), 'SYMROOT='+str(derived/'Build/Products'),
-                'COMPILER_INDEX_STORE_ENABLE=NO', 'MESHCHAN_BUILD_PYTHON='+sys.executable,
-            ], root/'apps/meshchan_app/macos')
+            app_config = (temporary_app_package_config(root, app_package_config, config)
+                          if app_package_config is not None else nullcontext())
+            with app_config:
+                runner.command('app-build', [
+                    '/usr/bin/xcrun', 'xcodebuild', '-workspace', 'Runner.xcworkspace', '-scheme', 'Runner',
+                    '-configuration', 'Release', '-destination', 'generic/platform=macOS', '-derivedDataPath', derived,
+                    'OBJROOT='+str(derived/'Build/Intermediates.noindex'), 'SYMROOT='+str(derived/'Build/Products'),
+                    'COMPILER_INDEX_STORE_ENABLE=NO', 'MESHCHAN_BUILD_PYTHON='+sys.executable,
+                ], root/'apps/meshchan_app/macos')
             validate_flutter_tree(root, HOOK_CACHE, 'native hook cache')
             hooks.close()
             receipt['nativeHookCacheSha256'] = sha(encoded(full_inventory(native_hooks)))
@@ -1507,7 +1615,7 @@ def build(args):
                 raise ValueError('Release App build did not produce a fresh Dart kernel depfile')
             app_sources, app_hosted = compiler_inputs(
                 root, [(path, path.with_name('app.dill')) for path in app_depfiles], root/'apps/meshchan_app/lib/main.dart',
-                compiler_source, config, flutter, sdk_dart_sources, external)
+                compiler_source, config, flutter, sdk_dart_sources, external, app_registrant=True)
             asset_depfiles = [path.with_name(APP_ASSET_DEPFILE) for path in app_depfiles]
             assets = {path for depfile in asset_depfiles for path in depfile_paths(depfile, 'Flutter asset')[1]}
             reject_asset_transformers(assets, asset_plan['transformedAssets'])
@@ -1530,7 +1638,7 @@ def build(args):
                                   if 'hostedNotice' in package},
                 'depfileHashes': {path.relative_to(evidence).as_posix(): digest(path) for path in raw_depfiles}})
             normalize_app_engine_runpath(app, out, runner.command)
-            require_equal(config, configuration(root), 'generated configuration')
+            require_equal(config, configuration(root, before), 'generated configuration')
             require_equal(tools, toolchain(flutter, runner.command, 'flutter-version-after-build', root=root, env=env), 'toolchain')
             require_equal(helper_hashes, helpers(root), 'build helpers')
             require_equal(source, repository_source_hashes(root, [out], command=runner.command,
@@ -1554,7 +1662,7 @@ def build(args):
             if not args.allow_dirty:
                 verify_committed_source(root, receipt['sourceCommit'], source, runner.command, 'checkout-tree-after-build')
             require_equal(source_metadata, repository_source_metadata(root, source), 'source metadata after build')
-            require_equal(config, configuration(root), 'generated configuration before publication')
+            require_equal(config, configuration(root, before), 'generated configuration before publication')
             require_equal(verified_inventories, candidate_inventories(out), 'products during validation')
             verify_native_hook_cache(evidence/'build-receipt.json', receipt)
             final_commit = runner.command('checkout-commit-after-build', ['git', 'rev-parse', 'HEAD']).strip()
@@ -1756,6 +1864,10 @@ def check(args, locked=False):
         package_config = require_material_file(root, PACKAGE_CONFIG)
         require_equal(prebuild['configuration'].get(PACKAGE_CONFIG), digest(package_config),
                       'current workspace package configuration')
+        if info['recipeVersion'] >= APP_REGISTRANT_PACKAGE_URI_RECIPE and APP_DART_PLUGIN_REGISTRANT in prebuild['configuration']:
+            require_equal(prebuild.get('appCompilerPackageConfigSha256'),
+                          sha(app_compiler_package_config(root, prebuild['configuration'])),
+                          'current App compiler package configuration')
         dart = flutter/'bin/cache/dart-sdk/bin/dart'
         observed = inputs(root, dart, runner.command, 'snapshot-check', flutter=flutter)
         require_equal(recorded_inputs, observed, 'current compilation inputs')
@@ -1766,7 +1878,7 @@ def check(args, locked=False):
         if info['recipeVersion'] >= 33:
             require_equal(prebuild.get('sourceMetadata'), repository_source_metadata(root, prebuild['source']),
                           'current source metadata')
-        require_equal(prebuild['configuration'], configuration(root), 'current generated configuration')
+        require_equal(prebuild['configuration'], configuration(root, observed), 'current generated configuration')
         require_equal(prebuild['externalSources'], external_sources(root, flutter, lambda argv, cwd: runner.command(
             'sdk-notices-check', argv, cwd)), 'current external package sources')
     with verification_runner(root, out, 'check-products', env, timeout) as runner:
@@ -1777,7 +1889,8 @@ def check(args, locked=False):
         require_equal(info['materials']['references']['materials-manifest.json']['sha256'], checked,
                       'accepted material manifest')
     with verification_runner(root, out, 'check-commit', env, timeout) as runner:
-        require_equal(prebuild['configuration'], configuration(root), 'generated configuration during verification')
+        require_equal(prebuild['configuration'], configuration(root, recorded_inputs),
+                      'generated configuration during verification')
         require_equal(recorded_inputs, inputs(root, dart, runner.command, 'snapshot-after-check', flutter=flutter),
                       'compilation inputs during verification')
         require_equal(prebuild['source'], repository_source_hashes(root, [out], command=runner.command,

@@ -11,5 +11,9 @@ workspace:
   - apps/meshctl
   - apps/meshchan_app
 
+dependency_overrides:
+  bluetooth_low_energy_darwin:
+    path: third_party/bluetooth_low_energy_darwin
+
 dev_dependencies:
   lints: ^6.1.0

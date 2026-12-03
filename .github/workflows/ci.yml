@@ -79,7 +79,11 @@ jobs:
 
       - name: Check formatting
         id: format
-        run: git ls-files -z -- '*.dart' | xargs -0 dart format --output=none --set-exit-if-changed
+        # Preserve the upstream generated Dart bindings as distributed.
+        run: |
+          git ls-files -z -- '*.dart' \
+            ':!third_party/bluetooth_low_energy_darwin/lib/src/api.g.dart' \
+            | xargs -0 dart format --output=none --set-exit-if-changed
 
       - name: Analyze workspace
         id: analyze

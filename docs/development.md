@@ -20,8 +20,9 @@ preserve the earlier USB migration and its evidence.
 
 For Phase 2C, use the [macOS App BLE plan](releases/phase-2c-plan.md) for
 implementation order and acceptance, the [BLE transport contract](protocol/ble-transport.md)
-for behavior, and the [2C.1 record](validation/phase-2c1-ble-contract.md)
-for reviewed source and evidence.
+for behavior, the [2C.1 record](validation/phase-2c1-ble-contract.md) for the
+reviewed sources, and the [2C.2 record](validation/phase-2c2-ble-backend.md)
+for the production backend, dependency provenance, and build evidence.
 
 For Phase 2B, use the [direct TCP contract](protocol/tcp-transport.md), the
 [2B.2 implementation and validation](validation/phase-2b2-tcp-transport.md), and

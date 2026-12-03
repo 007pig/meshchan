@@ -1,0 +1,959 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_app/ble/ble_discovery.dart';
+import 'package:meshchan_app/device/model.dart';
+import 'package:meshchan_app/device/view.dart';
+import 'package:meshchan_app/drafts/editor.dart';
+import 'package:meshchan_app/drafts/quit_coordinator.dart';
+import 'package:meshchan_app/export/coordinator.dart';
+import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
+import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart'
+    show TcpTarget, UsbSerialTarget;
+
+import '../../tool/device_scenario.dart' show deviceState;
+import '../../tool/diagnostic_fixture.dart' show diagnosticRequest;
+import '../../tool/profile_fixture.dart' show fixtureProfile;
+import 'support/fake_ble_backend.dart';
+
+const _fixtureName = 'Advertised name privacy sentinel';
+const _fixturePeripheral = 70020949;
+const _passive = {
+  'version': 1,
+  'state': 'uninitialized',
+  'authorization': 'unknown',
+  'centralAllocations': 0,
+  'peripheralAllocations': 0,
+};
+const _ready = {
+  'version': 1,
+  'state': 'poweredOn',
+  'authorization': 'allowedAlways',
+  'centralAllocations': 1,
+  'peripheralAllocations': 0,
+};
+const _released = {'stopped': true, 'observerSettled': true};
+const _pendingRelease = {'stopped': true, 'observerSettled': false};
+
+Future<LeaveChoice> _discard({required bool unknown}) async =>
+    LeaveChoice.discard;
+
+Matcher _runtimeFault([CoordinationFault? host]) => host == null
+    ? isA<RuntimeFault>()
+    : isA<RuntimeFault>().having((fault) => fault.host, 'host', host);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'production model scans through the real worker and keeps BLE local',
+    () async {
+      final fixture = _RuntimeFixture();
+      final runtime = fixture.runtime;
+      final device = fixture.quit.device;
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+
+      final reading = fixture.backend.snapshot();
+      (await fixture.request('snapshot')).reply(_passive);
+      expect((await reading).centralAllocations, 0);
+      await fixture.start();
+      expect(device.mode, DeviceConnectionMode.ble);
+      expect(device.bleSnapshot!.phase, BleDiscoveryPhase.inactive);
+      expect(device.bleSnapshot!.candidates, isEmpty);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+
+      final started = device.scanBle();
+      final duplicate = expectLater(
+        runtime.startBleScan(),
+        throwsA(_runtimeFault()),
+      );
+      final generation = await fixture.startAtChannel();
+      await started;
+      await duplicate;
+      expect(runtime.snapshot.gate, DeviceGateState.occupied);
+      await fixture.advertise(generation);
+      final row = device.bleSnapshot!.candidates.single;
+      expect(row.name, _fixtureName);
+      expect(row.rssi, -53);
+      expect(device.bleTarget, isNull);
+      expect(device.selectBle(row.id), isNull);
+      expect(device.clearBleSelection(), isFalse);
+      device.selectMode(DeviceConnectionMode.tcp);
+      expect(device.mode, DeviceConnectionMode.ble);
+
+      await expectLater(
+        runtime.refreshDevicePorts(1),
+        throwsA(_runtimeFault()),
+      );
+      for (final target in [
+        UsbSerialTarget(portPath: 'fixture'),
+        TcpTarget(host: 'fixture.invalid', port: 5000),
+      ]) {
+        await expectLater(
+          runtime.startDeviceCheck(target, const DeviceCheckOptions()).accepted,
+          throwsA(_runtimeFault()),
+        );
+        await expectLater(
+          runtime.startRecordedDiagnostic(target, diagnosticRequest()).accepted,
+          throwsA(_runtimeFault()),
+        );
+      }
+      expect(await runtime.listDrafts(), isA<DraftPage>());
+      expect(runtime.snapshot.deviceCheck, isNull);
+      expect(runtime.snapshot.operation, isNull);
+      device.stopBleScan();
+      final stop = await fixture.stopAtChannel(generation);
+      stop.reply(_pendingRelease);
+      await fixture.stopped(generation, observerSettled: false);
+      expect(device.bleSnapshot!.phase, BleDiscoveryPhase.stopping);
+      expect(runtime.snapshot.gate, DeviceGateState.occupied);
+      expect(device.selectBle(row.id), isNull);
+      await fixture.stopped(generation);
+      await fixture.waitFree();
+      expect(device.bleSnapshot!.phase, BleDiscoveryPhase.frozen);
+
+      final selected = device.selectBle(row.id)!;
+      final scope = runtime.resolveBleSelection(selected)!;
+      expect(scope.runtimeGeneration, runtime.generation);
+      expect(scope.scanGeneration, generation);
+      expect(scope.peripheral, _fixturePeripheral);
+      expect(selected.selectionId, isNot(contains('$_fixturePeripheral')));
+      expect(selected.selectionId, isNot(contains(_fixtureName)));
+      device.stopBleScan();
+      expect(device.bleTarget, selected);
+      expect(runtime.resolveBleSelection(selected)?.scanGeneration, generation);
+      expect(device.selectedTarget, isNull);
+      expect(fixture.quit.diagnostics.canStart, isFalse);
+      await fixture.quit.diagnostics.startDiagnostic();
+      await device.check();
+
+      await runtime.pauseAdmission();
+      await expectLater(runtime.startBleScan(), throwsA(_runtimeFault()));
+      expect(device.clearBleSelection(), isFalse);
+      expect(device.bleTarget, selected);
+      await runtime.resumeAdmission();
+
+      final rejected = <String>[];
+      for (final request in [
+        StartDeviceCheck(99, selected, const DeviceCheckOptions()),
+        StartRecordedDiagnostic(99, selected, diagnosticRequest()),
+      ]) {
+        try {
+          await runtime.request(request);
+          fail('BLE business request was accepted');
+        } on RuntimeFault catch (error) {
+          expect(error.host, CoordinationFault.invalidState);
+          rejected.add(error.toString());
+        }
+      }
+      final history = await runtime.historyRequest(
+        const QueryHistory(HistorySelection()),
+      );
+      expect((history as HistoryPageValue).page.items, isEmpty);
+      final export = await runtime.historyRequest(
+        const ExportHistoryPage(HistorySelection()),
+      );
+      final safeOutput =
+          '${rejected.join('\n')}\n${(export as HistoryExportValue).page.json}';
+      for (final sentinel in [
+        _fixtureName,
+        '$_fixturePeripheral',
+        selected.selectionId,
+      ]) {
+        expect(safeOutput, isNot(contains(sentinel)));
+      }
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+      device.selectMode(DeviceConnectionMode.tcp);
+      expect(device.bleTarget, isNull);
+      expect(runtime.resolveBleSelection(selected), isNull);
+      device.host.text = 'Fixture.Invalid.';
+      device.port.text = '5000';
+      expect(
+        device.selectedTarget,
+        TcpTarget(host: 'Fixture.Invalid.', port: 5000),
+      );
+      expect(fixture.quit.diagnostics.canStart, isTrue);
+      device.selectMode(DeviceConnectionMode.ble);
+      expect(device.bleTarget, isNull);
+      expect(device.bleSnapshot!.candidates.single.id, row.id);
+      expect(device.selectBle(row.id), isNot(selected));
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+      expect(await fixture.quit.requestQuit(), isTrue);
+      expect(device.bleTarget, isNull);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+    },
+  );
+
+  for (final freeze in [
+    'pause',
+    'pause-resume',
+    'draft',
+    'draft-end',
+    'stop',
+  ]) {
+    test(
+      '$freeze before a delayed worker grant never starts native work',
+      () async {
+        final events = ReceivePort();
+        final messages = StreamIterator<Object?>(events);
+        addTearDown(() async {
+          await messages.cancel();
+          events.close();
+        });
+        final fixture = _RuntimeFixture(entry: _holdScanGrant(events.sendPort));
+        final runtime = fixture.runtime;
+        await fixture.start();
+        expect(await messages.moveNext(), isTrue);
+        final control = messages.current as SendPort;
+
+        final first = runtime.startBleScan();
+        expect(await messages.moveNext(), isTrue);
+        expect(messages.current, isA<BleScanGranted>());
+        control.send(_FixtureControl.grant);
+        final generation = await fixture.startAtChannel();
+        await first;
+        await fixture.advertise(generation);
+        fixture.quit.device.stopBleScan();
+        (await fixture.stopAtChannel(generation)).reply(_released);
+        await fixture.waitFree();
+        final device = fixture.quit.device;
+        final row = device.bleSnapshot!.candidates.single;
+        final target = device.selectBle(row.id)!;
+
+        final denied = expectLater(
+          runtime.startBleScan(),
+          throwsA(_runtimeFault()),
+        );
+        expect(await messages.moveNext(), isTrue);
+        expect(messages.current, isA<BleScanGranted>());
+        DraftDecision? decision;
+        switch (freeze) {
+          case 'pause':
+            await runtime.pauseAdmission();
+          case 'pause-resume':
+            await runtime.pauseAdmission();
+            await runtime.resumeAdmission();
+          case 'draft':
+            decision = await runtime.beginDraftDecision(1);
+          case 'draft-end':
+            final finished = await runtime.beginDraftDecision(1);
+            await runtime.endDraftDecision(finished);
+          case 'stop':
+            runtime.stopBleScan();
+        }
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+        control.send(_FixtureControl.grant);
+        await denied;
+        await fixture.waitFree();
+        if (decision != null) await runtime.endDraftDecision(decision);
+        if (freeze == 'pause') await runtime.resumeAdmission();
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+        expect(device.bleSnapshot!.candidates.single.id, row.id);
+        expect(device.bleTarget, target);
+        expect(runtime.resolveBleSelection(target)?.scanGeneration, generation);
+        expect((await runtime.shutdown()).canExit, isTrue);
+      },
+    );
+  }
+
+  for (final stale in [true, false]) {
+    test(
+      '${stale ? 'stale' : 'matching'} CancelOperation with a delayed scan grant',
+      () async {
+        final events = ReceivePort();
+        final messages = StreamIterator<Object?>(events);
+        addTearDown(() async {
+          await messages.cancel();
+          events.close();
+        });
+        final fixture = _RuntimeFixture(entry: _holdScanGrant(events.sendPort));
+        final runtime = fixture.runtime;
+        await fixture.start();
+        expect(await messages.moveNext(), isTrue);
+        final control = messages.current as SendPort;
+
+        final first = runtime.startBleScan();
+        expect(await messages.moveNext(), isTrue);
+        final prior = messages.current as BleScanGranted;
+        control.send(_FixtureControl.grant);
+        final generation = await fixture.startAtChannel();
+        await first;
+        runtime.stopBleScan();
+        (await fixture.stopAtChannel(generation)).reply(_released);
+        await fixture.waitFree();
+
+        final admitted = runtime.startBleScan().then<Object?>(
+          (_) => null,
+          onError: (Object error) => error,
+        );
+        expect(await messages.moveNext(), isTrue);
+        final current = messages.current as BleScanGranted;
+        expect(current.lease, greaterThan(prior.lease));
+        if (stale) {
+          await expectLater(
+            runtime.request(CancelOperation(prior.lease)),
+            throwsA(_runtimeFault(CoordinationFault.staleRequest)),
+          );
+        } else {
+          expect(
+            await runtime.request(CancelOperation(current.lease)),
+            isA<Accepted>(),
+          );
+          expect(
+            await admitted.timeout(const Duration(seconds: 5)),
+            _runtimeFault(CoordinationFault.stopped),
+          );
+        }
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+
+        control.send(_FixtureControl.grant);
+        if (stale) {
+          expect(await admitted, isNull);
+          final next = await fixture.startAtChannel();
+          expect(next, greaterThan(generation));
+          runtime.stopBleScan();
+          (await fixture.stopAtChannel(next)).reply(_released);
+        }
+        await fixture.waitFree();
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+        expect((await runtime.shutdown()).canExit, isTrue);
+      },
+    );
+  }
+
+  for (final confirmedRejection in [true, false]) {
+    test(
+      confirmedRejection
+          ? 'Quit can retry after the paused worker rejects its provisional decision'
+          : 'An unknown Quit decision outcome keeps ordinary admission frozen',
+      () async {
+        final fixture = _RuntimeFixture(
+          entry: confirmedRejection ? null : _hideDecisionRejection,
+        );
+        final runtime = fixture.runtime;
+        final quit = fixture.quit;
+        await fixture.start();
+        await _dirty(quit, EditorTarget.draft);
+        quit.prompt = _discard;
+        await runtime.pauseAdmission();
+
+        expect(await quit.requestQuit(), isFalse);
+        await expectLater(runtime.listDrafts(), throwsA(_runtimeFault()));
+        expect(quit.editor.needsDecision, isTrue);
+
+        await runtime.resumeAdmission();
+        expect(runtime.snapshot.phase, RuntimePhase.ready);
+        if (confirmedRejection) {
+          expect(await runtime.listDrafts(), isA<DraftPage>());
+          expect(await quit.requestQuit(), isTrue);
+          expect(runtime.snapshot.workerExited, isTrue);
+        } else {
+          await expectLater(runtime.listDrafts(), throwsA(_runtimeFault()));
+          expect(await quit.requestQuit(), isFalse);
+        }
+      },
+    );
+  }
+
+  test(
+    'Cancel Quit during scan quarantine allows Quit after late release',
+    () async {
+      final clock = _ScanClock();
+      final fixture = _RuntimeFixture(clock: clock);
+      final quit = fixture.quit;
+      final runtime = fixture.runtime;
+      await fixture.start();
+      final scanning = quit.device.scanBle();
+      final generation = await fixture.startAtChannel();
+      await scanning;
+      await _dirty(quit, EditorTarget.draft);
+
+      final prompted = Completer<void>();
+      final decide = Completer<LeaveChoice>();
+      quit.prompt = ({required unknown}) {
+        prompted.complete();
+        return decide.future;
+      };
+      final firstQuit = quit.requestQuit();
+      await prompted.future;
+
+      // Let discovery expire while the dialog is open, then withhold positive
+      // stop evidence until the release observation has also expired.
+      await fixture.quarantine(generation, clock);
+
+      decide.complete(LeaveChoice.continueEditing);
+      expect(await firstQuit, isFalse);
+      expect(runtime.snapshot.gate, DeviceGateState.quarantined);
+      await expectLater(runtime.listDrafts(), throwsA(_runtimeFault()));
+      expect(quit.editor.needsDecision, isTrue);
+
+      await fixture.stopped(generation);
+      await fixture.waitFree();
+      expect(runtime.snapshot.phase, RuntimePhase.ready);
+      expect(runtime.snapshot.admissionPaused, isFalse);
+      expect(await runtime.listDrafts(), isA<DraftPage>());
+      quit.prompt = _discard;
+      expect(await quit.requestQuit(), isTrue);
+      expect(runtime.snapshot.workerExited, isTrue);
+    },
+  );
+
+  test('History export can publish after a late BLE scan release', () async {
+    final clock = _ScanClock();
+    final fixture = _RuntimeFixture(clock: clock);
+    final runtime = fixture.runtime;
+    final destination = File('${fixture.directory.path}/summary.json');
+    final platform = _RecoveryExportPlatform(destination);
+    final output = ExportCoordinator(runtime, platform: platform);
+    addTearDown(() async {
+      output.stop();
+      await output.drain();
+      output.dispose();
+    });
+    await fixture.start();
+    final scanning = runtime.startBleScan();
+    final generation = await fixture.startAtChannel();
+    await scanning;
+
+    const selection = HistorySelection();
+    final first = output.start(selection);
+    await platform.firstPanelOpened.future.timeout(const Duration(seconds: 5));
+    final canceled = output.job!;
+    await fixture.quarantine(generation, clock);
+    await first;
+    expect(canceled.canceled, isTrue);
+    expect(canceled.writerAdmitted, isFalse);
+    await output.start(selection);
+    expect(output.job, same(canceled));
+
+    await fixture.stopped(generation);
+    await fixture.waitFree();
+    await output.start(selection);
+    expect(output.job, isNot(same(canceled)));
+    expect(output.job!.published, isTrue);
+    expect(jsonDecode(await destination.readAsString())['runs'], isEmpty);
+  });
+
+  test(
+    'Quit started during scan quarantine freezes admission after release',
+    () async {
+      final clock = _ScanClock();
+      final fixture = _RuntimeFixture(clock: clock);
+      final runtime = fixture.runtime;
+      final quit = fixture.quit;
+      await fixture.start();
+      final scanning = runtime.startBleScan();
+      final generation = await fixture.startAtChannel();
+      await scanning;
+      await _dirty(quit, EditorTarget.draft);
+
+      await fixture.quarantine(generation, clock);
+
+      final prompted = Completer<void>();
+      final decide = Completer<LeaveChoice>();
+      quit.prompt = ({required unknown}) {
+        prompted.complete();
+        return decide.future;
+      };
+      final quitting = quit.requestQuit();
+      try {
+        await prompted.future.timeout(const Duration(seconds: 5));
+        await fixture.stopped(generation);
+        await fixture.waitFree();
+        expect(runtime.snapshot.phase, RuntimePhase.ready);
+        expect(runtime.ordinaryAdmissionOpen, isFalse);
+        expect(runtime.deviceMutationOpen, isFalse);
+        await expectLater(runtime.listDrafts(), throwsA(_runtimeFault()));
+        await expectLater(runtime.startBleScan(), throwsA(_runtimeFault()));
+      } finally {
+        decide.complete(LeaveChoice.continueEditing);
+        expect(await quitting, isFalse);
+      }
+      expect(await runtime.listDrafts(), isA<DraftPage>());
+      expect(quit.editor.needsDecision, isTrue);
+      quit.prompt = _discard;
+      expect(await quit.requestQuit(), isTrue);
+    },
+  );
+
+  for (final target in EditorTarget.values) {
+    test(
+      'Quit can save dirty $target before quarantined scan release',
+      () async {
+        final clock = _ScanClock();
+        final fixture = _RuntimeFixture(clock: clock);
+        final runtime = fixture.runtime;
+        final quit = fixture.quit;
+        await fixture.start();
+        final scanning = runtime.startBleScan();
+        final generation = await fixture.startAtChannel();
+        await scanning;
+        await _dirty(quit, target);
+        await fixture.quarantine(generation, clock);
+
+        quit.prompt = ({required unknown}) async => LeaveChoice.save;
+        var completed = false;
+        final quitting = quit.requestQuit().then((allowed) {
+          completed = true;
+          return allowed;
+        });
+        // The coordinator records shutdown intent only after the save succeeds.
+        await deviceState(runtime, (snapshot) => snapshot.stopReceived);
+        expect(runtime.snapshot.gate, DeviceGateState.quarantined);
+        expect(completed, isFalse);
+        await fixture.stopped(generation);
+        await fixture.waitFree();
+        expect(await quitting, isTrue);
+        await _verifyStored(fixture.directory, target, true);
+      },
+    );
+  }
+
+  for (final target in EditorTarget.values) {
+    for (final choice in LeaveChoice.values) {
+      test('healthy scan + dirty $target + quit $choice', () async {
+        final fixture = _RuntimeFixture();
+        final quit = fixture.quit;
+        final runtime = fixture.runtime;
+        await fixture.start();
+        final scanning = quit.device.scanBle();
+        final generation = await fixture.startAtChannel();
+        await scanning;
+        await _dirty(quit, target);
+
+        final prompted = Completer<void>();
+        final decide = Completer<LeaveChoice>();
+        var prompts = 0;
+        quit.prompt = ({required unknown}) {
+          prompts++;
+          prompted.complete();
+          return decide.future;
+        };
+        var exited = false;
+        final first = quit.requestQuit().then((allowed) {
+          exited = true;
+          return allowed;
+        });
+        final shared = quit.requestQuit();
+        await prompted.future;
+        expect(runtime.snapshot.admissionPaused, isTrue);
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+        decide.complete(choice);
+        Future<bool> finishing = first;
+        if (choice == LeaveChoice.continueEditing) {
+          expect(await first, isFalse);
+          expect(await shared, isFalse);
+          expect(runtime.snapshot.admissionPaused, isFalse);
+          expect(runtime.snapshot.gate, DeviceGateState.occupied);
+          expect(quit.device.bleSnapshot!.phase, BleDiscoveryPhase.scanning);
+          expect(fixture.backend.hasWaitingRequest, isFalse);
+          await runtime.listDrafts();
+          quit.prompt = _discard;
+          exited = false;
+          finishing = quit.requestQuit().then((allowed) {
+            exited = true;
+            return allowed;
+          });
+        }
+        final stop = await fixture.stopAtChannel(generation);
+        await deviceState(runtime, (snapshot) => snapshot.stopReceived);
+        expect(runtime.snapshot.owner, OwnerFact.held);
+        expect(runtime.snapshot.gate, DeviceGateState.occupied);
+        expect(runtime.snapshot.workerExited, isFalse);
+        expect(exited, isFalse);
+        stop.reply(_pendingRelease);
+        await fixture.stopped(generation, observerSettled: false);
+        expect(exited, isFalse);
+        await fixture.stopped(generation);
+        expect(await finishing, isTrue);
+        if (choice != LeaveChoice.continueEditing) expect(await shared, isTrue);
+        expect(prompts, 1);
+        expect(runtime.pendingCount, 0);
+        expect(runtime.openPortCount, 0);
+        expect(runtime.snapshot.workerExited, isTrue);
+        expect(runtime.snapshot.gate, DeviceGateState.free);
+        expect(runtime.snapshot.owner, OwnerFact.released);
+        await _verifyStored(
+          fixture.directory,
+          target,
+          choice == LeaveChoice.save,
+        );
+      });
+    }
+  }
+
+  test('unreported worker exit independently initiates root scan cleanup', () async {
+    final events = ReceivePort();
+    final firstEvent = events.first;
+    addTearDown(events.close);
+    final fixture = _RuntimeFixture(entry: _unreportedExit(events.sendPort));
+    final runtime = fixture.runtime;
+    await fixture.start();
+    final control = await firstEvent as SendPort;
+    final accepted = runtime.startBleScan();
+    final generation = await fixture.startAtChannel();
+    await accepted;
+    await fixture.advertise(generation);
+    expect(runtime.bleSnapshot!.candidates, hasLength(1));
+
+    control.send(_FixtureControl.exitUnreported);
+    final stop = await fixture.stopAtChannel(generation);
+    await deviceState(runtime, (snapshot) => snapshot.workerExited);
+    expect(runtime.stopIntent, isFalse);
+    expect(runtime.snapshot.phase, RuntimePhase.fault);
+    expect(runtime.snapshot.owner, OwnerFact.unknown);
+    expect(runtime.snapshot.error?.cleanupUnconfirmed, isTrue);
+    expect(runtime.bleSnapshot!.candidates, isEmpty);
+    final vetoed = await runtime.shutdown();
+    expect(vetoed.workerExited, isTrue);
+    expect(vetoed.canExit, isFalse);
+
+    stop.reply(_released);
+    await fixture.stopped(generation);
+    await deviceState(
+      runtime,
+      (_) => runtime.bleSnapshot!.phase == BleDiscoveryPhase.frozen,
+    );
+    expect((await runtime.shutdown()).resourcesReleased, isFalse);
+    expect(runtime.snapshot.owner, OwnerFact.unknown);
+    // The test worker independently closed its owned database without emitting
+    // the release report. Root still has no authoritative SQLite observation.
+    final storage = await CoreStorage.open(dataDirectory: fixture.directory);
+    await storage.close();
+    fixture.verifiedUnreportedExit();
+  });
+
+  testWidgets('internal BLE projection does not display USB inputs', (
+    tester,
+  ) async {
+    late final _RuntimeFixture fixture;
+    await tester.runAsync(() async {
+      fixture = _RuntimeFixture();
+      await fixture.start();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: fixture.quit.device)),
+      ),
+    );
+    expect(find.text('Connection: BLE'), findsOneWidget);
+    expect(find.text('Refresh'), findsNothing);
+    expect(find.text('Select a port'), findsNothing);
+    expect(find.text('Check device'), findsNothing);
+    expect(fixture.backend.hasWaitingRequest, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('shutdown before directory resolution remains fully passive', () async {
+    final resolving = Completer<String>();
+    final called = Completer<void>();
+    final backend = FakeBleBackend();
+    final runtime = RuntimeController(
+      resolveDirectory: () {
+        called.complete();
+        return resolving.future;
+      },
+      bleDiscovery: BleDiscoveryOwner(backend),
+    );
+    final startup = runtime.start();
+    await called.future;
+    final closing = runtime.shutdown();
+    resolving.complete('/unused-scan-fixture');
+    await startup;
+    final outcome = await closing;
+    expect(outcome.canExit, isTrue);
+    expect(outcome.workerWasSpawned, isFalse);
+    expect(runtime.openPortCount, 0);
+    expect(backend.hasWaitingRequest, isFalse);
+    await backend.detach();
+  });
+}
+
+class _RuntimeFixture {
+  _RuntimeFixture({
+    void Function(WorkerBootstrap)? entry,
+    BleDiscoveryClock? clock,
+  }) {
+    runtime = RuntimeController(
+      resolveDirectory: () async => directory.path,
+      bleDiscovery: BleDiscoveryOwner(backend, clock: clock),
+      entry: entry ?? runtimeWorkerEntry,
+    );
+    quit = DraftQuitCoordinator(runtime);
+    addTearDown(() async {
+      quit.disposeEditors();
+      final closing = runtime.shutdown();
+      // Reclaim the owned fixture if an earlier assertion interrupted a script.
+      // Passing tests already observed normal release before reaching teardown.
+      if (_activeGeneration case final generation?) {
+        await stopped(generation);
+      }
+      if ((await closing).canExit || _unreportedExitVerified) {
+        await backend.detach();
+        directory.deleteSync(recursive: true);
+      }
+    });
+  }
+
+  final directory = Directory.systemTemp.createTempSync(
+    'meshchan-ble-runtime-',
+  );
+  final backend = FakeBleBackend();
+  late final RuntimeController runtime;
+  late final DraftQuitCoordinator quit;
+  int? _activeGeneration;
+  bool _unreportedExitVerified = false;
+
+  void verifiedUnreportedExit() {
+    _activeGeneration = null;
+    _unreportedExitVerified = true;
+  }
+
+  Future<void> start() async {
+    await runtime.start();
+    expect(runtime.snapshot.phase, RuntimePhase.ready);
+    quit.device.selectMode(DeviceConnectionMode.ble);
+  }
+
+  Future<FakeBleRequest> request(String method) async {
+    final call = await backend.nextRequest().timeout(
+      const Duration(seconds: 5),
+    );
+    expect(call.call.method, method);
+    return call;
+  }
+
+  Future<int> startAtChannel() async {
+    (await request('activate')).reply(_ready);
+    final start = await request('scanStart');
+    final arguments = start.call.arguments as Map;
+    final generation = arguments['generation'] as int;
+    expect(generation, isPositive);
+    expect(arguments['services'], ['6E400001-B5A3-F393-E0A9-E50E24DCCA9E']);
+    _activeGeneration = generation;
+    start.reply();
+    return generation;
+  }
+
+  Future<FakeBleRequest> stopAtChannel(int generation) async {
+    final stop = await request('scanStop');
+    expect(stop.call.arguments, {'version': 1, 'generation': generation});
+    return stop;
+  }
+
+  Future<void> quarantine(int generation, _ScanClock clock) async {
+    clock.now += BleDiscoveryOwner.scanBudget;
+    await advertise(generation);
+    final stop = await stopAtChannel(generation);
+    clock.now += BleDiscoveryOwner.releaseBudget;
+    stop.reply(_pendingRelease);
+    await stopped(generation, observerSettled: false);
+    await deviceState(
+      runtime,
+      (snapshot) => snapshot.gate == DeviceGateState.quarantined,
+    );
+  }
+
+  Future<void> waitFree() async {
+    await deviceState(
+      runtime,
+      (snapshot) => snapshot.gate == DeviceGateState.free,
+    );
+    _activeGeneration = null;
+  }
+
+  Future<void> advertise(int generation) => backend.emit({
+    'type': 'discovery',
+    'generation': generation,
+    'peripheral': _fixturePeripheral,
+    'name': _fixtureName,
+    'rssi': -53,
+  });
+
+  Future<void> stopped(int generation, {bool observerSettled = true}) =>
+      backend.emit({
+        'type': 'scanStopped',
+        'generation': generation,
+        'stopped': true,
+        'observerSettled': observerSettled,
+      });
+}
+
+final class _ScanClock implements BleDiscoveryClock {
+  @override
+  Duration now = Duration.zero;
+
+  @override
+  Timer schedule(Duration delay, void Function() wake) => Timer(delay, wake);
+}
+
+final class _RecoveryExportPlatform implements ExportPlatform {
+  _RecoveryExportPlatform(this.destination);
+
+  final File destination;
+  final firstPanelOpened = Completer<void>();
+  final _firstChoice = Completer<String?>();
+
+  @override
+  Future<String?> choose(int job, String suggestedName) async {
+    if (firstPanelOpened.isCompleted) return destination.path;
+    firstPanelOpened.complete();
+    return _firstChoice.future;
+  }
+
+  @override
+  Future<void> cancelPanel(int job) async {
+    if (!_firstChoice.isCompleted) _firstChoice.complete(null);
+  }
+
+  @override
+  Future<void> publish(int job, String staging, String target) async {
+    await File(staging).rename(target);
+  }
+}
+
+enum _FixtureControl { grant, exitUnreported }
+
+void Function(WorkerBootstrap) _holdScanGrant(SendPort observer) =>
+    (bootstrap) {
+      final commands = ReceivePort();
+      BleScanGranted? held;
+      final dispatcher = WorkerDispatcher(
+        bootstrap,
+        send: (event) {
+          if (event is BleScanGranted) {
+            held = event;
+            observer.send(event);
+          } else {
+            bootstrap.events.send(event);
+          }
+        },
+        finish: commands.close,
+      );
+      commands.listen((message) {
+        if (message == _FixtureControl.grant) {
+          bootstrap.events.send(held!);
+          held = null;
+        } else {
+          dispatcher.receive(message);
+        }
+      });
+      observer.send(commands.sendPort);
+      bootstrap.events.send(
+        WorkerHello(bootstrap.generation, commands.sendPort),
+      );
+      dispatcher.start();
+    };
+
+void _hideDecisionRejection(WorkerBootstrap bootstrap) {
+  final commands = ReceivePort();
+  int? beginId;
+  final dispatcher = WorkerDispatcher(
+    bootstrap,
+    send: (event) {
+      if (event is RequestReply && event.id == beginId && event.error != null) {
+        bootstrap.events.send(
+          RequestReply(
+            event.generation,
+            event.id,
+            error: const RuntimeFault(host: CoordinationFault.requestUnknown),
+          ),
+        );
+      } else {
+        bootstrap.events.send(event);
+      }
+    },
+    finish: commands.close,
+  );
+  commands.listen((message) {
+    if (message is RequestEnvelope && message.request is BeginDraftDecision) {
+      beginId = message.id;
+    }
+    dispatcher.receive(message);
+  });
+  bootstrap.events.send(WorkerHello(bootstrap.generation, commands.sendPort));
+  dispatcher.start();
+}
+
+void Function(WorkerBootstrap) _unreportedExit(SendPort observer) =>
+    (bootstrap) {
+      final commands = ReceivePort();
+      late final CoreStorage storage;
+      final dispatcher = WorkerDispatcher(
+        bootstrap,
+        send: bootstrap.events.send,
+        finish: commands.close,
+        openStorage: (directory) async =>
+            storage = await CoreStorage.open(dataDirectory: directory),
+      );
+      commands.listen((message) async {
+        if (message == _FixtureControl.exitUnreported) {
+          // Reclaim this fixture independently, then exercise the actual onExit
+          // path with no worker release acknowledgement or gate settlement.
+          await storage.close();
+          Isolate.exit();
+        }
+        dispatcher.receive(message);
+      });
+      observer.send(commands.sendPort);
+      bootstrap.events.send(
+        WorkerHello(bootstrap.generation, commands.sendPort),
+      );
+      dispatcher.start();
+    };
+
+Future<void> _dirty(DraftQuitCoordinator quit, EditorTarget target) async {
+  quit.auxiliaryActive = target != EditorTarget.draft;
+  switch (target) {
+    case EditorTarget.draft:
+      await quit.editor.newDraft(_discard);
+      quit.editor.body.text = 'saved while scanning';
+    case EditorTarget.profile:
+      await quit.profiles.newProfile(_discard);
+      quit.profiles.form.load(
+        fixtureProfile(DiagnosticOperation.send).parameters,
+      );
+      quit.profiles.name.text = 'saved while scanning';
+    case EditorTarget.settings:
+      await quit.profiles.openSettings(_discard);
+      quit.profiles.history.text = '1234';
+  }
+}
+
+Future<void> _verifyStored(
+  Directory directory,
+  EditorTarget target,
+  bool saved,
+) async {
+  final storage = await CoreStorage.open(dataDirectory: directory);
+  try {
+    final drafts = (await storage.drafts.list()).items;
+    expect(drafts, hasLength(saved && target == EditorTarget.draft ? 1 : 0));
+    if (drafts.isNotEmpty) {
+      expect(drafts.single.body, 'saved while scanning');
+      expect(drafts.single.revision, 1);
+    }
+    final profiles = (await storage.profiles.list()).items;
+    expect(
+      profiles,
+      hasLength(saved && target == EditorTarget.profile ? 1 : 0),
+    );
+    if (profiles.isNotEmpty) {
+      expect(profiles.single.name, 'saved while scanning');
+    }
+    expect(
+      (await storage.settings.read()).diagnosticHistoryLimit,
+      saved && target == EditorTarget.settings ? 1234 : 1000,
+    );
+    expect((await storage.history.query()).items, isEmpty);
+  } finally {
+    await storage.close();
+  }
+}

@@ -54,7 +54,20 @@ queue. A fresh manager callback source is bound to each later scan generation
 after the prior scan's observer gate and native scan settle. This preserves
 the source boundary even if CoreBluetooth delivers an old discovery after
 a new scan is started. Normal stop retains peer handles for the latest scan.
-The raw CoreBluetooth identifier is a private lookup key.
+The radio's private CoreBluetooth identifier and peer maps admit at most 64
+distinct identities per scan, with stable handles and updates for retained
+peers. The native state independently bounds its candidate set at the same
+limit. Adapter or authorization loss invalidates the mapping, and replacing
+the radio retires its previous index.
+Discovery omits RSSI when CoreBluetooth supplies its unavailable value of
+`127` and forwards measured RSSI in dBm.
+
+The matching stop reply or event reports native discovery stopped and the
+native observation fence settled. If a submitted start has no native record,
+the idle state can install a generation fence and report release for that
+generation. A delayed start at or below that fence cannot acquire discovery.
+Advancing the fence retires candidates and peer handles from the older scan.
+An unmatched stop while another owner is active provides no release proof.
 
 One connection is armed against a current peer and owns an immutable
 peripheral delegate for its generation. A CoreBluetooth disconnect callback

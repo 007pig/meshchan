@@ -41,6 +41,9 @@ final class FakeBleBackend implements BleBackend {
   Stream<BleEvent> get events => _adapter.events;
 
   @override
+  bool get hasConnectionResources => _adapter.hasConnectionResources;
+
+  @override
   Future<BleBackendSnapshot> snapshot() => _adapter.snapshot();
 
   @override

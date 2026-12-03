@@ -2,8 +2,12 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/ble/ble_backend.dart';
+import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+
+import 'ble/support/fake_ble_backend.dart';
 
 void main() {
   for (final order in _ReleaseOrder.values) {
@@ -117,6 +121,8 @@ void main() {
   test(
     'rejected Isolate.spawn owns nothing and permits exit without onExit',
     () async {
+      final backend = FakeBleBackend();
+      addTearDown(backend.detach);
       final unsendable = ReceivePort();
       addTearDown(unsendable.close);
       var resolutions = 0;
@@ -126,6 +132,7 @@ void main() {
           return '/unused';
         },
         entry: _unsendableEntry(unsendable),
+        bleDiscovery: BleDiscoveryOwner(backend),
       );
       final pending = expectLater(
         runtime.request(const ReadOffline()),
@@ -157,8 +164,72 @@ void main() {
       expect(result.resourcesReleased, true);
       expect(result.workerWasSpawned, false);
       expect(result.workerExited, false);
+      expect(backend.hasWaitingRequest, isFalse);
     },
   );
+
+  test('bootstrap failure reports no native owner while Quit awaits passive retirement', () async {
+    final backend = _PendingObserverBackend();
+    addTearDown(backend.dispose);
+    final runtime = RuntimeController(
+      prepareForResources: () async =>
+          throw StateError('Fixture bootstrap failure'),
+      resolveDirectory: () async => '/unused',
+      bleDiscovery: BleDiscoveryOwner(backend),
+    );
+    await runtime.start();
+    expect(backend.retiring, isTrue);
+    expect(runtime.snapshot.owner, OwnerFact.none);
+    expect(runtime.snapshot.error?.host, CoordinationFault.spawnFailed);
+    expect(runtime.snapshot.error?.cleanupUnconfirmed, isFalse);
+
+    var exited = false;
+    final shutdown = runtime.shutdown().then((outcome) {
+      exited = true;
+      return outcome;
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(exited, isFalse);
+    backend.releaseObserver();
+    final result = await shutdown;
+    expect(result.canExit, isTrue);
+    expect(result.workerWasSpawned, isFalse);
+    expect(runtime.snapshot.error?.cleanupUnconfirmed, isFalse);
+    expect(backend.nativeCalls, 0);
+  });
+}
+
+final class _PendingObserverBackend implements BleBackend {
+  final _released = Completer<void>();
+  late final _events = StreamController<BleEvent>(
+    onCancel: () {
+      retiring = true;
+      return _released.future;
+    },
+  );
+  bool retiring = false;
+  int nativeCalls = 0;
+
+  @override
+  Stream<BleEvent> get events => _events.stream;
+
+  @override
+  bool get hasConnectionResources => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    nativeCalls++;
+    return super.noSuchMethod(invocation);
+  }
+
+  void releaseObserver() {
+    if (!_released.isCompleted) _released.complete();
+  }
+
+  Future<void> dispose() {
+    releaseObserver();
+    return _events.close();
+  }
 }
 
 Future<RuntimeSnapshot> _state(

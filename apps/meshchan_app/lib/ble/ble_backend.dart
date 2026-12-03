@@ -112,6 +112,9 @@ final class BleGattCharacteristic {
 abstract interface class BleBackend {
   Stream<BleEvent> get events;
 
+  /// Passive connection ownership projection, including unconfirmed cleanup.
+  bool get hasConnectionResources;
+
   /// Observe existing state without allocating a Bluetooth manager.
   Future<BleBackendSnapshot> snapshot();
 

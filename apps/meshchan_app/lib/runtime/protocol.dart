@@ -203,6 +203,7 @@ final class RuntimeSnapshot {
     this.owner = OwnerFact.none,
     this.storage,
     this.gate = DeviceGateState.free,
+    this.scanQuarantined = false,
     this.stopReceived = false,
     this.stopApplied = false,
     this.admissionPaused = false,
@@ -219,6 +220,7 @@ final class RuntimeSnapshot {
   final OwnerFact owner;
   final StorageState? storage;
   final DeviceGateState gate;
+  final bool scanQuarantined;
   final bool stopReceived, stopApplied, admissionPaused, workerExited;
   final RuntimeFault? error;
   final MaintenanceSnapshot? maintenance;
@@ -408,6 +410,13 @@ final class ShutdownRuntime extends RuntimeRequest {
   const ShutdownRuntime();
 }
 
+/// A scan reserves the same device gate as a Check or recorded diagnostic.
+/// The envelope ID identifies the scan request in this runtime. Native scan
+/// generations and discovery data stay at the root.
+final class ReserveBleScan extends RuntimeRequest {
+  const ReserveBleScan();
+}
+
 /// Fixed verification write, enabled only by explicit fixture bootstrap.
 final class CreateFixtureDraft extends RuntimeRequest {
   const CreateFixtureDraft();
@@ -425,6 +434,15 @@ final class RequestEnvelope {
 final class ReleaseAcknowledged {
   const ReleaseAcknowledged(this.generation);
   final int generation;
+}
+
+enum BleScanReleaseFact { unused, released, unconfirmed }
+
+/// Cleanup is independent of ordinary admission and request ordering.
+final class BleScanRelease {
+  const BleScanRelease(this.generation, this.requestId, this.lease, this.fact);
+  final int generation, requestId, lease;
+  final BleScanReleaseFact fact;
 }
 
 sealed class WorkerEvent {
@@ -447,6 +465,16 @@ final class RequestReply extends WorkerEvent {
   final int id;
   final ReplyValue? value;
   final RuntimeFault? error;
+}
+
+final class BleScanGranted extends WorkerEvent {
+  const BleScanGranted(super.generation, this.requestId, this.lease);
+  final int requestId, lease;
+}
+
+final class BleScanStopRequested extends WorkerEvent {
+  const BleScanStopRequested(super.generation, this.requestId, this.lease);
+  final int requestId, lease;
 }
 
 final class ReleaseReport extends WorkerEvent {

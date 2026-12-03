@@ -18,16 +18,21 @@ final class DarwinBleBackend implements BleBackend {
   final _connections = <int, _DarwinBleConnection>{};
   _DarwinBleConnection? _lastRetired;
   int _lastGeneration = 0;
+  int _lastScanGeneration = 0;
+  int? _activeScanGeneration;
   int _lastSequence = 0;
   bool _detached = false;
 
   @override
   Stream<BleEvent> get events => _events.stream;
 
+  @override
+  bool get hasConnectionResources => _connections.isNotEmpty;
+
   /// Unregister the Dart observer after the root has finished native cleanup.
   Future<void> detach() async {
     if (_detached) return;
-    if (_connections.isNotEmpty) {
+    if (hasConnectionResources || _activeScanGeneration != null) {
       throw const BleBackendException(BleFailure.invalidState);
     }
     _detached = true;
@@ -49,6 +54,9 @@ final class DarwinBleBackend implements BleBackend {
 
       final event = _decodeEvent(fields, sequence);
       var publish = true;
+      if (event case final BleScanStopped scoped) {
+        _observeScanStop(scoped.generation, scoped.stop);
+      }
       if (event case final BleConnectionEvent scoped) {
         final retired = _lastRetired;
         final connection =
@@ -111,9 +119,16 @@ final class DarwinBleBackend implements BleBackend {
 
   @override
   Future<void> startScan(int generation, List<String> services) async {
-    if (_connections.isNotEmpty) {
+    if (_detached || generation <= _lastScanGeneration) {
+      throw const BleBackendException(BleFailure.invalidState);
+    }
+    if (hasConnectionResources || _activeScanGeneration != null) {
       throw const BleBackendException(BleFailure.busy);
     }
+    // A missing or malformed start reply cannot erase ownership of the
+    // submitted generation. The matching stop result or event clears it.
+    _lastScanGeneration = generation;
+    _activeScanGeneration = generation;
     _decodeVoid(
       await _call('scanStart', {
         'generation': generation,
@@ -123,9 +138,22 @@ final class DarwinBleBackend implements BleBackend {
   }
 
   @override
-  Future<BleScanStop> stopScan(int generation) async => _decodeScanStop(
-    _fields(await _call('scanStop', {'generation': generation})),
-  );
+  Future<BleScanStop> stopScan(int generation) async {
+    if (generation <= 0 || generation != _lastScanGeneration) {
+      throw const BleBackendException(BleFailure.invalidHandle);
+    }
+    final fact = _decodeScanStop(
+      _fields(await _call('scanStop', {'generation': generation})),
+    );
+    _observeScanStop(generation, fact);
+    return fact;
+  }
+
+  void _observeScanStop(int generation, BleScanStop fact) {
+    if (generation == _activeScanGeneration && fact.released) {
+      _activeScanGeneration = null;
+    }
+  }
 
   @override
   BleConnectionCleanup? cleanupForConnection(int generation) =>
@@ -140,7 +168,7 @@ final class DarwinBleBackend implements BleBackend {
     if (_detached || generation <= _lastGeneration) {
       throw const BleBackendException(BleFailure.invalidState);
     }
-    if (_connections.isNotEmpty) {
+    if (hasConnectionResources || _activeScanGeneration != null) {
       throw const BleBackendException(BleFailure.busy);
     }
     _lastGeneration = generation;

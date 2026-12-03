@@ -74,6 +74,9 @@ private final class TestRadio: MeshchanBleRadio {
     var startCalls = 0
     var stopCalls = 0
     var observerSettlements = 0
+    var peerReads = 0
+    var peerDiscards = 0
+    var scanServices: [String] = []
     var callbacksDisabled = false
     var source: MeshchanBleSource?
     var connectCalls = 0
@@ -100,6 +103,7 @@ private final class TestRadio: MeshchanBleRadio {
 
     func startScan(_ services: [String]) {
         startCalls += 1
+        scanServices = services
         if !deferStart { isScanning = true }
     }
 
@@ -109,6 +113,7 @@ private final class TestRadio: MeshchanBleRadio {
     }
 
     func settleScanObserver() { observerSettlements += 1 }
+    func discardPeers() { peerDiscards += 1 }
     func disableCallbacks() { callbacksDisabled = true }
     func arm(_ source: MeshchanBleSource) -> Bool { self.source = source; return true }
     func connect(_ source: MeshchanBleSource) { connectCalls += 1 }
@@ -126,8 +131,11 @@ private final class TestRadio: MeshchanBleRadio {
         return true
     }
 
-    func found(_ peer: Int64) {
-        owner?.discovered(self, peer: MeshchanBlePeer(instance: peer, name: "fixture-private-name", rssi: -52))
+    func found(_ peer: Int64, rssi: Int? = -52) {
+        owner?.discovered(self) {
+            peerReads += 1
+            return MeshchanBlePeer(instance: peer, name: "fixture-private-name", rssi: rssi)
+        }
     }
 
     func connected(_ source: MeshchanBleSource) { owner?.connected(self, source: source) }
@@ -335,6 +343,125 @@ private func passiveAndScan() {
     require(retry.count == 1 && retry.error == nil && discoveries.count == 1
             && discoveries.first?["generation"] as? Int64 == generation + 1,
             "The interrupted callback source affected the next scan")
+}
+
+private func boundedCandidates() {
+    let index = MeshchanBlePeerIndex<Int, String>()
+    var allocated: Int64 = 0
+    func allocate() -> Int64 {
+        allocated += 1
+        return allocated
+    }
+
+    for key in 1...64 {
+        require(index.retain("same name", key: key, allocate: allocate) == Int64(key),
+                "The production peer index merged distinct identities")
+    }
+    require(index.retain("extra", key: 65, allocate: allocate) == nil && allocated == 64,
+            "The production peer index allocated a handle past capacity")
+    require(index.retain("updated", key: 1, allocate: allocate) == 1 && index.peers[1] == "updated",
+            "The production peer index stopped updating retained identities")
+    require(index.peerIDs.count == 64 && index.peers.count == 64, "A production peer map exceeded capacity")
+    index.discard()
+    require(index.peerIDs.isEmpty && index.peers.isEmpty, "Invalidation left production peers retained")
+
+    let fixture = Fixture()
+    let messenger = fixture.messenger
+    let generation = fixture.scanGeneration
+    let filter = ["6E400001-B5A3-F393-E0A9-E50E24DCCA9E"]
+    _ = messenger.call("activate")
+    let first = fixture.radio
+    first.adapter(.poweredOn, .allowedAlways)
+    let start = messenger.call("scanStart", ["generation": generation, "services": filter])
+    require(start.count == 1 && start.error == nil && first.scanServices == filter,
+            "The Companion filter did not reach the radio unchanged")
+    for handle in 1...65 { first.found(Int64(handle)) }
+    first.found(1, rssi: 127)
+    let discoveries = messenger.events(of: "discovery")
+    require(discoveries.count == 65 && discoveries.dropLast().last?["peripheral"] as? Int64 == 64,
+            "The native state/channel candidate set exceeded capacity")
+    require(discoveries.first?["rssi"] as? Int == -52, "A measured RSSI was lost")
+    require(discoveries.last?["peripheral"] as? Int64 == 1 && discoveries.last?["rssi"] == nil,
+            "An unavailable RSSI was published as a measurement on a retained candidate")
+    _ = messenger.call("scanStop", ["generation": generation])
+    first.found(64)
+    require(first.peerReads == 66 && first.peerDiscards == 0,
+            "Normal stop admitted another discovery or discarded valid peers")
+
+    let accepted = messenger.call("createConnection",
+                                  ["generation": 1, "scanGeneration": generation, "peripheral": 64])
+    require(accepted.error == nil && accepted.value == nil, "Normal stop lost the candidate mapping")
+    require(messenger.call("cancel", ["generation": 1]).value as? String == "released", "Unopened attempt leaked")
+    _ = messenger.call("retire", ["generation": 1])
+    let extra = messenger.call("createConnection", ["generation": 2, "scanGeneration": generation, "peripheral": 65])
+    require((extra.value as? [String: Any])?["rejected"] as? String == "invalidHandle",
+            "An overflow observation entered the native candidate set")
+    first.adapter(.poweredOff, .allowedAlways)
+    first.adapter(.poweredOn, .allowedAlways)
+    let invalid = messenger.call("createConnection", ["generation": 2, "scanGeneration": generation, "peripheral": 64])
+    require(first.peerDiscards == 1 && (invalid.value as? [String: Any])?["rejected"] as? String == "invalidHandle",
+            "Adapter loss or recovery retained stale native peers")
+
+    let next = messenger.call("scanStart", ["generation": generation + 1, "services": filter])
+    let second = fixture.radio
+    second.adapter(.poweredOn, .allowedAlways)
+    first.found(1)
+    for handle in 1...65 { second.found(Int64(handle)) }
+    let latest = messenger.events(of: "discovery").suffix(64)
+    require(next.count == 1 && latest.count == 64 && latest.allSatisfy {
+        $0["generation"] as? Int64 == generation + 1
+    } && first.peerReads == 66, "A new generation did not get a fresh candidate set")
+}
+
+private func scanGenerationFence() {
+    let fixture = Fixture()
+    let messenger = fixture.messenger
+    let generation = fixture.scanGeneration
+    func start(_ scan: Int64) -> Reply {
+        messenger.call("scanStart", ["generation": scan, "services": ["180F"]])
+    }
+    func stop(_ scan: Int64) -> Reply {
+        messenger.call("scanStop", ["generation": scan])
+    }
+
+    let fence = stop(generation).value as? [String: Any]
+    require(fence?["stopped"] as? Bool == true && fence?["observerSettled"] as? Bool == true
+            && fixture.radios.isEmpty, "Fencing a missed start did not prove passive release")
+    require(messenger.events(of: "scanStopped").last?["generation"] as? Int64 == generation,
+            "The asynchronous native fence proof lost its generation")
+    _ = stop(generation)
+    require(messenger.events(of: "scanStopped").count == 1 && stop(generation - 1).error?.code == "invalidHandle",
+            "A duplicate fence published another event or grandfathered an older stop")
+    _ = messenger.call("activate")
+    fixture.radio.adapter(.poweredOn, .allowedAlways)
+    require(start(generation).error?.code == "invalidHandle" && fixture.radio.startCalls == 0,
+            "A delayed native start crossed the stopped generation's fence")
+    require(start(generation + 1).error == nil && fixture.radio.startCalls == 1, "The fence blocked a later scan")
+    require(stop(generation + 2).error?.code == "invalidHandle" && fixture.radio.stopCalls == 0,
+            "An unmatched new stop concealed other active resources")
+    let stopped = stop(generation + 1).value as? [String: Any]
+    require(stopped?["observerSettled"] as? Bool == true, "The actual scan owner could not stop")
+    let next = start(generation + 2)
+    fixture.radio.adapter(.poweredOn, .allowedAlways)
+    require(next.count == 1 && next.error == nil, "An unmatched busy stop fenced a subsequent scan")
+
+    let prior = fixture.radio
+    prior.found(fixture.peer)
+    _ = stop(generation + 2)
+    let newerFence = stop(generation + 3).value as? [String: Any]
+    require(newerFence?["observerSettled"] as? Bool == true,
+            "The idle fence did not settle the newer missing start")
+    let obsolete = messenger.call("createConnection", [
+        "generation": Int64(1), "scanGeneration": generation + 2, "peripheral": fixture.peer,
+    ])
+    require((obsolete.value as? [String: Any])?["rejected"] as? String == "invalidHandle"
+            && prior.source == nil, "The newer fence allowed arming a peer from the old scan")
+    require(prior.peerDiscards == 1, "The newer fence retained the prior radio's peer mapping")
+    require(start(generation + 3).error?.code == "invalidHandle", "A delayed start crossed the newer fence")
+    let fresh = start(generation + 4)
+    fixture.radio.adapter(.poweredOn, .allowedAlways)
+    require(fresh.count == 1 && fresh.error == nil && prior.callbacksDisabled && fixture.radio !== prior,
+            "The first scan after the newer fence reused a retired callback source")
 }
 
 private func connectionRaces() {
@@ -678,6 +805,8 @@ private func safeNativeError() {
 private enum Main {
     static func main() {
         passiveAndScan()
+        boundedCandidates()
+        scanGenerationFence()
         connectionRaces()
         notificationsAndRebinding()
         notificationCutoff()
@@ -685,6 +814,6 @@ private enum Main {
         writeAndFaults()
         actualWriteReplies()
         safeNativeError()
-        print("PASS: 8 Darwin BLE state and StandardMethodCodec groups")
+        print("PASS: 10 Darwin BLE state and StandardMethodCodec groups")
     }
 }

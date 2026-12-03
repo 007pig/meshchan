@@ -37,6 +37,30 @@ extension MeshchanBleFailure {
     }
 }
 
+// This index belongs to one radio and uses CoreBluetooth identifiers only
+// internally. It bounds both dictionaries before allocating a new handle.
+final class MeshchanBlePeerIndex<Key: Hashable, Peer> {
+    private(set) var peerIDs: [Key: Int64] = [:]
+    private(set) var peers: [Int64: Peer] = [:]
+
+    func retain(_ peer: Peer, key: Key, allocate: () -> Int64) -> Int64? {
+        if let existing = peerIDs[key] {
+            peers[existing] = peer
+            return existing
+        }
+        guard peerIDs.count < meshchanBleCandidateLimit else { return nil }
+        let instance = allocate()
+        peerIDs[key] = instance
+        peers[instance] = peer
+        return instance
+    }
+
+    func discard() {
+        peerIDs.removeAll()
+        peers.removeAll()
+    }
+}
+
 // One CBCentralManager identity is assigned to at most one scan. The same radio
 // retains its discovered peers and may use them again only after a terminal fence.
 final class MeshchanBleCoreBluetooth: NSObject, MeshchanBleRadio, CBCentralManagerDelegate {
@@ -59,8 +83,7 @@ final class MeshchanBleCoreBluetooth: NSObject, MeshchanBleRadio, CBCentralManag
     private weak var owner: MeshchanBleState?
     private var central: CBCentralManager!
     private var scanObservation: NSKeyValueObservation?
-    private var peerIDs: [UUID: Int64] = [:]
-    private var peers: [Int64: CBPeripheral] = [:]
+    private let peerIndex = MeshchanBlePeerIndex<UUID, CBPeripheral>()
     private var nextInstance = Int64(0)
     private var link: Link?
     private(set) var receivedState = false
@@ -98,14 +121,20 @@ final class MeshchanBleCoreBluetooth: NSObject, MeshchanBleRadio, CBCentralManag
         scanObservation = nil
     }
 
+    func discardPeers() {
+        peerIndex.discard()
+    }
+
     func disableCallbacks() {
         settleScanObserver()
+        discardPeers()
         central.delegate = nil
         link?.peer.delegate = nil
     }
 
     func arm(_ source: MeshchanBleSource) -> Bool {
-        guard link == nil, let peer = peers[source.peripheral], peer.state == .disconnected else { return false }
+        guard link == nil, let peer = peerIndex.peers[source.peripheral],
+              peer.state == .disconnected else { return false }
         let next = Link(source: source, peer: peer, radio: self)
         link = next
         peer.delegate = next.delegate
@@ -189,12 +218,15 @@ final class MeshchanBleCoreBluetooth: NSObject, MeshchanBleRadio, CBCentralManag
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         guard self.central === central, central.isScanning else { return }
-        let record = MeshchanBlePeer(
-            instance: peerID(peripheral),
-            name: advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? peripheral.name,
-            rssi: RSSI.intValue
-        )
-        owner?.discovered(self, peer: record)
+        owner?.discovered(self) {
+            guard let instance = peerIndex.retain(peripheral, key: peripheral.identifier, allocate: allocateInstance)
+            else { return nil }
+            return MeshchanBlePeer(
+                instance: instance,
+                name: advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? peripheral.name,
+                rssi: RSSI.intValue
+            )
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -295,16 +327,6 @@ final class MeshchanBleCoreBluetooth: NSObject, MeshchanBleRadio, CBCentralManag
     private func allocateInstance() -> Int64 {
         nextInstance += 1
         return nextInstance
-    }
-
-    private func peerID(_ peer: CBPeripheral) -> Int64 {
-        // The CoreBluetooth identifier is a private per-scan lookup key. Only
-        // the opaque integer handle is exported; arm() captures the actual object.
-        let key = peer.identifier
-        let instance = peerIDs[key] ?? allocateInstance()
-        peerIDs[key] = instance
-        peers[instance] = peer
-        return instance
     }
 
     private func serviceID(_ service: CBService, link: Link) -> Int64 {

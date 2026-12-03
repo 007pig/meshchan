@@ -309,9 +309,126 @@ void main() {
     expect(discoveries.map((event) => event.generation), [7, 8]);
     expect(discoveries.first.rssi, -44);
     expect(discoveries.last.name, isNull);
+    final stopped = fixture.stopScan(8);
+    (await fixture.nextRequest()).reply({
+      'stopped': true,
+      'observerSettled': true,
+    });
+    expect((await stopped).released, isTrue);
     await observer.cancel();
     await fixture.detach();
   });
+
+  test(
+    'matching native release fences pending method replies and detach',
+    () async {
+      final fixture = FakeBleBackend();
+      final starting = fixture.startScan(7, const ['180F']);
+      final startCall = await fixture.nextRequest();
+      await expectLater(
+        fixture.detach(),
+        throwsA(_failure(BleFailure.invalidState)),
+      );
+      await expectLater(
+        fixture.createConnection(
+          generation: 1,
+          scanGeneration: 7,
+          peripheral: 1,
+        ),
+        throwsA(_failure(BleFailure.busy)),
+      );
+      expect(fixture.hasWaitingRequest, isFalse);
+
+      final stopping = fixture.stopScan(7);
+      final stopCall = await fixture.nextRequest();
+      await fixture.emit({
+        'type': 'scanStopped',
+        'generation': 6,
+        'stopped': true,
+        'observerSettled': true,
+      });
+      await fixture.emit({
+        'type': 'scanStopped',
+        'generation': 7,
+        'stopped': true,
+        'observerSettled': false,
+      });
+      await expectLater(
+        fixture.detach(),
+        throwsA(_failure(BleFailure.invalidState)),
+      );
+      await fixture.emit({
+        'type': 'scanStopped',
+        'generation': 7,
+        'stopped': false,
+        'observerSettled': true,
+      });
+      await expectLater(
+        fixture.detach(),
+        throwsA(_failure(BleFailure.invalidState)),
+      );
+      await fixture.emit({
+        'type': 'scanStopped',
+        'generation': 7,
+        'stopped': true,
+        'observerSettled': true,
+      });
+      await fixture.detach();
+
+      startCall.reply();
+      stopCall.reply({'stopped': false, 'observerSettled': false});
+      await starting;
+      expect((await stopping).released, isFalse);
+      await fixture.detach();
+    },
+  );
+
+  test(
+    'malformed start and unscoped stop failures retain scan ownership',
+    () async {
+      final fixture = FakeBleBackend();
+      final failed = expectLater(
+        fixture.startScan(7, const ['180F']),
+        throwsA(_failure(BleFailure.protocol)),
+      );
+      (await fixture.nextRequest()).reply('unexpected start result');
+      await failed;
+      final unmatched = expectLater(
+        fixture.stopScan(7),
+        throwsA(_failure(BleFailure.invalidHandle)),
+      );
+      (await fixture.nextRequest()).fail('invalidHandle');
+      await unmatched;
+      await expectLater(
+        fixture.detach(),
+        throwsA(_failure(BleFailure.invalidState)),
+      );
+      await expectLater(
+        fixture.startScan(8, const ['180F']),
+        throwsA(_failure(BleFailure.busy)),
+      );
+      expect(fixture.hasWaitingRequest, isFalse);
+
+      final malformed = expectLater(
+        fixture.stopScan(7),
+        throwsA(_failure(BleFailure.protocol)),
+      );
+      (await fixture.nextRequest()).reply({'stopped': true});
+      await malformed;
+      await expectLater(
+        fixture.detach(),
+        throwsA(_failure(BleFailure.invalidState)),
+      );
+
+      final stopping = fixture.stopScan(7);
+      (await fixture.nextRequest()).reply({
+        'stopped': true,
+        'observerSettled': true,
+      });
+      expect((await stopping).released, isTrue);
+      await fixture.detach();
+    },
+  );
 
   test(
     'maps actual characteristic state and subscribed value or failure',

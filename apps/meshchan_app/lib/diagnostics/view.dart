@@ -48,6 +48,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
       final m = widget.model;
       final a = m.attempt;
       final tcp = m.device.mode == DeviceConnectionMode.tcp;
+      final usb = m.device.mode == DeviceConnectionMode.usb;
       String bytesLabel() {
         try {
           return m.bytes == null
@@ -71,11 +72,13 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                     ? 'Selected connection: TCP (enter a valid target on Device)'
                     : 'Selected connection: TCP',
               )
-            else
+            else if (usb)
               SelectableLabel(
                 'Selected session port: ${m.device.selected ?? 'None'}',
-              ),
-            if (!tcp && m.device.stale)
+              )
+            else
+              const Text('Recorded diagnostics are unavailable for BLE.'),
+            if (usb && m.device.stale)
               const Text(
                 'Port metadata is stale. Refresh on Device before starting.',
               ),

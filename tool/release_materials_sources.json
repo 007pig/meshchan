@@ -3,6 +3,11 @@
     "url": "https://www.gnu.org/licenses/gpl-3.0.txt",
     "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
   },
+  "bluetooth_low_energy_darwin-6.2.1.tar.gz": {
+    "url": "https://pub.dev/api/archives/bluetooth_low_energy_darwin-6.2.1.tar.gz",
+    "sha256": "63243add2f57ad201f09d42878a31bad6e5b93291c6ae3c36de24b5213178a0d",
+    "upstreamCommit": "b97633b24405ace7dea0f0b30a08c0599aece19e"
+  },
   "sky_engine-371f77202a73e8dff57a8b3bff75bca55c090aee.zip": {
     "url": "https://storage.googleapis.com/flutter_infra_release/flutter/371f77202a73e8dff57a8b3bff75bca55c090aee/sky_engine.zip",
     "sha256": "02cc795dd6e8c7add0bf92c77210392f6e4c8788bc17cb5c7f8c652a56a8b461",

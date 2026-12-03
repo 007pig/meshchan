@@ -155,12 +155,30 @@ The entry snapshots source and the root lockfile before running
 `flutter --no-version-check pub get --enforce-lockfile`, so it can start from
 a fresh checkout. Release configuration also disables Flutter's version check.
 The generated macOS `Flutter/ephemeral` directories and files must be owned
-by the checkout. The builder rejects links and special entries before Flutter
-can write configuration, and checks the same paths when reading the snapshot.
+by the checkout. The builder checks them for aliases and special entries
+before Flutter can write configuration and again when reading the snapshot.
+For the Darwin BLE plugin, Flutter generates a single SwiftPM link. The
+builder verifies its exact path and absolute target, checks that the
+vendored Swift package and manifest are physical workspace inputs, and
+requires the link in the configuration snapshot when the lock selects the
+derivative.
 It rejects source changes from resolution before running the Dart input parser.
 It then compares compilation inputs across
 `flutter build macos --release --no-pub --config-only` and saves the full
-before-build map before executing these commands.
+before-build map before executing these commands. Recipe 58 runs the selected
+Flutter SDK's Dart plugin registrant generator after configuration and before
+compiling either product. If Flutter generates a registrant, the builder captures
+its exact bytes and digest as configuration evidence. The App compiler depfile
+must identify that same physical file, and the materials verifier preserves
+the bound copy with the build receipt.
+Recipe 59 installs a temporary version of the workspace package config for
+Xcode compilation. It gives the generated registrant a stable
+`package:meshchan_generated_plugins/dart_plugin_registrant.dart` URI in the
+AOT binary. Keeping the config at the workspace location lets both products
+use the locked package graph and the same audited native-hook cache. The
+builder verifies the temporary config, archives its bytes with the build
+receipt, and restores the original config after Xcode exits. The CLI compiles
+with the original config, and the product path audit runs on the completed App.
 
 ```text
 # cwd: apps/meshctl; the builder stages a private view of the selected Dart SDK

@@ -1,0 +1,6 @@
+analyzer:
+  exclude:
+    # Preserve the upstream Pigeon inputs and outputs. The App channel uses
+    # StandardMethodCodec and doesn't depend on the upstream generator.
+    - api.dart
+    - lib/src/api.g.dart

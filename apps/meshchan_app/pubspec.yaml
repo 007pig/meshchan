@@ -11,6 +11,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  bluetooth_low_energy: 6.2.1
+  bluetooth_low_energy_platform_interface: 6.2.1
   material_ui: ^1.11.0
   meshchan_core: ^0.1.0-rc.1
   meshcore_link: ^0.1.0-rc.1

@@ -1,0 +1,10 @@
+# Retain the release archive's whitespace in these upstream files.
+darwin/bluetooth_low_energy_darwin.podspec whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/BluetoothLowEnergyApi.g.swift whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/BluetoothLowEnergyDarwinPlugin.swift whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/CBCentralManagerDelegateImpl.swift whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/CBPeripheralDelegateImpl.swift whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/CBPeripheralManagerDelegateImpl.swift whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/CentralManagerImpl.swift whitespace=-blank-at-eol,-blank-at-eof
+darwin/bluetooth_low_energy_darwin/Sources/bluetooth_low_energy_darwin/PeripheralManagerImpl.swift whitespace=-blank-at-eol,-blank-at-eof
+lib/src/api.g.dart whitespace=-blank-at-eol,-blank-at-eof

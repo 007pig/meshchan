@@ -24,6 +24,8 @@
 	<string>$(MESHCHAN_PRODUCT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Meshchan uses Bluetooth to find nearby MeshCore Companion devices and connect to the device you select.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>

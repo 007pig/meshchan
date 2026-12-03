@@ -549,16 +549,18 @@ exec /usr/bin/git "$@"
     def build_fixture(self, *, mutate=None, mutate_path='source.dart', fail=None, missing=False, product_error=None,
                       allow_dirty=True, chmod_at=None, configuration=None, after_resolution=None, after_cli=None,
                       external_sources=None, release_framework=None, compiler_sources=(), inventoried_inputs=(),
-                      shader_plan=(), asset_sources=(), transformed_assets=()):
+                      shader_plan=(), asset_sources=(), transformed_assets=(), dart_registrant=False):
         args = argparse.Namespace(output=self.out, flutter=self.root/'sdk', allow_dirty=allow_dirty,
                                   expected_version=None, app_build=None, timeout=5)
         product_id = {'productVersion': '0.1.0-rc.1', 'appBuild': '7'}
         observed = []
         package_config = self.root/'.dart_tool/package_config.json'
+        package_graph = self.root/b.PACKAGE_GRAPH
+        registrant = self.root/b.APP_DART_PLUGIN_REGISTRANT
         real_compiler_inputs = b.compiler_inputs
 
-        def fixture_compiler_inputs(root, depfiles, entry, *args):
-            return real_compiler_inputs(root, depfiles, root/'source.dart', *args)
+        def fixture_compiler_inputs(root, depfiles, entry, *args, **kwargs):
+            return real_compiler_inputs(root, depfiles, root/'source.dart', *args, **kwargs)
 
         def emit_depfile(path, targets, inputs):
             def escape(path):
@@ -576,6 +578,14 @@ exec /usr/bin/git "$@"
         def command(runner, name, argv, cwd=None, *, return_bytes=False):
             if return_bytes:
                 return subprocess.check_output(argv, cwd=cwd, env=b.controlled_environment())
+            if dart_registrant and name in ('configure-release', 'generate-dart-plugin-registrant',
+                                            'cli-build', 'app-build'):
+                log = runner.evidence/'logs'/(name+'.log')
+                log.parent.mkdir(exist_ok=True)
+                log.write_text('fixture command output')
+                runner.receipt['steps'].append({'name': name, 'exitCode': 0,
+                                                'log': log.relative_to(self.root).as_posix(),
+                                                'logSha256': digest(log)})
             if name in ('output-tracked-files', 'output-git-ignore',
                         'checkout-status', 'checkout-commit', 'checkout-commit-after-build',
                         'checkout-tree', 'checkout-tree-after-build'):
@@ -588,11 +598,29 @@ exec /usr/bin/git "$@"
             if name == 'locked-resolution':
                 self.assertEqual(argv[1:], ['--no-version-check', 'pub', 'get', '--enforce-lockfile'])
                 self.assertFalse(package_config.exists())
-                package_config.write_text('{}')
+                if dart_registrant:
+                    b.write(package_config, {'configVersion': 2, 'packages': [
+                        {'name': 'meshchan_app', 'rootUri': '../apps/meshchan_app',
+                         'packageUri': 'lib/', 'languageVersion': '3.14'},
+                        {'name': 'another_package', 'rootUri': '../some%20package/',
+                         'packageUri': 'src/', 'languageVersion': '3.10'},
+                    ]})
+                    b.write(package_graph, {'roots': ['meshchan_app']})
+                else:
+                    package_config.write_text('{}')
                 if after_resolution is not None:
                     after_resolution()
             if name == 'configure-release':
                 self.assertEqual(argv[1:], ['--no-version-check', 'build', 'macos', '--release', '--no-pub', '--config-only'])
+            if name == 'generate-dart-plugin-registrant':
+                self.assertEqual(argv[1:], [
+                    '--packages='+str(self.root/'sdk'/b.FLUTTER_TOOL_PACKAGE_CONFIG),
+                    self.root/'tool'/b.DART_PLUGIN_GENERATOR, self.root/'sdk',
+                ])
+                self.assertEqual(cwd, self.root/'apps/meshchan_app')
+                if dart_registrant:
+                    registrant.parent.mkdir(parents=True, exist_ok=True)
+                    registrant.write_text('prebuilt registration')
             if name == 'app-asset-plan':
                 self.assertEqual(argv[-3:], [self.root/'tool/release_materials_inputs.dart', self.root, '--asset-plan'])
                 return json.dumps({'shaders': shader_plan, 'transformedAssets': transformed_assets})
@@ -603,6 +631,8 @@ exec /usr/bin/git "$@"
             if name in ('cli-build', 'app-build'):
                 self.assertTrue((self.out/'evidence/compilation-input-hashes.json').is_file())
                 if name == 'cli-build':
+                    if dart_registrant:
+                        self.assertNotIn(b.APP_REGISTRANT_PACKAGE.encode(), package_config.read_bytes())
                     self.assertEqual(argv[0], '/usr/bin/env')
                     self.assertTrue(argv[1].startswith('TMPDIR='))
                     scratch = Path(argv[1].removeprefix('TMPDIR='))
@@ -612,6 +642,10 @@ exec /usr/bin/git "$@"
                                                 '--output', self.out/'cli', '--depfile', self.out/'evidence/compiler/cli.d'])
                 else:
                     self.assertIn('MESHCHAN_BUILD_PYTHON='+sys.executable, argv)
+                    if dart_registrant:
+                        self.assertEqual(package_config.read_bytes(),
+                                         (runner.evidence/b.APP_COMPILER_PACKAGE_CONFIG_EVIDENCE).read_bytes())
+                        self.assertEqual(b.read(package_graph), {'roots': ['meshchan_app']})
                 observed.append(name)
                 if name == 'cli-build':
                     (self.root/b.HOOK_CACHE/'hook-output').write_text('current hook bytes')
@@ -623,6 +657,8 @@ exec /usr/bin/git "$@"
                     emit_depfile(argv[-1], [cli/'bin/meshctl'], compiler_deps)
                 else:
                     depfile = self.root/b.APP_FLUTTER_CACHE/self.out.name/b.APP_KERNEL_DEPFILE
+                    if dart_registrant:
+                        compiler_deps += (registrant,)
                     emit_depfile(depfile, [depfile.with_name('app.dill')], compiler_deps)
                     generated = depfile.with_name('native_assets.json')
                     generated.write_text('{}')
@@ -643,11 +679,16 @@ exec /usr/bin/git "$@"
             if not (app/'Contents/MacOS/Meshchan').exists() or not (cli/'bin/meshctl').exists():
                 raise ValueError('Incomplete product')
             return {'status': 'PASS', 'signatures': {}}
+        def fixture_configuration(*args):
+            if not dart_registrant:
+                return {}
+            return {name: digest(self.root/name) for name in (*b.PACKAGE_METADATA, b.APP_DART_PLUGIN_REGISTRANT)}
+
         with ExitStack() as stack:
             for name, replacement in [('ROOT', self.root), ('identity', lambda *a: product_id),
                     ('toolchain', lambda *a, **kw: {'releaseFramework': {}, 'flutter': {'frameworkRevision': 'fixture'}}),
                     ('helpers', lambda *a: {}), ('inputs', compile_inputs), ('compiler_inputs', fixture_compiler_inputs),
-                    ('configuration', configuration or (lambda *a: {}))]:
+                    ('configuration', configuration or fixture_configuration)]:
                 stack.enter_context(patch.object(b, name, replacement))
             stack.enter_context(patch.object(b, 'external_sources', external_sources or Mock(return_value={})))
             stack.enter_context(patch.object(b, 'cli_dart_sdk', side_effect=lambda dart, overlay: dart))
@@ -914,9 +955,10 @@ exec /usr/bin/git "$@"
         nested.parent.mkdir()
         nested.write_text('stale nested configuration')
         dart = self.root/'test-dart'
-        command = Mock(return_value='{"members":{}}')
-        with patch.object(b, 'compilation_inputs', return_value={'source.dart': 'hash'}):
+        command = Mock(return_value='{"members":{},"lock":{"packages":{}}}')
+        with patch.object(b, 'compilation_inputs', return_value={'source.dart': 'hash'}) as compilation:
             self.assertEqual(b.inputs(self.root, dart, command, 'snapshot-test'), {'source.dart': 'hash'})
+        compilation.assert_called_once_with(self.root, {}, flutter=None, lock={'packages': {}})
         command.assert_called_once_with('snapshot-test', [
             dart, '--packages='+str(config), self.root/'tool/release_materials_inputs.dart', self.root])
         self.assertEqual(nested.read_text(), 'stale nested configuration')
@@ -957,6 +999,104 @@ exec /usr/bin/git "$@"
                 self.assertFalse(app.exists())
                 self.assertEqual(b.read(self.out/'build-info.json')['buildStatus'], 'FAIL')
                 path.write_bytes(original)
+
+    def test_only_app_compiler_can_bind_exact_snapshotted_dart_registrant(self):
+        registrant = self.root/b.APP_DART_PLUGIN_REGISTRANT
+        registrant.parent.mkdir(parents=True)
+        registrant.write_text('prebuilt registration')
+        entry = self.root/'source.dart'
+        source = {'source.dart': digest(entry)}
+        config = {b.APP_DART_PLUGIN_REGISTRANT: digest(registrant)}
+        def bind(dependencies, configuration=config, *, app_registrant=True):
+            return b.bind_compiler_inputs(self.root, set(dependencies), source, configuration,
+                                          self.root/'sdk', set(), {}, 'Dart compiler',
+                                          app_registrant=app_registrant)
+
+        self.assertEqual(bind([entry, registrant]), (source, {}))
+        with self.assertRaisesRegex(ValueError, 'depfile lacks the generated Dart plugin registrant'):
+            bind([entry])
+        with self.assertRaisesRegex(ValueError, 'prebuild configuration'):
+            bind([entry, registrant], {})
+        with self.assertRaisesRegex(ValueError, 'prebuild source snapshot'):
+            bind([entry, registrant], app_registrant=False)
+        registrant.write_text('changed during compilation')
+        with self.assertRaisesRegex(ValueError, 'prebuild configuration'):
+            bind([entry, registrant])
+        external = registrant.with_name('other.dart')
+        external.write_text('prebuilt registration')
+        registrant.unlink()
+        registrant.symlink_to(external)
+        with self.assertRaisesRegex(ValueError, 'Aliased or invalid material file'):
+            bind([entry, registrant])
+        registrant.unlink()
+        os.link(external, registrant)
+        with self.assertRaisesRegex(ValueError, 'Aliased or invalid material file'):
+            bind([entry, registrant])
+
+    def test_build_binds_registrant_evidence_before_compilation(self):
+        (self.root/'pubspec.lock').write_text('locked')
+        info, observed = self.build_fixture(dart_registrant=True)
+        self.assertEqual(observed, ['cli-build', 'app-build'])
+        evidence = self.out/'evidence'
+        name = b.APP_DART_PLUGIN_REGISTRANT_EVIDENCE
+        snapshot = evidence/name
+        self.assertEqual(snapshot.read_text(), 'prebuilt registration')
+        self.assertEqual(info['evidence'][name]['sha256'], digest(snapshot))
+        overlay_name = b.APP_COMPILER_PACKAGE_CONFIG_EVIDENCE
+        overlay = evidence/overlay_name
+        self.assertEqual(info['evidence'][overlay_name]['sha256'], digest(overlay))
+        self.assertEqual(b.read(overlay)['packages'], [
+            {'name': 'meshchan_app', 'rootUri': '../apps/meshchan_app',
+             'packageUri': 'lib/', 'languageVersion': '3.14'},
+            {'name': 'another_package', 'rootUri': '../some%20package/',
+             'packageUri': 'src/', 'languageVersion': '3.10'},
+            {'name': b.APP_REGISTRANT_PACKAGE, 'rootUri': f'../{b.APP_FLUTTER_CACHE}/',
+             'packageUri': '', 'languageVersion': '3.14'},
+        ])
+        self.assertNotIn(b.APP_REGISTRANT_PACKAGE.encode(), (self.root/b.PACKAGE_CONFIG).read_bytes())
+        self.assertEqual(b.read(self.root/b.PACKAGE_GRAPH), {'roots': ['meshchan_app']})
+        compiler_report = b.read(evidence/'compiler-inputs.json')
+        self.assertNotIn(b.APP_DART_PLUGIN_REGISTRANT, compiler_report['firstParty']['app'])
+        app, cli = b.product_paths(self.out)
+
+        def verify():
+            return b.verify_build_receipt(self.root, evidence/'build-receipt.json',
+                                          evidence/'compilation-input-hashes.json',
+                                          evidence/'candidate-checksums.txt', app, cli)
+
+        companions = verify()[1]
+        self.assertEqual(companions[name], snapshot)
+        self.assertEqual(companions[overlay_name], overlay)
+        original_overlay = overlay.read_bytes()
+        overlay.write_text('changed App compiler package config evidence')
+        with self.assertRaisesRegex(ValueError, 'App compiler package config differs'):
+            verify()
+        overlay.write_bytes(original_overlay)
+        snapshot.write_text('changed registration evidence')
+        with self.assertRaisesRegex(ValueError, 'registrant differs from the prebuild configuration'):
+            verify()
+
+    def test_failed_app_build_restores_workspace_package_config(self):
+        (self.root/'pubspec.lock').write_text('locked')
+        config_path = self.root/b.PACKAGE_CONFIG
+        before = []
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.build_fixture(dart_registrant=True, fail='app-build',
+                               after_cli=lambda: before.append((config_path.read_bytes(), config_path.stat().st_ino)))
+        self.assertEqual(before, [(config_path.read_bytes(), config_path.stat().st_ino)])
+        self.assertEqual(list(config_path.parent.glob('.meshchan-app-packages-*')), [])
+
+    def test_app_compiler_detects_modified_temporary_package_config(self):
+        config = self.root/b.PACKAGE_CONFIG
+        config.parent.mkdir()
+        config.write_bytes(b'workspace config')
+        original_inode = config.stat().st_ino
+        with self.assertRaisesRegex(ValueError, 'Identity drift during App compiler package configuration'):
+            with b.temporary_app_package_config(self.root, b'app config', {b.PACKAGE_CONFIG: digest(config)}):
+                config.write_bytes(b'changed app config')
+        self.assertEqual(config.read_bytes(), b'workspace config')
+        self.assertEqual(config.stat().st_ino, original_inode)
 
     def test_locked_resolution_and_configuration_cannot_change_source(self):
         for phase in ('locked-resolution', 'configure-release'):
@@ -1329,6 +1469,57 @@ exec /usr/bin/git "$@"
         self.assertEqual(protected.read_text(), 'original')
         self.assertEqual(protected.stat().st_mode & 0o777, 0o600)
         self.assertFalse(dangling.exists())
+
+    def test_flutter_configuration_binds_exact_darwin_swift_link_to_compilation_inputs(self):
+        ephemeral = self.root/b.MACOS_EPHEMERAL
+        packages = ephemeral/'Packages'
+        for name in b.SWIFT_MANIFESTS:
+            manifest = packages/name
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text('generated manifest')
+        for name in b.GENERATED:
+            (ephemeral/name).write_text('configuration')
+        for name in b.PACKAGE_METADATA:
+            metadata = self.root/name
+            metadata.parent.mkdir(parents=True, exist_ok=True)
+            metadata.write_text('{}')
+        manifest = self.root/b.DARWIN_SWIFT_MANIFEST
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('vendored manifest')
+        bound = {b.DARWIN_SWIFT_MANIFEST: digest(manifest)}
+        link = packages/b.DARWIN_SWIFT_LINK
+
+        with self.assertRaisesRegex(ValueError, 'Missing generated link to lock-selected Darwin'):
+            b.configuration(self.root, bound)
+        link.mkdir()
+        with self.assertRaisesRegex(ValueError, 'Missing generated link to lock-selected Darwin'):
+            b.configuration(self.root, bound)
+        link.rmdir()
+        link.symlink_to(manifest.parent, target_is_directory=True)
+        b.validate_flutter_outputs(self.root)
+        snapshot = b.configuration(self.root, bound)
+        self.assertEqual(snapshot[link.relative_to(self.root).as_posix()], b.sha(encoded({
+            'type': 'symlink', 'symlink': str(manifest.parent), 'mode': link.lstat().st_mode & 0o777,
+        })))
+        with self.assertRaisesRegex(ValueError, 'Unexpected generated Darwin BLE package'):
+            b.configuration(self.root)
+
+        unrelated = link.with_name('other_plugin')
+        unrelated.symlink_to(manifest.parent, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Aliased.*other_plugin'):
+            b.validate_flutter_outputs(self.root)
+        unrelated.unlink()
+        link.unlink()
+        link.symlink_to(packages/'.packages/FlutterFramework', target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Aliased.*bluetooth_low_energy_darwin'):
+            b.validate_flutter_outputs(self.root)
+        link.unlink()
+        link.symlink_to(manifest.parent, target_is_directory=True)
+        moved_package = manifest.parent.with_name('substituted-package')
+        manifest.parent.rename(moved_package)
+        manifest.parent.symlink_to(moved_package, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Aliased or invalid material directory'):
+            b.validate_flutter_outputs(self.root)
 
     def test_plugin_registrant_aliases_fail_before_pub_and_configuration(self):
         registrant = self.root/b.MACOS_PLUGIN_REGISTRANT

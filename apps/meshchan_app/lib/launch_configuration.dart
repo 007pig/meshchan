@@ -10,11 +10,13 @@ final class LaunchConfiguration {
     this.probe,
     this.verification,
     this.exitWhenDone = false,
+    this.verifyPassiveBle = false,
   });
   final LaunchMode mode;
   final String? directory, verification;
   final ProbeRequest? probe;
   final bool exitWhenDone;
+  final bool verifyPassiveBle;
   static LaunchConfiguration parse(
     List<String> arguments, {
     bool nativeTestHost = false,
@@ -58,6 +60,7 @@ final class LaunchConfiguration {
     }
     String? directory, verification;
     var exitWhenDone = false;
+    var verifyPassiveBle = false;
     for (final a in args) {
       if (a.startsWith('--data-dir=') && directory == null) {
         directory = a.substring('--data-dir='.length);
@@ -76,6 +79,8 @@ final class LaunchConfiguration {
         }
       } else if (a == '--runtime-exit' && !exitWhenDone) {
         exitWhenDone = true;
+      } else if (a == '--meshchan-ble-passive-check' && !verifyPassiveBle) {
+        verifyPassiveBle = true;
       } else {
         throw const FormatException('Unknown or duplicate launch option.');
       }
@@ -83,6 +88,7 @@ final class LaunchConfiguration {
     if (verification != null) {
       if (directory == null ||
           !RegExp(r'/meshchan-1d3-[A-Za-z0-9_-]+$').hasMatch(directory) ||
+          verifyPassiveBle ||
           (const {
                 'hold',
                 'quit-starting',
@@ -104,7 +110,16 @@ final class LaunchConfiguration {
     if (exitWhenDone) {
       throw const FormatException('Runtime exit requires verification mode.');
     }
-    return LaunchConfiguration._(LaunchMode.normal, directory: directory);
+    if (verifyPassiveBle && directory == null) {
+      throw const FormatException(
+        'BLE passive verification requires an explicit data directory.',
+      );
+    }
+    return LaunchConfiguration._(
+      LaunchMode.normal,
+      directory: directory,
+      verifyPassiveBle: verifyPassiveBle,
+    );
   }
 
   static void validateDirectory(String path) {

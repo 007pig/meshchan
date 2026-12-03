@@ -8,6 +8,29 @@ import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 
 void main() {
+  test(
+    'passive BLE observation uses normal startup and a supplied directory',
+    () {
+      const option = '--meshchan-ble-passive-check';
+      const directory = '--data-dir=/unused/meshchan-2c2-owned';
+      final config = LaunchConfiguration.parse([option, directory]);
+      expect(config.mode, LaunchMode.normal);
+      expect(config.verifyPassiveBle, true);
+      expect(LaunchConfiguration.parse([directory]).verifyPassiveBle, false);
+      for (final args in [
+        [option],
+        [option, option, directory],
+        [
+          option,
+          '--meshchan-runtime=quit-ready',
+          '--data-dir=/unused/meshchan-1d3-quit',
+        ],
+      ]) {
+        expect(() => LaunchConfiguration.parse(args), throwsFormatException);
+      }
+    },
+  );
+
   test('live-owner quit acceptance requires an explicit isolated fixture', () {
     final config = LaunchConfiguration.parse([
       '--meshchan-runtime=quit-ready',

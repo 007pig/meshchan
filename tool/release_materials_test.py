@@ -18,7 +18,8 @@ import zipfile
 from unittest.mock import Mock, patch
 
 from candidate_common import TARGET_VERSION, MEMBERS, production_closure
-from release_materials import (Collector, FIRST_PARTY, FRAMEWORK_SHADERS, HOOK_CACHE, MATERIAL_ICONS_FONT, SHADER_INCLUDE_DIR,
+from release_materials import (Collector, DARWIN_BLE_ARCHIVE, DARWIN_BLE_NAME, DARWIN_BLE_PATH, FIRST_PARTY,
+                              FRAMEWORK_SHADERS, HOOK_CACHE, MATERIAL_ICONS_FONT, SHADER_INCLUDE_DIR,
                               flutter_package_notice_paths, flutter_shader_includes,
                               compatible_hook, compiler_hosted_inputs, encoded, graph_scope, hosted_notice_identity,
                               compilation_inputs, compilation_record_errors, repository_source_hashes, repository_source_metadata,
@@ -253,6 +254,76 @@ class DownloadTests(unittest.TestCase):
                         self.assertEqual(list(downloads.glob('.download-*')), [])
                     self.assertEqual(protected.read_bytes(), b'protected candidate bytes')
                     self.assertTrue(alias.samefile(protected))
+
+
+class DarwinMaterialTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.folder = self.root/DARWIN_BLE_PATH
+        self.folder.mkdir(parents=True)
+        self.downloads = self.root/'downloads'
+        self.downloads.mkdir()
+        args = SimpleNamespace(repo=self.root, downloads=self.downloads, flutter=self.root/'unused-sdk')
+        self.collector = Collector(args, self.root/'materials', offline=True)
+        self.entry = {'version': '6.2.1', 'source': 'path', 'description': {'path': DARWIN_BLE_PATH, 'relative': True}}
+        self.originals = {'pubspec.yaml': b'original manifest', 'LICENSE': b'original license\n',
+                          'lib/plugin.dart': b'original Dart'}
+        archive = self.downloads/DARWIN_BLE_ARCHIVE
+        with tarfile.open(archive, 'w:gz') as tar:
+            for name, content in self.originals.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(content)
+                tar.addfile(member, io.BytesIO(content))
+        self.pin = {'url': 'https://pub.dev/api/archives/'+DARWIN_BLE_ARCHIVE, 'sha256': sha(archive.read_bytes()),
+                    'upstreamCommit': 'a'*40}
+        (self.root/'tool').mkdir()
+        (self.root/'tool/release_materials_sources.json').write_bytes(encoded({DARWIN_BLE_ARCHIVE: self.pin}))
+        self.derivative = {**self.originals, 'pubspec.yaml': b'revised path manifest', 'lib/plugin.dart': b'revised Dart',
+                           'darwin/Sources/Backend.swift': b'production Swift', 'MESHCHAN_SOURCE.md': b'provenance'}
+        for name, content in self.derivative.items():
+            target = self.folder/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        self.source = {f'{DARWIN_BLE_PATH}/{name}': sha(content) for name, content in self.derivative.items()}
+
+    def collect(self, *, entry=None, uri=None, folder=None):
+        return self.collector.darwin_ble_sources(entry or self.entry, uri or self.folder.as_uri(), {'packageUri': 'lib/'},
+                                                 folder or self.folder, self.source)
+
+    def test_materials_distinguish_the_modified_source_and_original_archive(self):
+        evidence = self.collect()
+        original = evidence['originalArchive']
+        output = self.collector.output
+        self.assertEqual(original, {**self.pin, 'file': f'source-materials/archives/{DARWIN_BLE_ARCHIVE}'})
+        self.assertEqual(sha((output/original['file']).read_bytes()), self.pin['sha256'])
+        self.assertEqual((output/evidence['noticeFiles'][0]).read_bytes(), self.originals['LICENSE'])
+        self.assertEqual(evidence['sourceInputHashes']['lib/plugin.dart'], sha(self.derivative['lib/plugin.dart']))
+        with (patch('release_materials.flutter_framework_archive', side_effect=ValueError('Stop before SDK source')),
+              self.assertRaisesRegex(ValueError, 'Stop before SDK source')):
+            self.collector.gpl_sources(self.source, {'flutter': {'frameworkRevision': 'a'*40}},
+                                       {f'{DARWIN_BLE_PATH}/LICENSE': sha(self.originals['LICENSE'])})
+        with tarfile.open(output/evidence['sourceSnapshot']) as archive:
+            for path, content in self.derivative.items():
+                self.assertEqual(archive.extractfile(f'{DARWIN_BLE_PATH}/{path}').read(), content)
+
+    def test_materials_reject_wrong_location_notice_or_archive(self):
+        wrong = {**self.entry, 'description': {'path': '/tmp/ble', 'relative': False}}
+        with self.assertRaisesRegex(ValueError, 'reviewed workspace path and version'):
+            self.collect(entry=wrong)
+        alias = self.root/'alias'
+        alias.symlink_to(self.folder, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'differs from the reviewed workspace path'):
+            self.collect(uri=alias.as_uri())
+        (self.folder/'NOTICES').write_text('shadows original license')
+        with self.assertRaisesRegex(ValueError, 'Selected hosted notice differs'):
+            self.collect()
+        (self.folder/'NOTICES').unlink()
+        (self.folder/'LICENSE').write_text('modified license')
+        with self.assertRaisesRegex(ValueError, 'Selected hosted notice differs'):
+            self.collect()
+        (self.downloads/DARWIN_BLE_ARCHIVE).write_bytes(b'invalid archive')
+        with self.assertRaisesRegex(ValueError, 'Archive hash mismatch'):
+            self.collect()
 
 
 class CompilationBindingTests(unittest.TestCase):
@@ -683,6 +754,25 @@ class CompilationBindingTests(unittest.TestCase):
             (root/'LICENSE').write_bytes(b'Updated notice content\n')
             failures = compilation_record_errors(root, compilation_inputs(root, members), before)
             self.assertTrue(any('LICENSE' in error and 'changed' in error for error in failures))
+
+    def test_derivative_native_source_and_notice_are_lock_selected_compilation_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            members, _ = self.fixture(root)
+            paths = [root/DARWIN_BLE_PATH/name for name in ('pubspec.yaml', 'LICENSE', 'lib/plugin.dart',
+                                                           'darwin/Sources/Backend.swift')]
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'original')
+            historical = compilation_inputs(root, members, lock={'packages': {}})
+            self.assertFalse(any(path.startswith(DARWIN_BLE_PATH+'/') for path in historical))
+            lock = {'packages': {DARWIN_BLE_NAME: {'version': '6.2.1', 'source': 'path',
+                                                 'description': {'path': DARWIN_BLE_PATH, 'relative': True}}}}
+            before = compilation_inputs(root, members, lock=lock)
+            self.assertEqual(before.keys()-historical.keys(), {path.relative_to(root).as_posix() for path in paths})
+            paths[-1].write_bytes(b'changed production Swift')
+            errors = compilation_record_errors(root, compilation_inputs(root, members, lock=lock), before)
+            self.assertTrue(any('Backend.swift' in error and 'changed' in error for error in errors))
 
     def test_release_inventory_rejects_unverifiable_flutter_asset_transformers(self):
         with tempfile.TemporaryDirectory() as directory:

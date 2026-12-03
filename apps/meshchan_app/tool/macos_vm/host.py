@@ -25,6 +25,27 @@ q = shlex.quote
 MODES = ['Debug','Release','DebugDiscard','ReleaseDiscard','DebugDevice','ReleaseDevice']
 
 
+def verify_passive_ble_reports(reports):
+    observations = [
+        report for report in reports
+        if report.get('verification') == 'meshchan.ble.passive.2c2'
+    ]
+    if [report.get('stage') for report in observations] != ['registered', 'offlineReady', 'beforeQuit']:
+        raise ValueError('Expected passive BLE observations at registration, offline readiness, and Quit')
+    for report in observations:
+        if (
+            report.get('passed') is not True
+            or report.get('state') != 'uninitialized'
+            or report.get('authorization') != 'unknown'
+            or any(
+                type(report.get(key)) is not int or report[key] != 0
+                for key in ('centralAllocations', 'peripheralAllocations')
+            )
+        ):
+            raise ValueError('Passive BLE observation did not confirm both manager counts at zero')
+    return observations
+
+
 class Product:
     def __init__(self, config, evidence):
         self.vm = vm_module.VM(config)
@@ -90,7 +111,7 @@ exit 75
             raise ValueError('Guest command failed: ' + error.stderr.strip()) from None
         return result.stdout
 
-    def launch(self, mode, app, fixture_source=None):
+    def launch(self, mode, app, fixture_source=None, *, verify_passive_ble=False):
         if mode in self.state['products']:
             raise ValueError('Mode already launched; use a new run for another fixture')
         product = self.vm.root + '/products/' + self.state['run'] + '-' + mode
@@ -105,13 +126,18 @@ exit 75
                 raise ValueError('A closed owned fixture directory is required')
             self.upload([(fixture_source, 'fixture')], product)
         # The full app, cwd, owner directory, output and drivers are outside Documents.
+        arguments = ['--data-dir=' + product + '/fixture']
+        if verify_passive_ble:
+            arguments.append('--meshchan-ble-passive-check')
         script = f'''mkdir -p {q(product + '/fixture')} {q(product + '/cwd')}
 cd {q(product + '/cwd')}
 /usr/bin/codesign --verify --deep --strict --all-architectures {q(product + '/Meshchan.app')}
-{q(product + '/Meshchan.app/Contents/MacOS/Meshchan')} {q('--data-dir=' + product + '/fixture')} > {q(product + '/app.stdout')} 2> {q(product + '/app.stderr')} < /dev/null &
+{shlex.join([product + '/Meshchan.app/Contents/MacOS/Meshchan', *arguments])} > {q(product + '/app.stdout')} 2> {q(product + '/app.stderr')} < /dev/null &
 echo $!'''
         pid = int(self.job(script).strip())
         self.state['products'][mode] = {'root':product,'pid':pid,'sourceApp':str(app),'executableSha256':binary_hash}
+        if verify_passive_ble:
+            self.state['products'][mode]['verifyPassiveBle'] = True
         self.save()
         for _ in range(50):
             try:
@@ -127,7 +153,13 @@ echo $!'''
         product = self.state['products'][mode]
         root = product['root']
         argv = [self.vm.root + '/product-bin/meshchan-ui', str(product['pid']), *args]
-        return self.job('export MESHCHAN_VM_PRODUCT_ROOT=' + q(root) + '\nexport MESHCHAN_GUI_FIXTURE=' + q(root + '/fixture') + '\n' + shlex.join(argv))
+        verification = '1' if product.get('verifyPassiveBle') else '0'
+        return self.job('\n'.join([
+            'export MESHCHAN_VM_PRODUCT_ROOT=' + q(root),
+            'export MESHCHAN_GUI_FIXTURE=' + q(root + '/fixture'),
+            'export MESHCHAN_VM_BLE_PASSIVE=' + verification,
+            shlex.join(argv),
+        ]))
 
     def collect(self, mode):
         product = self.state['products'][mode]
@@ -154,6 +186,10 @@ echo $!'''
         reports = [json.loads(s) for s in (self.out / mode / 'app.stdout').read_text().splitlines() if s.startswith('{')]
         if not reports or not all(reports[-1].get(k) is True for k in ['resourcesReleased','workerExited']) or any(reports[-1].get(k) != 0 for k in ['pendingRequests','receivePorts']):
             raise ValueError('Normal resource/worker shutdown receipt missing')
+        if product.get('verifyPassiveBle'):
+            if reports[-1].get('quitPhase') != 'ready' or reports[-1].get('workerWasSpawned') is not True:
+                raise ValueError('Passive BLE verification did not close an offline-ready runtime')
+            product['passiveBle'] = verify_passive_ble_reports(reports)
         product['shutdown'] = reports[-1]
         self.save()
         print(json.dumps(reports[-1]))
@@ -171,6 +207,7 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('prepare')
     launch = sub.add_parser('launch'); launch.add_argument('mode', choices=MODES); launch.add_argument('app'); launch.add_argument('--fixture-source', type=Path)
+    launch.add_argument('--verify-passive-ble', action='store_true')
     action = sub.add_parser('action'); action.add_argument('mode', choices=MODES); action.add_argument('args', nargs='+')
     for command in ['collect','settled']:
         mode = sub.add_parser(command); mode.add_argument('mode',choices=MODES)
@@ -178,7 +215,7 @@ def main():
     args = p.parse_args()
     product = Product(args.config,args.evidence)
     if args.command == 'prepare': product.prepare()
-    elif args.command == 'launch': product.launch(args.mode,args.app,args.fixture_source)
+    elif args.command == 'launch': product.launch(args.mode,args.app,args.fixture_source,verify_passive_ble=args.verify_passive_ble)
     elif args.command == 'action': print(product.act(args.mode,args.args),end='')
     elif args.command == 'collect': product.collect(args.mode)
     elif args.command == 'settled': product.settled(args.mode)

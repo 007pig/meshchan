@@ -34,7 +34,11 @@ let ps = Process(), pipe = Pipe()
 ps.executableURL = URL(fileURLWithPath: "/bin/ps"); ps.arguments = ["-p", String(pid), "-o", "command="]; ps.standardOutput = pipe
 try! ps.run(); ps.waitUntilExit()
 let command = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)!.trimmingCharacters(in: .whitespacesAndNewlines)
-guard command == base + "/Meshchan.app/Contents/MacOS/Meshchan --data-dir=" + fixture else { refuse("Refused: process argv differs from owned fixture") }
+let verificationArgument = env["MESHCHAN_VM_BLE_PASSIVE"] == "1"
+    ? " --meshchan-ble-passive-check" : ""
+guard command == base + "/Meshchan.app/Contents/MacOS/Meshchan --data-dir=" + fixture + verificationArgument else {
+    refuse("Refused: process argv differs from owned fixture")
+}
 guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { refuse("Existing executor input permissions unavailable") }
 let root = AXUIElementCreateApplication(pid)
 AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)

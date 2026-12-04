@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
-import 'package:meshcore_link/meshcore_link.dart' show BleTarget;
+import 'package:meshcore_link/meshcore_link.dart'
+    show BleTarget, CompanionTransport, maxSerialFrameContentLength;
 
 import 'ble_backend.dart';
+
+part 'ble_gatt_transport.dart';
 
 enum BleDiscoveryPhase {
   inactive,
@@ -109,6 +114,7 @@ final class BleDiscoveryOwner {
   final BleDiscoveryClock _clock;
   final _random = Random.secure();
   int _lastScan = 0;
+  int _lastConnection = 0;
   int _lastSelection = 0;
   BleDiscoveryBinding? _binding;
 
@@ -122,6 +128,11 @@ final class BleDiscoveryOwner {
     }
     return _binding = BleDiscoveryBinding._(this, runtimeGeneration);
   }
+
+  /// Owns an isolated host's discovery and connection on the same backend.
+  /// The normal App uses [bind] and has no active connection admission yet.
+  BleOwnedConnectionScope bindOwnedHarness(int runtimeGeneration) =>
+      BleOwnedConnectionScope._(bind(runtimeGeneration));
 
   BleTarget _mintTarget() {
     final random = base64Url.encode(
@@ -164,6 +175,7 @@ final class BleDiscoveryBinding {
   BleDiscoveryPhase _phase = BleDiscoveryPhase.inactive;
   BleDiscoveryFailure? _failure;
   _Scan? _scan;
+  BleGattTransport? _connection;
   int? _candidateGeneration;
   BleTarget? _target;
   BleSelectionScope? _selection;
@@ -195,11 +207,12 @@ final class BleDiscoveryBinding {
       !_retired &&
       _observing &&
       _scan == null &&
+      _connection == null &&
       !_backend.hasConnectionResources;
 
   /// Radio ownership is independent of the binding's passive event observer.
   bool get nativeResourcesReleased =>
-      _scan == null && !_backend.hasConnectionResources;
+      _scan == null && _connection == null && !_backend.hasConnectionResources;
 
   bool get resourcesReleased =>
       nativeResourcesReleased && (!_retired || _observerRetired);
@@ -212,7 +225,8 @@ final class BleDiscoveryBinding {
       ? _retirement.future
       : (_scan?.settlement.future ?? Future<void>.value());
 
-  Duration newCutoff() => _clock.now + BleDiscoveryOwner.scanBudget;
+  Duration newCutoff() => cutoffAfter(BleDiscoveryOwner.scanBudget);
+  Duration cutoffAfter(Duration budget) => _clock.now + budget;
   bool beforeCutoff(Duration cutoff) => _clock.now < cutoff;
   Timer scheduleCutoff(Duration cutoff, void Function() wake) {
     final remaining = cutoff - _clock.now;
@@ -233,6 +247,7 @@ final class BleDiscoveryBinding {
     } catch (_) {
       if (!_retired && revision == _adapterRevision && read > _appliedRead) {
         _backendFault();
+        _connection?._stop(BleGattTransport._backendError(BleFailure.protocol));
       }
     }
   }
@@ -309,6 +324,7 @@ final class BleDiscoveryBinding {
   void invalidateMapping(int scanGeneration) {
     if (_retired || scanGeneration != _candidateGeneration) return;
     _invalidate(BleDiscoveryFailure.mappingLost);
+    _connection?._stop(const BleGattException(BleGattFailure.selectionLost));
   }
 
   /// Closes discovery admission now. Stop is independent of pending replies.
@@ -320,6 +336,7 @@ final class BleDiscoveryBinding {
   void retire() {
     if (_retired) return;
     _retired = true;
+    _connection?._stop();
     _resetMapping();
     stop();
     _publish();
@@ -417,6 +434,7 @@ final class BleDiscoveryBinding {
     }
     _appliedRead = read;
     _adapterChanged(_Adapter(reply.state, reply.authorization));
+    _connection?._onAdapter(reply.state, reply.authorization);
   }
 
   void _onEvent(BleEvent event) {

@@ -59,9 +59,7 @@ final class DarwinBleBackend implements BleBackend {
       }
       if (event case final BleConnectionEvent scoped) {
         final retired = _lastRetired;
-        final connection =
-            _connections[scoped.generation] ??
-            (retired?.generation == scoped.generation ? retired : null);
+        final connection = _connections[scoped.generation];
         if (event is BleNotification) {
           publish = !hasGap && connection?._notificationSequenceFaulted != true;
         }
@@ -74,6 +72,15 @@ final class DarwinBleBackend implements BleBackend {
           } else if (scoped is BleWriteSubmissionChanged) {
             connection._observeSubmission(scoped.operation, scoped.submission);
           }
+        } else if (scoped is BleWriteSubmissionChanged &&
+            retired != null &&
+            retired.generation == scoped.generation &&
+            retired.peripheral == scoped.peripheral &&
+            retired._submissions.containsKey(scoped.operation)) {
+          retired._observeRetiredSubmission(
+            scoped.operation,
+            scoped.submission,
+          );
         }
       }
       if (hasGap) _reportEventFault(BleFailure.protocol);
@@ -252,6 +259,12 @@ final class _DarwinBleConnection implements BleConnection {
     }
   }
 
+  void _observeRetiredSubmission(int operation, BleWriteSubmission fact) {
+    if (submission(operation) == BleWriteSubmission.unknown) {
+      _submissions[operation] = fact;
+    }
+  }
+
   Future<T> _run<T>(
     BleOperation operation,
     String method,
@@ -265,11 +278,13 @@ final class _DarwinBleConnection implements BleConnection {
         await _owner._call(method, {'generation': generation, ...?fields}),
       );
     } finally {
-      final count = _pending[operation]!;
-      if (count == 1) {
-        _pending.remove(operation);
-      } else {
-        _pending[operation] = count - 1;
+      if (!_retired) {
+        final count = _pending[operation]!;
+        if (count == 1) {
+          _pending.remove(operation);
+        } else {
+          _pending[operation] = count - 1;
+        }
       }
     }
   }
@@ -370,6 +385,9 @@ final class _DarwinBleConnection implements BleConnection {
       _observeRelease(retired);
       if (retired == BleRelease.released && !_retired) {
         _retired = true;
+        _pending.clear();
+        _pendingWrites.clear();
+        _cancelRequest = null;
         _owner._connections.remove(generation);
         // Keep the latest retired ledger available for scoped write evidence
         // while the backend still recognizes that generation.

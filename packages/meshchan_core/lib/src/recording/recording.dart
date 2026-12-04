@@ -472,6 +472,9 @@ final class Recording implements RecordedOperation {
       );
     } else {
       _id = registration.snapshot!.runId;
+      // Let the owner apply queued cancellation after durable registration
+      // and before the factory can acquire any device resources.
+      await Future<void>.delayed(Duration.zero);
       Future<LogicalSummary>? logicalFuture;
       Future<void>? observing;
       link.MeshCoreSession? session;

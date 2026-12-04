@@ -131,10 +131,10 @@ private final class TestRadio: MeshchanBleRadio {
         return true
     }
 
-    func found(_ peer: Int64, rssi: Int? = -52) {
+    func found(_ peer: Int64, rssi: Int? = -52, identity: UUID? = nil) {
         owner?.discovered(self) {
             peerReads += 1
-            return MeshchanBlePeer(instance: peer, name: "fixture-private-name", rssi: rssi)
+            return MeshchanBlePeer(instance: peer, name: "fixture-private-name", rssi: rssi, identity: identity)
         }
     }
 
@@ -260,9 +260,12 @@ private func passiveAndScan() {
     prior.adapter(.poweredOn, .allowedAlways)
     require(start.count == 0 && prior.startCalls == 1, "Scan request was mistaken for a scanning observation")
     prior.scanning(true)
-    prior.found(fixture.peer)
+    let peerIdentity = UUID()
+    prior.found(fixture.peer, identity: peerIdentity)
     require(start.count == 1 && start.error == nil, "Scan observation did not settle start")
     require(messenger.events(of: "discovery").last?["generation"] as? Int64 == generation, "64-bit scan source lost")
+    require(messenger.events(of: "discovery").last?["peerIdentity"] as? String == peerIdentity.uuidString,
+            "The discovery event lost native peer identity")
     let stop = messenger.call("scanStop", ["generation": generation]).value as? [String: Any]
     require(stop?["stopped"] as? Bool == false && stop?["observerSettled"] as? Bool == false,
             "Native stop request was treated as proof")
@@ -275,10 +278,12 @@ private func passiveAndScan() {
     require(prior.callbacksDisabled && fixture.radios.count == 2, "New scan reused the old callback source")
     fixture.radio.adapter(.poweredOn, .allowedAlways)
     prior.found(fixture.peer + 1)
-    fixture.radio.found(fixture.peer + 2)
+    fixture.radio.found(fixture.peer + 2, identity: peerIdentity)
     require(next.count == 1 && messenger.events(of: "discovery").count == 2, "A late discovery leaked into the next scan")
     require(messenger.events(of: "discovery").last?["generation"] as? Int64 == generation + 1,
             "New scan event lost its source")
+    require(messenger.events(of: "discovery").last?["peerIdentity"] as? String == peerIdentity.uuidString,
+            "A new scan handle changed the identity of the same peer")
 
     let another = Fixture()
     _ = another.messenger.call("activate")

@@ -23,6 +23,16 @@ String _string(Object? value) {
   throw _protocolFailure;
 }
 
+final _peerUuid = RegExp(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+);
+
+String _decodePeerIdentity(Object? value) {
+  final uuid = _string(value).toLowerCase();
+  if (uuid.length != 36 || !_peerUuid.hasMatch(uuid)) throw _protocolFailure;
+  return uuid;
+}
+
 bool _boolean(Object? value) {
   if (value is bool) return value;
   throw _protocolFailure;
@@ -149,6 +159,7 @@ BleEvent _decodeEvent(Map<Object?, Object?> fields, int sequence) {
         peripheral: _positive(fields['peripheral']),
         name: _optional(fields['name'], _string),
         rssi: _optional(fields['rssi'], _integer),
+        peerIdentity: _optional(fields['peerIdentity'], _decodePeerIdentity),
       );
     case 'scanStopped':
       return BleScanStopped(

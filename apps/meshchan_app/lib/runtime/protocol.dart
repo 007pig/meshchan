@@ -1,8 +1,14 @@
 import 'dart:isolate';
 
 import 'package:meshcore_link/meshcore_link.dart'
-    show ConnectionTarget, SerialPortDescription, TcpTarget, UsbSerialTarget;
+    show
+        BleTarget,
+        ConnectionTarget,
+        SerialPortDescription,
+        TcpTarget,
+        UsbSerialTarget;
 
+import '../ble/ble_bridge_protocol.dart';
 import 'device_protocol.dart';
 export 'device_protocol.dart';
 
@@ -28,6 +34,10 @@ enum CoordinationFault {
   staleRequest,
   deviceBusy,
   stopped,
+  bleAdmissionTimeout,
+  bleSelectionUnavailable,
+  commandPathUnverified,
+  startCanceled,
   requestUnknown,
   spawnFailed,
   workerFailed,
@@ -309,6 +319,18 @@ final class Accepted extends ReplyValue {
   const Accepted();
 }
 
+/// Passive test-mode witness for the engine's root/worker clock domain.
+final class SampleBleClock extends RuntimeRequest {
+  const SampleBleClock(this.cutoff);
+  final Duration cutoff;
+}
+
+final class BleClockSample extends ReplyValue {
+  const BleClockSample(this.observed, {required this.beforeCutoff});
+  final Duration observed;
+  final bool beforeCutoff;
+}
+
 final class StatusValue extends ReplyValue {
   const StatusValue(this.snapshot);
   final RuntimeSnapshot snapshot;
@@ -326,11 +348,13 @@ final class WorkerBootstrap {
     this.directory,
     this.events, {
     this.fixtureWrites = false,
+    this.bleBridge,
   });
   final int generation;
   final String directory;
   final SendPort events;
   final bool fixtureWrites;
+  final BleBridgeEndpoint? bleBridge;
 }
 
 sealed class RuntimeRequest {
@@ -576,13 +600,26 @@ final class DevicePortsValue extends ReplyValue {
 }
 
 bool _supportedDeviceTarget(ConnectionTarget target) =>
-    target is UsbSerialTarget || target is TcpTarget;
+    target is UsbSerialTarget || target is TcpTarget || target is BleTarget;
 
-final class StartDeviceCheck extends RuntimeRequest {
+sealed class DeviceStartRequest extends RuntimeRequest {
+  const DeviceStartRequest();
+  int get id;
+  ConnectionTarget get target;
+  bool get validInputs;
+  BleBridgeStartKind get kind;
+}
+
+final class StartDeviceCheck extends DeviceStartRequest {
   StartDeviceCheck(this.id, this.target, this.options);
+  @override
   final int id;
+  @override
   final ConnectionTarget target;
   final DeviceCheckOptions options;
+  @override
+  BleBridgeStartKind get kind => BleBridgeStartKind.check;
+  @override
   bool get validInputs => _supportedDeviceTarget(target) && options.valid;
 }
 
@@ -594,15 +631,44 @@ final class CancelDeviceCheck extends RuntimeRequest {
 /// Admission, registration and settlement are independent observations.
 enum DiagnosticPreparation { resolving, recording, settled }
 
-final class StartRecordedDiagnostic extends RuntimeRequest {
+final class StartRecordedDiagnostic extends DeviceStartRequest {
   StartRecordedDiagnostic(this.id, this.target, this.parameters);
+  @override
   final int id;
+  @override
   final ConnectionTarget target;
   final EffectiveParameterRequest parameters;
+  @override
+  BleBridgeStartKind get kind => BleBridgeStartKind.diagnostic;
+  @override
   bool get validInputs =>
       _supportedDeviceTarget(target) &&
       (parameters is PingParameterRequest ||
           parameters is RespondParameterRequest);
+}
+
+final class PrepareBleStart extends RuntimeRequest {
+  const PrepareBleStart(this.start, this.originCutoff);
+  final DeviceStartRequest start;
+  final Duration originCutoff;
+}
+
+final class BleStartPrepared extends ReplyValue {
+  const BleStartPrepared(this.scope, this.cutoff);
+  final BleBridgeScope scope;
+  final Duration cutoff;
+}
+
+final class CommitBleStart extends RuntimeRequest {
+  const CommitBleStart(this.prepared);
+  final BleStartPrepared prepared;
+}
+
+/// Best-effort control notice. Only the worker snapshot proves gate release.
+final class RetireBleStart {
+  const RetireBleStart(this.generation, this.kind, this.startId);
+  final int generation, startId;
+  final BleBridgeStartKind kind;
 }
 
 final class CancelRecordedDiagnostic extends RuntimeRequest {

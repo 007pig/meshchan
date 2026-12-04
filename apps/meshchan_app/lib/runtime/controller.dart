@@ -3,8 +3,13 @@ import 'dart:isolate';
 
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show BleTarget, ConnectionTarget;
+    show
+        BleTarget,
+        CompanionDeadlineClock,
+        ConnectionTarget,
+        ProcessCompanionDeadlineClock;
 
+import '../ble/ble_bridge_protocol.dart';
 import '../ble/ble_discovery.dart';
 import 'protocol.dart';
 import 'worker.dart';
@@ -86,8 +91,11 @@ final class RuntimeController implements AppRuntime {
     this.entry = runtimeWorkerEntry,
     this.deadline = const Duration(seconds: 30),
     BleDiscoveryOwner? bleDiscovery,
+    this.bleClock = const ProcessCompanionDeadlineClock(),
   }) : generation = ++_nextGeneration {
     _ble = bleDiscovery?.bind(generation);
+    final binding = _ble;
+    _bleBroker = binding == null ? null : BleRootBroker(binding);
   }
   static int _nextGeneration = 0;
   final int generation;
@@ -96,6 +104,7 @@ final class RuntimeController implements AppRuntime {
   final bool fixtureWrites;
   final void Function(WorkerBootstrap) entry;
   final Duration deadline;
+  final CompanionDeadlineClock bleClock;
   final _changes = StreamController<RuntimeSnapshot>.broadcast(sync: true);
   final _offlineChanges = StreamController<OfflineSnapshot>.broadcast(
     sync: true,
@@ -135,6 +144,9 @@ final class RuntimeController implements AppRuntime {
   bool _checkStarting = false;
   bool _deviceRequestPending = false;
   late final BleDiscoveryBinding? _ble;
+  late final BleRootBroker? _bleBroker;
+  bool _bleBridgeSettled = false;
+  _PreparingStart? _preparingStart;
   _BleScanRequest? _bleRequest;
   int _lastBleGrant = 0;
   bool _bleRetired = false, _bleNoticeQueued = false;
@@ -150,6 +162,24 @@ final class RuntimeController implements AppRuntime {
 
   bool get supportsBleDiscovery => _ble != null;
   Stream<BleDiscoverySnapshot>? get bleChanges => _ble?.changes;
+
+  /// Samples the engine clock during passive build verification.
+  Future<bool> verifyBleClock() async {
+    final start = bleClock.now();
+    final futureCutoff = start + deadline;
+    final before =
+        await request(SampleBleClock(futureCutoff)) as BleClockSample;
+    final expiredCutoff = bleClock.now();
+    final after =
+        await request(SampleBleClock(expiredCutoff)) as BleClockSample;
+    return start <= before.observed &&
+        before.observed <= expiredCutoff &&
+        before.beforeCutoff &&
+        expiredCutoff <= after.observed &&
+        after.observed <= bleClock.now() &&
+        !after.beforeCutoff;
+  }
+
   bool get deviceMutationOpen =>
       ordinaryAdmissionOpen &&
       _snapshot.gate == DeviceGateState.free &&
@@ -246,17 +276,28 @@ final class RuntimeController implements AppRuntime {
     });
   }
 
-  void _retireBle() {
-    _cancelPendingBle(CoordinationFault.stopped);
+  void _retireBle({required bool peerLost}) {
+    stopBleScan();
     final binding = _ble;
-    if (_bleRetired || binding == null) return;
+    if (binding == null) return;
+    if (_bleRetired) {
+      if (peerLost) _bleBroker!.retire(peerLost: true).ignore();
+      return;
+    }
     _bleRetired = true;
-    binding.retire();
     unawaited(
-      binding.settled.then((_) {
-        _completeShutdownObservation();
-        _reconcileShutdown();
-      }),
+      _bleBroker!
+          .retire(peerLost: peerLost)
+          .then(
+            (_) {
+              _bleBridgeSettled = true;
+              _completeShutdownObservation();
+              _reconcileShutdown();
+            },
+            onError: (Object _, StackTrace _) {
+              _completeShutdownObservation(unconfirmed: true);
+            },
+          ),
     );
   }
 
@@ -325,7 +366,11 @@ final class RuntimeController implements AppRuntime {
     }
   }
 
-  void reportHostFailure() => _fail(CoordinationFault.observationFailed);
+  void reportHostFailure() {
+    _retireBle(peerLost: true);
+    _fail(CoordinationFault.observationFailed);
+  }
+
   @override
   Future<void> start() => _starting ??= _start();
 
@@ -339,6 +384,8 @@ final class RuntimeController implements AppRuntime {
       exits.listen((_) {
         _workerExited = true;
         if (!_exit.isCompleted) _exit.complete();
+        _bleBroker?.workerExited();
+        _retireBle(peerLost: !_released);
         if (!_released) {
           _fail(CoordinationFault.workerExited);
         }
@@ -387,6 +434,7 @@ final class RuntimeController implements AppRuntime {
               directory!,
               events.sendPort,
               fixtureWrites: fixtureWrites,
+              bleBridge: _bleBroker?.endpoint,
             ),
             onError: errors.sendPort,
             onExit: exits.sendPort,
@@ -398,6 +446,7 @@ final class RuntimeController implements AppRuntime {
           // Rejected creation cannot have opened storage. This is distinct from
           // onError/onExit after successful creation, which proves no release.
           _spawnPending = false;
+          _bleBroker?.workerSpawnRejected();
           _fail(CoordinationFault.spawnFailed, creationRejected: true);
           await _disposePorts();
           return;
@@ -478,6 +527,7 @@ final class RuntimeController implements AppRuntime {
         // It does not retroactively turn unknown requests into committed saves.
         _released = event.resourcesReleased;
         if (event.resourcesReleased) {
+          _retireBle(peerLost: false);
           _project(event.snapshot, force: true, exited: _workerExited);
           _commands?.send(ReleaseAcknowledged(generation));
         } else if (!_terminalFault) {
@@ -521,8 +571,10 @@ final class RuntimeController implements AppRuntime {
     if (_disposed || (_terminalFault && !creationRejected)) return;
     assert(!creationRejected || !_workerMayOwnResources);
     _terminalFault = true;
-    _retireBle();
+    stopBleScan();
+    _retirePreparingStart(fault);
     if (!_workerMayOwnResources) {
+      _retireBle(peerLost: true);
       _released = true;
       if (!_exit.isCompleted) _exit.complete();
     }
@@ -571,6 +623,11 @@ final class RuntimeController implements AppRuntime {
   }
 
   Future<ReplyValue> request(RuntimeRequest request) {
+    if (request is PrepareBleStart || request is CommitBleStart) {
+      return Future.error(
+        const RuntimeFault(host: CoordinationFault.invalidState),
+      );
+    }
     if (_disposed || _terminalFault || _workerExited) {
       return Future.error(
         _snapshot.error ??
@@ -587,10 +644,16 @@ final class RuntimeController implements AppRuntime {
     }
     if (request is StopRuntime || request is ShutdownRuntime) {
       _stopIntent = true;
-      _retireBle();
+      stopBleScan();
     }
     if (request is BeginDraftDecision || request is PauseAdmission) {
       _cancelPendingBle(CoordinationFault.stopped);
+    }
+    if (request is StopRuntime ||
+        request is ShutdownRuntime ||
+        request is BeginDraftDecision ||
+        request is PauseAdmission) {
+      _retirePreparingStart(CoordinationFault.stopped);
     }
     if (request is ResumeAdmission && _stopIntent) {
       return Future.error(const RuntimeFault(host: CoordinationFault.stopped));
@@ -689,35 +752,100 @@ final class RuntimeController implements AppRuntime {
       );
     }
     if (permit != null) _hostSaveUsed = true;
-    final id = ++_nextId;
-    if (request is ReserveBleScan && _bleRequest?.requestId != id) {
+    if (request is ReserveBleScan && _bleRequest?.requestId != _nextId + 1) {
       return Future.error(
         const RuntimeFault(host: CoordinationFault.staleRequest),
       );
     }
+    if (deviceRequest) _deviceRequestPending = true;
+    final reply = request is DeviceStartRequest && request.target is BleTarget
+        ? _prepareBleStart(request)
+        : _sendRequest(request);
+    return deviceRequest
+        ? reply.whenComplete(() {
+            _deviceRequestPending = false;
+            _noticeBle();
+          })
+        : reply;
+  }
+
+  Future<ReplyValue> _sendRequest(
+    RuntimeRequest request, {
+    Timer? prepareTimer,
+  }) {
+    final id = ++_nextId;
     final completion = Completer<ReplyValue>();
-    final timer = Timer(
-      deadline,
-      () => _fail(CoordinationFault.requestUnknown),
-    );
+    final timer =
+        prepareTimer ??
+        Timer(deadline, () => _fail(CoordinationFault.requestUnknown));
     _pending[id] = _Pending(
       completion,
       timer,
       beginDecision: request is BeginDraftDecision ? request.decision : null,
     );
-    if (deviceRequest) _deviceRequestPending = true;
     final message = RequestEnvelope(generation, id, request);
     if (_commands case final commands?) {
       commands.send(message);
     } else {
       _queued.add(message);
     }
-    return deviceRequest
-        ? completion.future.whenComplete(() {
-            _deviceRequestPending = false;
-            _noticeBle();
-          })
-        : completion.future;
+    return completion.future;
+  }
+
+  Future<ReplyValue> _prepareBleStart(DeviceStartRequest start) async {
+    if (_bleBroker == null || !ordinaryAdmissionOpen) {
+      throw const RuntimeFault(host: CoordinationFault.bleSelectionUnavailable);
+    }
+    final cutoff = bleClock.now() + deadline;
+    final prepare = _preparingStart = _PreparingStart(start, _nextId + 1);
+    final timer = bleClock.schedule(deadline, () {
+      if (identical(_preparingStart, prepare)) {
+        _retirePreparingStart(CoordinationFault.bleAdmissionTimeout);
+      }
+    });
+    try {
+      final reply = await _sendRequest(
+        PrepareBleStart(start, cutoff),
+        prepareTimer: timer,
+      );
+      if (!identical(_preparingStart, prepare) || !ordinaryAdmissionOpen) {
+        throw RuntimeFault(host: prepare.fault ?? CoordinationFault.stopped);
+      }
+      if (reply is! BleStartPrepared ||
+          reply.scope.runtime != generation ||
+          reply.scope.start != start.id ||
+          reply.scope.kind != start.kind ||
+          reply.scope.lease <= 0 ||
+          reply.scope.preflight != prepare.requestId ||
+          reply.cutoff > cutoff) {
+        _retirePreparingStart(CoordinationFault.staleRequest);
+        throw const RuntimeFault(host: CoordinationFault.staleRequest);
+      }
+      if (bleClock.now() >= reply.cutoff) {
+        _retirePreparingStart(CoordinationFault.bleAdmissionTimeout);
+        throw const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout);
+      }
+      // The next send is the side-effecting boundary. It uses the ordinary
+      // unknown-outcome request policy and never reuses the Prepare timer.
+      _preparingStart = null;
+      return await _sendRequest(CommitBleStart(reply));
+    } finally {
+      if (identical(_preparingStart, prepare)) _preparingStart = null;
+    }
+  }
+
+  void _retirePreparingStart(CoordinationFault fault) {
+    final prepare = _preparingStart;
+    if (prepare == null) return;
+    _preparingStart = null;
+    prepare.fault = fault;
+    final pending = _pending.remove(prepare.requestId);
+    pending?.timer.cancel();
+    pending?.completer.completeError(RuntimeFault(host: fault));
+    _queued.removeWhere((message) => message.id == prepare.requestId);
+    _commands?.send(
+      RetireBleStart(generation, prepare.start.kind, prepare.start.id),
+    );
   }
 
   @override
@@ -764,6 +892,10 @@ final class RuntimeController implements AppRuntime {
     if (handle.generation != generation) {
       throw const RuntimeFault(host: CoordinationFault.staleRequest);
     }
+    if (_cancelPreparingStart(BleBridgeStartKind.diagnostic, handle.id) &&
+        _commands == null) {
+      return;
+    }
     await request(CancelRecordedDiagnostic(handle.generation, handle.id));
   }
 
@@ -800,7 +932,20 @@ final class RuntimeController implements AppRuntime {
 
   @override
   Future<void> cancelDeviceCheck(int id) async {
+    if (_cancelPreparingStart(BleBridgeStartKind.check, id) &&
+        _commands == null) {
+      return;
+    }
     await request(CancelDeviceCheck(id));
+  }
+
+  bool _cancelPreparingStart(BleBridgeStartKind kind, int id) {
+    final prepare = _preparingStart;
+    if (prepare?.start.kind == kind && prepare?.start.id == id) {
+      _retirePreparingStart(CoordinationFault.startCanceled);
+      return true;
+    }
+    return false;
   }
 
   @override
@@ -873,7 +1018,8 @@ final class RuntimeController implements AppRuntime {
 
   Future<void> stop() async {
     _stopIntent = true;
-    _retireBle();
+    stopBleScan();
+    _retirePreparingStart(CoordinationFault.stopped);
     if (_workerExited || _terminalFault) return;
     await request(const StopRuntime());
   }
@@ -971,7 +1117,7 @@ final class RuntimeController implements AppRuntime {
   }
 
   ShutdownOutcome get _shutdownFacts => ShutdownOutcome(
-    _released && (_ble?.resourcesReleased ?? true),
+    _released && (_ble == null || _bleBridgeSettled && _ble.resourcesReleased),
     _workerExited,
     workerWasSpawned: _workerSpawned,
   );
@@ -1013,7 +1159,8 @@ final class RuntimeController implements AppRuntime {
     _stopIntent = true;
     // The worker's close waits for the scan barrier. Issue root Stop before
     // waiting for worker release or exit so neither side waits for the other.
-    _retireBle();
+    stopBleScan();
+    _retirePreparingStart(CoordinationFault.stopped);
     // Attach observation immediately; it may be queued before the handshake.
     if (_starting != null && !_workerExited && !_terminalFault) {
       unawaited(
@@ -1025,6 +1172,7 @@ final class RuntimeController implements AppRuntime {
     // exchange. Ordinary admission stays faulted; shutdown still needs proof.
     final release = _shutdownRelease ??= Completer<bool>();
     if (_released || _workerExited || !_workerSpawned) {
+      _retireBle(peerLost: _workerExited && !_released);
       _completeShutdownObservation(unconfirmed: !_released);
     } else {
       _shutdownId = ++_nextId;
@@ -1085,6 +1233,13 @@ final class _Pending {
   final Completer<ReplyValue> completer;
   final Timer timer;
   final DraftDecision? beginDecision;
+}
+
+final class _PreparingStart {
+  _PreparingStart(this.start, this.requestId);
+  final DeviceStartRequest start;
+  final int requestId;
+  CoordinationFault? fault;
 }
 
 final class _BleScanRequest {

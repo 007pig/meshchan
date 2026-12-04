@@ -90,6 +90,16 @@ export 'src/session/meshcore_session.dart'
         MeshCoreSessionUnassociatedResponse,
         MeshCoreSessionFailed;
 export 'src/transport/companion_transport.dart' show CompanionTransport;
+export 'src/transport/companion_deadline.dart'
+    show
+        CompanionDeadlineKind,
+        CompanionDeadline,
+        CompanionDeadlineExpired,
+        CompanionTransportDisconnected,
+        CompanionDeadlineClock,
+        ProcessCompanionDeadlineClock,
+        CompanionCommandDisposition,
+        DeadlineCompanionTransport;
 export 'src/transport/companion_transport_factory.dart'
     show
         CompanionTransportFactory,

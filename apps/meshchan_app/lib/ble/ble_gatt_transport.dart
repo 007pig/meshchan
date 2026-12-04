@@ -65,7 +65,7 @@ final class BleOwnedConnectionScope {
     await Future.wait([
       discovery.settled,
       if (connection != null) connection.close(),
-    ]);
+    ], eagerError: true);
   }
 }
 
@@ -76,8 +76,10 @@ final class BleGattTransport implements CompanionTransport {
     this._target,
     this._initializationCutoff,
     this._qualifiedSendLimit,
-    this._observeWithoutResponseMaximum,
-  ) {
+    this._observeWithoutResponseMaximum, {
+    this._workerSelection,
+    this._outstandingWorkerFrames,
+  }) {
     _frames.onPause = _stop;
     _frames.onCancel = () => _stop();
     // An unsolicited fault can start cleanup before the owner calls close.
@@ -97,6 +99,8 @@ final class BleGattTransport implements CompanionTransport {
   final Duration? _initializationCutoff;
   final int? _qualifiedSendLimit;
   final bool _observeWithoutResponseMaximum;
+  final BleSelectionScope? _workerSelection;
+  final int Function()? _outstandingWorkerFrames;
   BleBackend get _backend => _binding._backend;
 
   final _frames = StreamController<Uint8List>(sync: true);
@@ -147,6 +151,8 @@ final class BleGattTransport implements CompanionTransport {
   int? get withoutResponseMaximum => _withoutResponseMaximum;
   int? get sendLimit => _sendLimit;
   int get lastWriteOperation => _lastWrite;
+  int? get nativeGeneration => _generation == 0 ? null : _generation;
+  BleGattFailure? get stopFailure => _stopReason?.failure;
   BleTerminalReason? get remoteTerminalReason => _remoteTerminalReason;
   BleWriteSubmission submission(int operation) =>
       _connection?.submission(operation) ?? BleWriteSubmission.unknown;
@@ -166,13 +172,15 @@ final class BleGattTransport implements CompanionTransport {
     }
     final cutoff = _boundedCutoff(initializationBudget, _initializationCutoff);
     final scope = _binding.resolve(_target);
-    if (scope == null) {
+    if (scope == null ||
+        (_workerSelection != null && !identical(scope, _workerSelection))) {
       return Future.error(const BleGattException(BleGattFailure.selectionLost));
     }
     if (!_binding.beforeCutoff(cutoff)) {
       return Future.error(const BleGattException(BleGattFailure.deadline));
     }
-    if (!_binding.canMutate) {
+    final workerClaim = identical(_binding._workerConnectionHold, this);
+    if (_workerSelection != null ? !workerClaim : !_binding.canMutate) {
       return Future.error(const BleGattException(BleGattFailure.busy));
     }
 
@@ -188,15 +196,23 @@ final class BleGattTransport implements CompanionTransport {
         onError: (Object _) => _stop(_backendError(BleFailure.protocol)),
         onDone: () => _stop(_backendError(BleFailure.unavailable)),
       );
-      _initializationTimer = _binding.scheduleCutoff(
-        cutoff,
-        () => _stop(const BleGattException(BleGattFailure.deadline)),
-      );
+      _watchInitialization(cutoff);
       _openWork = Future<void>.microtask(() => _prepare(scope, cutoff));
     } catch (error) {
       _stop(_safeError(error));
     }
     return opening.future;
+  }
+
+  void _watchInitialization(Duration cutoff) {
+    _initializationTimer = _binding.scheduleCutoff(cutoff, () {
+      if (_closing || _ready) return;
+      if (_binding.beforeCutoff(cutoff)) {
+        _watchInitialization(cutoff);
+      } else {
+        _stop(const BleGattException(BleGattFailure.deadline));
+      }
+    });
   }
 
   Future<void> _prepare(BleSelectionScope scope, Duration cutoff) async {
@@ -279,6 +295,7 @@ final class BleGattTransport implements CompanionTransport {
   }
 
   Duration _boundedCutoff(Duration budget, Duration? originating) {
+    if (_workerSelection != null && originating != null) return originating;
     final cutoff = _binding.cutoffAfter(budget);
     return originating != null && originating < cutoff ? originating : cutoff;
   }
@@ -376,10 +393,7 @@ final class BleGattTransport implements CompanionTransport {
     }
 
     final write = _write = _GattWrite(++_lastWrite);
-    write.timer = _binding.scheduleCutoff(
-      cutoff,
-      () => _stop(const BleGattException(BleGattFailure.deadline)),
-    );
+    _watchWrite(write, cutoff);
     final reply = _GattReply(
       Future.sync(() => _connection!.write(write.operation, _rx!, bytes)),
     );
@@ -393,6 +407,17 @@ final class BleGattTransport implements CompanionTransport {
     );
     if (_closing) reply.abort();
     return write.completed.future;
+  }
+
+  void _watchWrite(_GattWrite write, Duration cutoff) {
+    write.timer = _binding.scheduleCutoff(cutoff, () {
+      if (_closing || !identical(_write, write)) return;
+      if (_binding.beforeCutoff(cutoff)) {
+        _watchWrite(write, cutoff);
+      } else {
+        _stop(const BleGattException(BleGattFailure.deadline));
+      }
+    });
   }
 
   void _finishWrite(
@@ -506,7 +531,8 @@ final class BleGattTransport implements CompanionTransport {
     final bytes = event.bytes;
     if (bytes == null || bytes.isEmpty || bytes.length > maxFrameLength) {
       _stop(const BleGattException(BleGattFailure.frameLength));
-    } else if (_received.length == receiveLimit) {
+    } else if (_received.length + (_outstandingWorkerFrames?.call() ?? 0) >=
+        receiveLimit) {
       _stop(const BleGattException(BleGattFailure.receiveOverflow));
     } else {
       _received.add(Uint8List.fromList(bytes).asUnmodifiableView());
@@ -555,10 +581,7 @@ final class BleGattTransport implements CompanionTransport {
       unawaited(_finishRelease());
       return;
     }
-    _releaseTimer = _binding.scheduleCutoff(
-      _binding.cutoffAfter(releaseBudget),
-      () => _observeRelease(BleRelease.unknown),
-    );
+    _watchRelease(_binding.cutoffAfter(releaseBudget));
     final cleanup = _cleanup ??= _backend.cleanupForConnection(_generation);
     if (cleanup == null) {
       if (!_createIssued || _createRejected) unawaited(_finishRelease());
@@ -578,6 +601,17 @@ final class BleGattTransport implements CompanionTransport {
     }
     unawaited(_requestCancel(cleanup));
     _probeRetirement(cleanup);
+  }
+
+  void _watchRelease(Duration cutoff) {
+    _releaseTimer = _binding.scheduleCutoff(cutoff, () {
+      if (_releaseObservation.isCompleted) return;
+      if (_binding.beforeCutoff(cutoff)) {
+        _watchRelease(cutoff);
+      } else {
+        _observeRelease(BleRelease.unknown);
+      }
+    });
   }
 
   void _finishDelivery() {
@@ -667,6 +701,7 @@ final class BleGattTransport implements CompanionTransport {
     if (identical(_binding._connection, this)) {
       _binding._connection = null;
       _binding._publish();
+      _binding._maybeRetireObserver();
     }
     _observeRelease(BleRelease.released);
     _closed.complete();

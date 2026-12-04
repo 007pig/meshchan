@@ -195,6 +195,7 @@ final class BleDiscovery extends BleEvent {
     required this.peripheral,
     this.name,
     this.rssi,
+    this.peerIdentity,
   });
 
   final int generation;
@@ -203,6 +204,10 @@ final class BleDiscovery extends BleEvent {
   /// Display metadata. Keep it out of diagnostics and logs.
   final String? name;
   final int? rssi;
+
+  /// A native host identity used only for root-local equality across scans.
+  /// Absent identity confers no command-path independence.
+  final String? peerIdentity;
 }
 
 final class BleScanStopped extends BleEvent {

@@ -119,6 +119,7 @@ final class MeshchanBleChannel {
             fields = ["type": "discovery", "generation": generation, "peripheral": peer.instance]
             fields["name"] = peer.name
             fields["rssi"] = peer.rssi
+            fields["peerIdentity"] = peer.identity?.uuidString
         case .scanStopped(let generation, let result):
             fields = Self.scanStopFields(result)
             fields["type"] = "scanStopped"

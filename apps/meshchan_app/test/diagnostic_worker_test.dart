@@ -74,6 +74,13 @@ void main() {
     (await control.future).send(true);
     await first.accepted;
     final ble = BleTarget(selectionId: 'test-selection');
+    final noBridge = throwsA(
+      isA<RuntimeFault>().having(
+        (e) => e.host,
+        'BLE runtime endpoint',
+        CoordinationFault.bleSelectionUnavailable,
+      ),
+    );
     final invalidInput = throwsA(
       isA<RuntimeFault>().having(
         (e) => e.host,
@@ -83,11 +90,11 @@ void main() {
     );
     await expectLater(
       runtime.startRecordedDiagnostic(ble, diagnosticRequest()).accepted,
-      invalidInput,
+      noBridge,
     );
     await expectLater(
       runtime.startDeviceCheck(ble, const DeviceCheckOptions()).accepted,
-      invalidInput,
+      noBridge,
     );
     await expectLater(
       runtime.request(

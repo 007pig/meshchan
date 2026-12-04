@@ -31,12 +31,14 @@ struct MeshchanBlePeer {
     let instance: Int64
     let name: String?
     let rssi: Int?
+    let identity: UUID?
 
-    init(instance: Int64, name: String?, rssi: Int?) {
+    init(instance: Int64, name: String?, rssi: Int?, identity: UUID? = nil) {
         self.instance = instance
         self.name = name
         // CoreBluetooth uses 127 when RSSI is unavailable.
         self.rssi = rssi == 127 ? nil : rssi
+        self.identity = identity
     }
 }
 

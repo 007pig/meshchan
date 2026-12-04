@@ -244,8 +244,8 @@ determine the supported range.
 ## Root and worker bridge
 
 The bridge carries owned, sendable messages over generation-scoped endpoints.
-Start preflight and its reply use `runtime`, the worker's gate lease, and
-the preflight ID. They precede Session creation. All messages from Open
+Start preflight and its reply use `runtime`, the worker's gate lease,
+Start ID and kind, and the preflight ID. They precede Session creation. All messages from Open
 onward use `runtime` and the attempt ID allocated by Open. Every result
 identifies its request, and every native-derived event identifies its bound
 native generation. The root assigns that generation at open and returns it
@@ -255,6 +255,7 @@ must correlate even if native connect was never submitted or Ready never arrived
 | Direction and message | Additional fields | Rule |
 | --- | --- | --- |
 | Worker ↔ root Start preflight | Selection token, absolute preflight deadline, opaque command-path key or safe rejection | Resolve against the existing discovery map without native I/O or resource acquisition. Discard expired replies and replies for retired runtimes, leases, or preflight IDs. The worker checks the command-path admission rules before creating a Session. |
+| Worker → root preflight Commit | Matching preflight scope and worker acceptance instant | Record Commit in the ordered stream before Open. The acceptance instant must precede the Prepare cutoff. Later registration and Open use their own budgets. |
 | Worker → root Open | Gate lease, request ID, preflight ID, selection token, preflight path key, absolute initialization deadline | Revalidate the matching preflight, token, path key, and lease. Consume the preflight when claiming the native attempt. |
 | Root → worker Ready / OpenFailed | Open request ID, native generation if allocated, safe failure, typed initialization expiry, or effective write ceiling | Ready precedes frames on the data path. OpenFailed begins release or reports failure while an independent close remains possible. |
 | Root → worker Frame | Native generation, frame sequence, owned bytes | One complete TX notification. It can arrive before a write result or without a write. |
@@ -280,6 +281,11 @@ evidence is needed, reject Prepare and allow an explicit retry. The worker
 returns a prepared reply with the matching Start, lease, preflight ID, and
 effective cutoff. That reply grants permission to send Commit and does
 not report the Start as accepted.
+
+The worker and root use the process monotonic clock in microseconds.
+`DeadlineCompanionTransport` is the pure Dart Session capability for
+absolute deadlines and semantic command disposition. It keeps the base
+transport method signatures and existing USB/TCP timing intact.
 
 The controller sends Commit only while the matching Prepare is current,
 ordinary device admission is open, and the effective cutoff has not been

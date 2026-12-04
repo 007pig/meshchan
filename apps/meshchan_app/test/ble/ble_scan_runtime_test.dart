@@ -149,7 +149,7 @@ void main() {
           await runtime.request(request);
           fail('BLE business request was accepted');
         } on RuntimeFault catch (error) {
-          expect(error.host, CoordinationFault.invalidState);
+          expect(error.host, CoordinationFault.commandPathUnverified);
           rejected.add(error.toString());
         }
       }

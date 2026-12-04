@@ -1,0 +1,587 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:meshchan_app/ble/ble_backend.dart';
+import 'package:meshchan_app/ble/ble_discovery.dart';
+import 'package:meshchan_app/runtime/ble_command_path.dart';
+import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
+import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart'
+    show BleTarget, TcpTarget, UsbSerialTarget;
+
+import 'device_scenario.dart' show deviceState, require;
+import 'diagnostic_fixture.dart' show diagnosticRequest;
+
+Future<void> main(List<String> args) async {
+  if (args.length != 2 ||
+      !const {
+        'normal',
+        'denied',
+        'worker-loss',
+        'root-retired',
+      }.contains(args[0]) ||
+      !args[1].startsWith('/')) {
+    exitCode = 64;
+    return;
+  }
+  final mode = args[0], directory = Directory(args[1]);
+  require(
+    directory.existsSync() && directory.listSync().isEmpty,
+    'owned directory',
+  );
+
+  final backend = _CompanionBackend(directory);
+  final control = ReceivePort();
+  final workerControl = Completer<SendPort>();
+  control.listen((message) {
+    if (message is SendPort) workerControl.complete(message);
+  });
+  final observer = control.sendPort;
+  final runtime = RuntimeController(
+    resolveDirectory: () async => directory.path,
+    bleDiscovery: BleDiscoveryOwner(backend),
+    entry: mode == 'denied' ? runtimeWorkerEntry : _fixtureEntry(observer),
+  );
+  await runtime.start();
+  require(runtime.snapshot.phase == RuntimePhase.ready, 'runtime ready');
+  require(backend.nativeCalls == 0, 'passive startup');
+
+  final scan = runtime.startBleScan();
+  await backend.scanning.future;
+  await scan;
+  runtime.stopBleScan();
+  await deviceState(
+    runtime,
+    (snapshot) => snapshot.gate == DeviceGateState.free,
+  );
+  final selection = runtime.selectBle(
+    runtime.bleSnapshot!.candidates.single.id,
+  )!;
+
+  if (mode == 'denied') {
+    final denied = runtime.startDeviceCheck(
+      selection,
+      const DeviceCheckOptions(),
+    );
+    await _refusedUnverified(denied.accepted);
+    await deviceState(
+      runtime,
+      (snapshot) => snapshot.gate == DeviceGateState.free,
+    );
+    require(
+      backend.attempts.isEmpty && runtime.snapshot.deviceCheck == null,
+      'no Session or Open',
+    );
+    await _finish(runtime, backend, control);
+    _report({'unverifiedRefused': true, 'exited': true});
+    return;
+  }
+
+  final worker = await workerControl.future;
+  if (mode != 'normal') {
+    backend.holdQuery = true;
+    final check = runtime.startDeviceCheck(
+      selection,
+      const DeviceCheckOptions(),
+    );
+    await check.accepted;
+    final attempt = await backend.awaitAttempt(1);
+    await attempt.query.future;
+    if (mode == 'worker-loss') {
+      worker.send(_Control.exit);
+      await deviceState(runtime, (snapshot) => snapshot.workerExited);
+      await attempt.canceled.future;
+      await backend.observersRetired.future;
+      final outcome = await runtime.shutdown();
+      require(
+        !outcome.canExit && outcome.workerExited,
+        'worker loss is not a storage release report',
+      );
+      // Client observation remains quarantined. The harness has received all
+      // independent native facts and ends its own process after writing them.
+      control.close();
+      await backend.dispose();
+      _report({
+        'workerExitObserved': true,
+        'nativeRetired': true,
+        'storageReleaseReported': false,
+      });
+      await stdout.flush();
+      exit(0);
+    }
+    runtime.reportHostFailure();
+    await attempt.canceled.future;
+    final outcome = await runtime.shutdown();
+    require(
+      outcome.canExit && !backend.eventsObserved,
+      'worker and root retired',
+    );
+    control.close();
+    await backend.dispose();
+    _report({'rootRetired': true, 'exited': true, 'released': true});
+    return;
+  }
+
+  final draft = await runtime.saveDraft(
+    title: 'BLE process fixture',
+    body: 'Owned recording',
+    session: 1,
+  );
+  final check = runtime.startDeviceCheck(selection, const DeviceCheckOptions());
+  await check.accepted;
+  await deviceState(
+    runtime,
+    (snapshot) =>
+        snapshot.deviceCheck?.id == check.id &&
+        snapshot.gate == DeviceGateState.free,
+  );
+  require(
+    runtime.snapshot.deviceCheck!.info != null,
+    'real Session initialized',
+  );
+  require(runtime.snapshot.deviceCheck!.released, 'check release');
+  require(
+    backend.attempts.single.writeCount == 2,
+    'two initialization commands',
+  );
+
+  // A settled BLE exchange can still leave replies on another interface.
+  for (final target in [
+    UsbSerialTarget(portPath: '/fixture/never-opened'),
+    TcpTarget(host: '127.0.0.1', port: 1),
+  ]) {
+    await _refusedUnverified(
+      runtime.startDeviceCheck(target, const DeviceCheckOptions()).accepted,
+    );
+    await _refusedUnverified(
+      runtime.startRecordedDiagnostic(target, diagnosticRequest()).accepted,
+    );
+  }
+  require(
+    runtime.snapshot.operation == null,
+    'wired refusal precedes registration',
+  );
+  await runtime.refreshDevicePorts(1);
+  final followOn = runtime.startDeviceCheck(
+    selection,
+    const DeviceCheckOptions(),
+  );
+  await followOn.accepted;
+  await deviceState(
+    runtime,
+    (snapshot) =>
+        snapshot.deviceCheck?.id == followOn.id &&
+        snapshot.gate == DeviceGateState.free,
+  );
+  require(
+    runtime.snapshot.deviceCheck!.info != null &&
+        runtime.snapshot.deviceCheck!.released,
+    'follow-on uses a fresh successful GATT attempt',
+  );
+
+  // The pending notify-enable holds all 16 pre-ready credits. The additional
+  // complete notification must retire the real attempt without a single write.
+  backend.overflowOnEnable = true;
+  final overflow = runtime.startDeviceCheck(
+    selection,
+    const DeviceCheckOptions(),
+  );
+  await overflow.accepted;
+  await deviceState(
+    runtime,
+    (snapshot) =>
+        snapshot.deviceCheck?.id == overflow.id &&
+        snapshot.gate == DeviceGateState.free,
+  );
+  require(runtime.snapshot.deviceCheck!.failure != null, '17th frame failed');
+  require(runtime.snapshot.deviceCheck!.released, 'overflow native release');
+  require(backend.attempts.last.writeCount == 0, 'no post-overflow write');
+  backend.overflowOnEnable = false;
+
+  backend.holdDisconnect = true;
+  backend.holdQuery = true;
+  final recording = runtime.startRecordedDiagnostic(
+    selection,
+    diagnosticRequest(respond: true),
+  );
+  await recording.accepted;
+  final attempt = await backend.awaitAttempt(4);
+  await attempt.query.future;
+  require(
+    attempt.registeredRunsAtCreate == 1,
+    'registration committed before native create',
+  );
+  await deviceState(runtime, (snapshot) => snapshot.operation?.runId != null);
+  final shutdown = runtime.shutdown();
+  await attempt.canceled.future;
+  await deviceState(
+    runtime,
+    (snapshot) => snapshot.operation?.cancelRequested == true,
+  );
+  require(
+    runtime.snapshot.owner == OwnerFact.held && !runtime.snapshot.workerExited,
+    'native release barrier',
+  );
+  attempt.proveRelease();
+  final outcome = await shutdown;
+  require(outcome.canExit, 'normal Quit waited for actual exit');
+  require(
+    runtime.snapshot.operation?.logical == LogicalReason.canceled,
+    'intentional cancel preserved',
+  );
+  require(
+    !backend.eventsObserved &&
+        runtime.openPortCount == 0 &&
+        runtime.pendingCount == 0,
+    'observers and ports retired',
+  );
+  control.close();
+  await backend.dispose();
+  _report({
+    'check': true,
+    'followOn': true,
+    'mixedRefused': true,
+    'creditLimit': 16,
+    'registrationBeforeOpen': true,
+    'canceled': true,
+    'released': outcome.resourcesReleased,
+    'exited': outcome.workerExited,
+    'draftId': draft.id,
+  });
+}
+
+Future<void> _refusedUnverified(Future<void> accepted) async {
+  try {
+    await accepted;
+    throw StateError('Start was admitted without qualified evidence');
+  } on RuntimeFault catch (error) {
+    require(
+      error.host == CoordinationFault.commandPathUnverified,
+      'unverified refusal',
+    );
+  }
+}
+
+Future<void> _finish(
+  RuntimeController runtime,
+  _CompanionBackend backend,
+  ReceivePort control,
+) async {
+  final outcome = await runtime.shutdown();
+  require(outcome.canExit && !backend.eventsObserved, 'normal Quit');
+  control.close();
+  await backend.dispose();
+}
+
+void _report(Map<String, Object?> value) => stdout.writeln(jsonEncode(value));
+
+enum _Control { exit }
+
+void Function(WorkerBootstrap) _fixtureEntry(SendPort observer) => (bootstrap) {
+  final commands = ReceivePort();
+  final dispatcher = WorkerDispatcher(
+    bootstrap,
+    send: bootstrap.events.send,
+    finish: commands.close,
+    bleEvidence: const _ExclusiveFixtureEvidence(),
+    enumeratePorts: () => [],
+  );
+  commands.listen((message) {
+    if (message == _Control.exit) Isolate.exit();
+    dispatcher.receive(message);
+  });
+  bootstrap.events.send(WorkerHello(bootstrap.generation, commands.sendPort));
+  observer.send(commands.sendPort);
+  dispatcher.start();
+};
+
+final class _ExclusiveFixtureEvidence implements BlePathEvidenceProvider {
+  const _ExclusiveFixtureEvidence();
+
+  @override
+  BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) {
+    if (request.target is! BleTarget) return null;
+    return BlePathQuiescence(
+      runtime: request.runtime,
+      target: request.target,
+      path: request.path,
+      observedAt: request.now,
+      validUntil: request.now + const Duration(minutes: 1),
+    );
+  }
+}
+
+final class _CompanionBackend implements BleBackend {
+  _CompanionBackend(this.directory) {
+    _events.onCancel = () => observersRetired.complete();
+  }
+
+  final Directory directory;
+  final _events = StreamController<BleEvent>.broadcast(sync: true);
+  final scanning = Completer<void>();
+  final observersRetired = Completer<void>();
+  final attempts = <_CompanionConnection>[];
+  final _waiters = <int, Completer<_CompanionConnection>>{};
+  bool overflowOnEnable = false, holdQuery = false, holdDisconnect = false;
+  int _sequence = 0, nativeCalls = 0;
+  bool get eventsObserved => _events.hasListener;
+  int nextSequence() => ++_sequence;
+  void publish(BleEvent event) => _events.add(event);
+  Future<void> dispose() => _events.close();
+
+  Future<_CompanionConnection> awaitAttempt(int ordinal) {
+    if (ordinal <= attempts.length) return Future.value(attempts[ordinal - 1]);
+    return (_waiters[ordinal] ??= Completer()).future;
+  }
+
+  static const _ready = BleBackendSnapshot(
+    state: BleAdapterState.poweredOn,
+    authorization: BleAuthorization.allowedAlways,
+    centralAllocations: 1,
+    peripheralAllocations: 0,
+  );
+
+  @override
+  Stream<BleEvent> get events => _events.stream;
+
+  @override
+  bool get hasConnectionResources =>
+      attempts.any((attempt) => !attempt.retired);
+
+  @override
+  Future<BleBackendSnapshot> snapshot() async {
+    nativeCalls++;
+    return _ready;
+  }
+
+  @override
+  Future<BleBackendSnapshot> activate() async {
+    nativeCalls++;
+    return _ready;
+  }
+
+  @override
+  Future<void> startScan(int generation, List<String> services) async {
+    nativeCalls++;
+    publish(
+      BleDiscovery(
+        nextSequence(),
+        generation: generation,
+        peripheral: 1,
+        peerIdentity: '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
+      ),
+    );
+    scanning.complete();
+  }
+
+  @override
+  Future<BleScanStop> stopScan(int generation) async =>
+      const BleScanStop(stopped: true, observerSettled: true);
+
+  @override
+  Future<BleConnection> createConnection({
+    required int generation,
+    required int scanGeneration,
+    required int peripheral,
+  }) async {
+    nativeCalls++;
+    final recorded = Process.runSync('/usr/bin/sqlite3', [
+      '-readonly',
+      '${directory.path}/meshchan.sqlite',
+      'SELECT COUNT(*) FROM stored_runs',
+    ]);
+    require(
+      recorded.exitCode == 0,
+      'read committed registration through owned database',
+    );
+    final attempt = _CompanionConnection(
+      this,
+      generation,
+      peripheral,
+      int.parse((recorded.stdout as String).trim()),
+    );
+    attempts.add(attempt);
+    _waiters.remove(attempts.length)?.complete(attempt);
+    return attempt;
+  }
+
+  @override
+  BleConnectionCleanup? cleanupForConnection(int generation) =>
+      attempts.where((attempt) => attempt.generation == generation).firstOrNull;
+}
+
+final class _CompanionConnection implements BleConnection {
+  _CompanionConnection(
+    this.backend,
+    this.generation,
+    this.peripheral,
+    this.registeredRunsAtCreate,
+  );
+
+  final _CompanionBackend backend;
+  @override
+  final int generation, peripheral;
+  final int registeredRunsAtCreate;
+  final query = Completer<void>();
+  final canceled = Completer<void>();
+  final _heldWrite = Completer<void>();
+  final _heldEnable = Completer<bool>();
+  final _submitted = <int>{};
+  bool retired = false;
+  @override
+  BleRelease release = BleRelease.pending;
+  int get writeCount => _submitted.length;
+
+  @override
+  Set<BleOperation> get pendingOperations => const {};
+  @override
+  Set<int> get pendingWrites => const {};
+
+  @override
+  BleWriteSubmission submission(int operation) => _submitted.contains(operation)
+      ? BleWriteSubmission.submitted
+      : BleWriteSubmission.notSubmitted;
+
+  @override
+  Future<void> connect() async => backend.publish(
+    BleConnected(
+      backend.nextSequence(),
+      generation: generation,
+      peripheral: peripheral,
+    ),
+  );
+
+  @override
+  Future<List<BleGattService>> discover() async => [
+    BleGattService(
+      instance: 1,
+      uuid: BleDiscoveryOwner.companionService,
+      characteristics: [
+        _characteristic(2, '6E400002-B5A3-F393-E0A9-E50E24DCCA9E', 0x08),
+        _characteristic(3, '6E400003-B5A3-F393-E0A9-E50E24DCCA9E', 0x10),
+      ],
+    ),
+  ];
+
+  BleGattCharacteristic _characteristic(
+    int instance,
+    String uuid,
+    int properties,
+  ) => BleGattCharacteristic(
+    generation: generation,
+    service: 1,
+    instance: instance,
+    uuid: uuid,
+    properties: properties,
+    notifying: false,
+  );
+
+  @override
+  Future<int> maximumWriteLength(BleWriteType type) async => 176;
+
+  @override
+  Future<bool> setNotify(
+    BleGattCharacteristic characteristic,
+    bool enabled,
+  ) async {
+    if (enabled && backend.overflowOnEnable) {
+      // The reply remains pending even after all synthetic notifications.
+      scheduleMicrotask(() {
+        for (var index = 0; index < 17; index++) {
+          _notification(Uint8List.fromList([0x83]));
+        }
+      });
+      return _heldEnable.future;
+    }
+    return enabled;
+  }
+
+  void _notification(Uint8List bytes) => backend.publish(
+    BleNotification(
+      backend.nextSequence(),
+      generation: generation,
+      peripheral: peripheral,
+      service: 1,
+      characteristic: 3,
+      notifying: true,
+      bytes: bytes,
+    ),
+  );
+
+  @override
+  Future<void> write(
+    int operation,
+    BleGattCharacteristic characteristic,
+    Uint8List bytes,
+  ) async {
+    _submitted.add(operation);
+    require(bytes.length <= 176, 'one complete inner frame');
+    switch (bytes.first) {
+      case 0x16:
+        query.complete();
+        if (backend.holdQuery) return _heldWrite.future;
+        _notification(
+          Uint8List(82)
+            ..setRange(0, 8, [0x0d, 14, 25, 8, 0x78, 0x56, 0x34, 0x12]),
+        );
+      case 0x01:
+        _notification(
+          Uint8List.fromList([
+            0x05,
+            1,
+            20,
+            22,
+            ...List.filled(32, 0xab),
+            ...List.filled(12, 0),
+            0x95,
+            0x44,
+            0x0d,
+            0,
+            0x90,
+            0xd0,
+            3,
+            0,
+            11,
+            7,
+          ]),
+        );
+      default:
+        throw StateError('Unexpected synthetic command');
+    }
+  }
+
+  @override
+  Future<BleRelease> cancel() async {
+    require(!canceled.isCompleted, 'native cancel once');
+    canceled.complete();
+    if (!backend.holdDisconnect) scheduleMicrotask(proveRelease);
+    return release;
+  }
+
+  void proveRelease() {
+    release = BleRelease.released;
+    backend.publish(
+      BleTerminal(
+        backend.nextSequence(),
+        generation: generation,
+        peripheral: peripheral,
+        reason: BleTerminalReason.disconnected,
+        localRequested: true,
+        release: release,
+      ),
+    );
+    if (!_heldWrite.isCompleted) _heldWrite.complete();
+    if (!_heldEnable.isCompleted) _heldEnable.complete(false);
+  }
+
+  @override
+  Future<BleRelease> retire() async {
+    if (release == BleRelease.released) retired = true;
+    return release;
+  }
+}

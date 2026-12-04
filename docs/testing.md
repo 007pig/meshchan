@@ -1517,6 +1517,20 @@ independent committed read after normal close.
 
 ## Finite device checks (1D.6)
 
+For the App's internal BLE Check and recorded-diagnostic entry points, run
+the 2C.5 bridge process gate with an isolated evidence root. The fixture
+uses real isolates, the production runtime and GATT transport, synthetic
+peripheral events, and a separate process to reopen SQLite.
+
+```sh
+/opt/homebrew/bin/python3 apps/meshchan_app/tool/check_ble_bridge_process.py \
+  --dart /opt/homebrew/share/flutter/bin/cache/dart-sdk/bin/dart \
+  --evidence-root /absolute/path/to/owned-ble-bridge-evidence
+```
+
+See the [2C.5 validation record](validation/phase-2c5-ble-worker-bridge.md)
+for the process results, native release evidence, and hardware limits.
+
 Run the app suite sequentially (`dart_test.yaml` retains `concurrency:1`) and the
 new process gate, in addition to the existing runtime/Draft/Profile gates:
 

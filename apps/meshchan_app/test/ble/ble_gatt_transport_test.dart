@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/ble/ble_backend.dart';
+import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
@@ -25,6 +27,201 @@ const _readyAdapter = {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('Root broker', () {
+    test('preflight keeps path identity across scans without I/O', () async {
+      final fixture = _Fixture();
+      final bridge = _BridgeDriver(fixture);
+      addTearDown(bridge.dispose);
+      const peer = '3CF6B0D8-3351-4DA2-9A61-B9E56C461551';
+      await fixture.scanAndSelect(1, peerIdentity: peer);
+      final first = await bridge.prepare(1);
+      expect(first.path, greaterThan(0));
+      expect(fixture.native.hasWaitingRequest, isFalse);
+      expect(fixture.discovery.canScan, isTrue);
+
+      await fixture.scanAndSelect(
+        2,
+        peerIdentity: peer.toLowerCase(),
+        peripheral: 33,
+      );
+      final second = await bridge.prepare(2);
+      expect(second.path, first.path);
+      expect(second.target, isNot(first.target));
+
+      await fixture.scanAndSelect(
+        3,
+        peerIdentity: '1136a831-1a97-404c-921a-8802e16db847',
+        peripheral: 33,
+      );
+      final third = await bridge.prepare(3);
+      expect(third.path, isNot(first.path));
+
+      await fixture.scanAndSelect(4);
+      expect((await bridge.prepare(4)).path, 0);
+      expect(fixture.native.hasWaitingRequest, isFalse);
+    });
+
+    test(
+      'Ready orders frames and root shares 16 credits with the mailbox',
+      () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 9);
+        final notify = await fixture.enable();
+
+        final payloads = [
+          for (final size in [1, 173, 174, 176]) Uint8List(size),
+        ];
+        payloads[1][172] = 173;
+        payloads[2][173] = 174;
+        payloads[3][175] = 176;
+        for (final payload in payloads) {
+          await fixture.notification(payload);
+        }
+        final original = Uint8List.fromList(payloads.last);
+        payloads.last[175] = 0;
+        notify.reply(true);
+        final ready = await bridge.next<BleBridgeReady>();
+        expect(ready.sequence, 1);
+        expect(ready.sendLimit, 176);
+        expect(ready.nativeGeneration, fixture.generation);
+
+        // Leaving credit outstanding models frames in the worker mailbox and
+        // frames transferred to a consumer that has yet to acknowledge them.
+        for (var index = 0; index < 12; ++index) {
+          await fixture.notification(original);
+        }
+        for (var index = 0; index < 16; ++index) {
+          final frame = await bridge.next<BleBridgeFrame>();
+          expect(frame.frame, index + 1);
+          expect(frame.sequence, index + 2);
+          expect(frame.bytes, index < 3 ? payloads[index] : original);
+        }
+        await fixture.notification(original);
+        final terminal = await bridge.next<BleBridgeTerminal>();
+        expect(terminal.sequence, 18);
+        expect(terminal.failure, BleBridgeFailure.capacity);
+        expect(fixture.discovery.canScan, isFalse);
+
+        bridge.close(9);
+        await fixture.release(allowDisable: true);
+        final release = await bridge.next<BleBridgeRelease>();
+        expect(release.release, BleBridgeReleaseFact.released);
+        expect(release.nativeGeneration, fixture.generation);
+        expect(fixture.discovery.canScan, isTrue);
+      },
+    );
+
+    test('Close can overtake Open and replay a no-submission fence', () async {
+      final fixture = await _Fixture.selected();
+      final bridge = _BridgeDriver(fixture);
+      addTearDown(bridge.dispose);
+      final grant = await bridge.prepare(1);
+      bridge.commit(grant);
+      bridge.close(9, write: 7);
+      final first = await bridge.next<BleBridgeRelease>();
+      expect(first.release, BleBridgeReleaseFact.released);
+      expect(first.submission, BleWriteSubmission.notSubmitted);
+      expect(first.nativeGeneration, isNull);
+      bridge.open(grant, attempt: 9);
+      // A correlated ordered reply fences the late Open's delivery.
+      await bridge.prepare(2);
+      bridge.close(9, write: 7);
+      final duplicate = await bridge.next<BleBridgeRelease>();
+      expect(duplicate.release, first.release);
+      expect(duplicate.submission, first.submission);
+      expect(fixture.native.hasWaitingRequest, isFalse);
+    });
+
+    test(
+      'bridge dwell expires Open before allocating native resources',
+      () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1, budget: const Duration(seconds: 1));
+        fixture.clock.jump(const Duration(seconds: 1));
+        final failed = await bridge.next<BleBridgeOpenFailed>();
+        expect(failed.failure, BleBridgeFailure.expired);
+        expect(failed.nativeGeneration, isNull);
+        expect(
+          (await bridge.next<BleBridgeTerminal>()).failure,
+          failed.failure,
+        );
+        bridge.close(1);
+        expect(
+          (await bridge.next<BleBridgeRelease>()).release,
+          BleBridgeReleaseFact.released,
+        );
+        expect(fixture.native.hasWaitingRequest, isFalse);
+      },
+    );
+
+    test(
+      'write uses Session budget and late release carries native submission',
+      () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1, budget: const Duration(seconds: 30));
+        final create = await fixture.request('createConnection');
+        fixture.clock.elapse(const Duration(seconds: 16));
+        expect(fixture.native.hasWaitingRequest, isFalse);
+        create.reply();
+        final connect = await fixture.request('connect');
+        await fixture.connected();
+        connect.reply();
+        (await fixture.request('discover')).reply(_gatt());
+        (await fixture.request('maximum')).reply(176);
+        (await fixture.request('notify')).reply(true);
+        final ready = await bridge.next<BleBridgeReady>();
+        final source = Uint8List.fromList([7, 8, 9]);
+        bridge.write(ready, 5, source, budget: const Duration(seconds: 12));
+        source[2] = 100;
+        final sending = await fixture.write(1, [7, 8, 9]);
+        await fixture.submission(1, BleWriteSubmission.submitted);
+        fixture.clock.elapse(const Duration(seconds: 6));
+        expect(fixture.native.hasWaitingRequest, isFalse);
+        await fixture.notification(Uint8List.fromList([42]));
+        expect((await bridge.next<BleBridgeFrame>()).bytes, [42]);
+        sending.reply();
+        expect((await bridge.next<BleBridgeWriteResult>()).failure, isNull);
+
+        final normalRetirement = _Outcome(
+          bridge.broker.retire(peerLost: false),
+        );
+        expect(fixture.native.hasWaitingRequest, isFalse);
+        bridge.close(1, write: 5, shutdown: 99);
+        expect((await bridge.next<BleBridgeTerminal>()).shutdown, 99);
+        await fixture.unconfirmedCancel();
+        fixture.clock.elapse(const Duration(seconds: 10));
+        final unknown = await bridge.next<BleBridgeRelease>();
+        expect(unknown.release, BleBridgeReleaseFact.unknown);
+        expect(unknown.submission, BleWriteSubmission.submitted);
+        expect(fixture.discovery.canScan, isFalse);
+        expect(normalRetirement.completed, isFalse);
+
+        await fixture.terminal();
+        (await fixture.request('retire')).reply('released');
+        final released = await bridge.next<BleBridgeRelease>();
+        expect(released.release, BleBridgeReleaseFact.released);
+        expect(released.submission, BleWriteSubmission.submitted);
+        expect(released.nativeGeneration, fixture.generation);
+        expect(normalRetirement.completed, isFalse);
+        bridge.broker.workerExited();
+        await normalRetirement.done;
+        expect(normalRetirement.error, isNull);
+      },
+    );
+  });
 
   group('Attempt admission', () {
     test(
@@ -1330,6 +1527,102 @@ final class _Outcome<T> {
   late final Future<void> done;
 }
 
+final class _BridgeDriver {
+  _BridgeDriver(this.fixture) : broker = BleRootBroker(fixture.discovery);
+
+  final _Fixture fixture;
+  final BleRootBroker broker;
+  final _replies = ReceivePort('BLE test replies');
+  late final _messages = StreamIterator<Object?>(_replies);
+  late final _endpoint = broker.endpoint;
+
+  Future<T> next<T>() async {
+    expect(await _messages.moveNext(), isTrue);
+    final message = _messages.current;
+    expect(message, isA<T>());
+    return message as T;
+  }
+
+  Future<BleBridgeGrant> prepare(int id) async {
+    final scope = BleBridgeScope(
+      runtime: _endpoint.runtime,
+      lease: id,
+      start: id,
+      kind: BleBridgeStartKind.check,
+      preflight: id,
+    );
+    _endpoint.ordered.send(
+      BleBridgePreflight(
+        scope: scope,
+        target: fixture.selectedTarget,
+        cutoff: fixture.clock.now + const Duration(seconds: 5),
+        reply: _replies.sendPort,
+      ),
+    );
+    final result = await next<BleBridgePreflightResult>();
+    expect(result.scope, scope);
+    expect(result.failure, isNull);
+    return result.grant!;
+  }
+
+  void commit(BleBridgeGrant grant) => _endpoint.ordered.send(
+    BleBridgeCommit(scope: grant.scope, acceptedAt: fixture.clock.now),
+  );
+
+  void open(
+    BleBridgeGrant grant, {
+    required int attempt,
+    Duration budget = const Duration(seconds: 15),
+  }) => _endpoint.ordered.send(
+    BleBridgeOpen(
+      grant: grant,
+      attempt: attempt,
+      request: 1,
+      sequence: 1,
+      cutoff: fixture.clock.now + budget,
+      replies: _replies.sendPort,
+    ),
+  );
+
+  void write(
+    BleBridgeReady ready,
+    int write,
+    Uint8List payload, {
+    required Duration budget,
+  }) => _endpoint.ordered.send(
+    BleBridgeWrite(
+      runtime: _endpoint.runtime,
+      attempt: ready.attempt,
+      nativeGeneration: ready.nativeGeneration,
+      sequence: 2,
+      write: write,
+      cutoff: fixture.clock.now + budget,
+      timeout: BleBridgeTimeout.request,
+      bytes: payload,
+    ),
+  );
+
+  void close(int attempt, {int? write, int? shutdown}) =>
+      _endpoint.control.send(
+        BleBridgeClose(
+          runtime: _endpoint.runtime,
+          attempt: attempt,
+          request: 2,
+          write: write,
+          shutdown: shutdown,
+          reply: _replies.sendPort,
+        ),
+      );
+
+  Future<void> dispose() async {
+    broker.workerExited();
+    await broker.settled;
+    _replies.close();
+    await _messages.cancel();
+    await fixture.dispose();
+  }
+}
+
 final class _Fixture {
   _Fixture({Future<void>? observerGate}) {
     final backend = observerGate == null
@@ -1354,7 +1647,11 @@ final class _Fixture {
 
   BleDiscoveryBinding get discovery => owner.discovery;
 
-  Future<void> scanAndSelect(int scan) async {
+  Future<void> scanAndSelect(
+    int scan, {
+    String? peerIdentity,
+    int peripheral = _peripheral,
+  }) async {
     expect(
       discovery.admit(cutoff: discovery.newCutoff(), onRelease: (_, _) {}),
       scan,
@@ -1364,8 +1661,9 @@ final class _Fixture {
     await native.emit({
       'type': 'discovery',
       'generation': scan,
-      'peripheral': _peripheral,
+      'peripheral': peripheral,
       'name': 'private-advertised-name',
+      'peerIdentity': ?peerIdentity,
     });
     discovery.stop();
     (await request('scanStop'))

@@ -77,6 +77,25 @@ for reproducing those releases and testing their archive and compatibility
 contracts. Use each historical checkout and its recorded inputs. See the
 [dev.2 record](releases/phase-1b-dev2.md) and [dev.3 record](releases/phase-1c-dev3.md).
 
+### Local build and evidence archive
+
+On the maintainer's Mac, `/Volumes/WD_BLACK_4T_1/BuildArtifacts` is the
+external-volume root for local Meshchan build outputs, release retention,
+and historical validation evidence. Check that the volume is mounted before
+looking up a saved run. Quote the path `Meshchan Engineering Archive` in
+shell commands.
+
+| Directory under `BuildArtifacts` | Contents |
+| --- | --- |
+| `meshchan/build/` | Per-phase build products, development fixtures, process and VM reports, and hardware test receipts. The repository's local `build` symlink points here on this Mac. |
+| `Meshchan Engineering Archive/` | Sealed engineering releases and restored evidence, including original inputs, retention manifests, receipts, and verification outputs. |
+
+When reusing evidence, match the phase, run date, source revision, target,
+and artifact hashes. Use the archive manifest to map historical paths, and
+verify the seal against its recorded receipt hash when restoring inputs.
+Keep the seal read-only and place restore outputs in a separate directory.
+[Check and restore a sealed archive](releases/phase-1e8-ci-retention.md#check-and-restore-from-the-sealed-object).
+
 ## Current Flutter SDK
 
 The project uses **Flutter 3.50.0 stable and its bundled Dart 3.14.0**.

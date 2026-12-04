@@ -36,8 +36,12 @@ final class DeviceGate {
     return ++generation;
   }
 
-  void settle(int lease, {required bool released}) {
-    if (lease != generation || state != DeviceGateState.occupied) return;
+  void settle(int lease, {required bool released, bool lateEvidence = false}) {
+    if (lease != generation ||
+        !(state == DeviceGateState.occupied ||
+            state == DeviceGateState.quarantined && lateEvidence && released)) {
+      return;
+    }
     state = released ? DeviceGateState.free : DeviceGateState.quarantined;
   }
 }
@@ -103,18 +107,29 @@ final class WorkerDispatcher {
   Future<void>? _opening, _shutdown;
   Future<void> _databaseQueue = Future.value();
   Future<void>? _deviceWork;
+  _ScanReservation? _scan;
   RecordingAdapter? _adapter;
+  bool get _scanQuarantined =>
+      _scan?.lease == gate.generation &&
+      gate.state == DeviceGateState.quarantined;
+
   RuntimeSnapshot get snapshot => RuntimeSnapshot(
     generation: bootstrap.generation,
     sequence: _sequence,
-    phase: _phase,
+    phase: _scanQuarantined ? RuntimePhase.fault : _phase,
     owner: _owner,
     storage: _storage?.state,
     gate: gate.state,
+    scanQuarantined: _scanQuarantined,
     stopReceived: _stop,
     stopApplied: _stopApplied,
     admissionPaused: _paused,
-    error: _error,
+    error: _scanQuarantined
+        ? const RuntimeFault(
+            host: CoordinationFault.releaseUnconfirmed,
+            cleanupUnconfirmed: true,
+          )
+        : _error,
     maintenance: _maintenance,
     maintenanceAction: _maintenanceAction,
     operation: _operation,
@@ -180,6 +195,10 @@ final class WorkerDispatcher {
       gate.state != DeviceGateState.quarantined;
 
   void receive(Object? message) {
+    if (message is BleScanRelease) {
+      _settleScan(message);
+      return;
+    }
     if (message is ReleaseAcknowledged) {
       if (message.generation == bootstrap.generation && _releaseReported) {
         finish();
@@ -313,6 +332,8 @@ final class WorkerDispatcher {
           _emit();
           _reply(id, value: const Accepted());
         }
+      case ReserveBleScan():
+        _reserveScan(id);
       case RefreshDevicePorts():
         if (!_canAdmit) {
           _reply(
@@ -418,7 +439,9 @@ final class WorkerDispatcher {
         }
 
       case BeginDraftDecision():
-        if (!_canAdmit || request.decision.generation <= _lastDecision) {
+        if (_paused ||
+            !_offlineDecisionReady ||
+            request.decision.generation <= _lastDecision) {
           _reply(
             id,
             error: const RuntimeFault(host: CoordinationFault.invalidState),
@@ -434,12 +457,9 @@ final class WorkerDispatcher {
           _reply(id, value: request.decision);
         }
       case EndDraftDecision():
-        if (!_matchesDecision(request.decision) ||
-            _stop ||
-            _closing ||
-            _storage?.state != StorageState.open ||
-            !_offlineGateHealthy ||
-            _phase == RuntimePhase.fault) {
+        // Ending a decision abandons its save authority. The scan lease still
+        // blocks admission until its own release evidence arrives.
+        if (!_matchesDecision(request.decision) || !_offlineDecisionReady) {
           _reply(
             id,
             error: const RuntimeFault(host: CoordinationFault.invalidState),
@@ -557,11 +577,7 @@ final class WorkerDispatcher {
                     request.id == _decisionCreatedDraftId)) &&
             !_decisionSaveUsed &&
             _paused &&
-            !_stop &&
-            !_closing &&
-            _phase == RuntimePhase.ready &&
-            _storage?.state == StorageState.open &&
-            _offlineGateHealthy;
+            _offlineDecisionReady;
         if (request.decision != null && !permitted) {
           _reply(
             id,
@@ -678,24 +694,36 @@ final class WorkerDispatcher {
     _attempt?.canceled = true;
     _adapter?.cancel();
     _check?.cancel();
+    if (_scan case final scan?) {
+      send(
+        BleScanStopRequested(bootstrap.generation, scan.requestId, scan.lease),
+      );
+    }
     // Receipt is distinct from application at the next awaited checkpoint.
     _stopApplied =
         _adapter != null || (_bootstrapSettled && _deviceWork == null);
     _emit();
   }
 
+  bool get _offlineOwnerReady =>
+      _phase == RuntimePhase.ready &&
+      _owner == OwnerFact.held &&
+      _storage?.state == StorageState.open &&
+      !_stop &&
+      !_closing;
+
+  // Recoverable scan quarantine holds the device lease. A document decision
+  // can still freeze admission and authorize one save on the healthy store.
+  bool get _offlineDecisionReady =>
+      _offlineGateHealthy || (_scanQuarantined && _offlineOwnerReady);
+
   bool get _offlineGateHealthy {
-    if (_phase != RuntimePhase.ready ||
-        _owner != OwnerFact.held ||
-        _storage?.state != StorageState.open ||
-        _stop ||
-        _closing) {
-      return false;
-    }
+    if (!_offlineOwnerReady) return false;
     if (gate.state == DeviceGateState.free) return true;
     if (gate.state != DeviceGateState.occupied || _deviceWork == null) {
       return false;
     }
+    if (_scan?.lease == gate.generation) return true;
     final attempt = _attempt;
     if (attempt != null && attempt.lease == gate.generation) {
       return _operation?.attemptId == attempt.id &&
@@ -705,6 +733,55 @@ final class WorkerDispatcher {
         _checkSnapshot?.settled == false &&
         _checkSnapshot?.observerFailure == null &&
         _checkSnapshot?.sessionCleanup != DeviceCleanup.failed;
+  }
+
+  void _reserveScan(int id) {
+    if (!_canAdmit) {
+      _reply(id, error: const RuntimeFault(host: CoordinationFault.stopped));
+      return;
+    }
+    final int lease;
+    try {
+      lease = gate.acquire();
+    } catch (error) {
+      _reply(id, error: error);
+      return;
+    }
+    final scan = _scan = _ScanReservation(id, lease);
+    _deviceWork = scan.released.future;
+    _emit();
+    send(BleScanGranted(bootstrap.generation, id, lease));
+    _reply(id, value: const Accepted());
+  }
+
+  void _settleScan(BleScanRelease release) {
+    final scan = _scan;
+    if (scan == null ||
+        release.generation != bootstrap.generation ||
+        release.requestId != scan.requestId ||
+        release.lease != scan.lease) {
+      return;
+    }
+    if (release.fact == BleScanReleaseFact.unconfirmed) {
+      gate.settle(scan.lease, released: false);
+      // The matching lease projects the scan fault independently of request
+      // errors. Keep the work barrier and control port for late evidence.
+      _emit();
+      return;
+    }
+    if (_scanQuarantined && release.fact == BleScanReleaseFact.unused) {
+      return;
+    }
+    gate.settle(
+      scan.lease,
+      released: true,
+      lateEvidence: release.fact == BleScanReleaseFact.released,
+    );
+    _scan = null;
+    _deviceWork = null;
+    scan.released.complete();
+    if (_stop) _stopApplied = true;
+    _emit();
   }
 
   Future<void> _runCheck(FiniteDeviceCheck check, int lease) async {
@@ -747,11 +824,7 @@ final class WorkerDispatcher {
               _createdProfileIds[value.documentGeneration] == id)) &&
       !_decisionSaveUsed &&
       _paused &&
-      !_stop &&
-      !_closing &&
-      _phase == RuntimePhase.ready &&
-      _storage?.state == StorageState.open &&
-      _offlineGateHealthy;
+      _offlineDecisionReady;
 
   void _observeMaintenance() {
     _trackMaintenance(
@@ -1082,6 +1155,12 @@ final class WorkerDispatcher {
     // Only an explicit main acknowledgement closes the receive port. onExit on
     // another port can therefore never outrun the trusted release report.
   }
+}
+
+final class _ScanReservation {
+  _ScanReservation(this.requestId, this.lease);
+  final int requestId, lease;
+  final released = Completer<void>();
 }
 
 final class _RecordingAttempt {

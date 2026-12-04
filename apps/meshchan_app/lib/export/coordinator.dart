@@ -137,8 +137,12 @@ final class ExportCoordinator extends ChangeNotifier {
       if (s.stopReceived ||
           s.phase == RuntimePhase.closed ||
           s.phase == RuntimePhase.closing ||
-          s.phase == RuntimePhase.fault) {
+          (s.phase == RuntimePhase.fault && !s.scanQuarantined)) {
         stop();
+      } else if (s.scanQuarantined) {
+        // Ordinary admission blocks new exports until the scan releases.
+        // Cancel pre-writer work without stopping future export jobs.
+        cancel();
       }
     });
   }

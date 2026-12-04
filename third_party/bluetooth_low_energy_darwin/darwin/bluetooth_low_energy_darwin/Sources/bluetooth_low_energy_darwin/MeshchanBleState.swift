@@ -1,5 +1,7 @@
 import Foundation
 
+let meshchanBleCandidateLimit = 64
+
 enum MeshchanBleFailure: String, Error {
     case operationFailed, authentication, unavailable, invalidState, aborted, invalidHandle, busy
     case protocolError = "protocol"
@@ -29,6 +31,13 @@ struct MeshchanBlePeer {
     let instance: Int64
     let name: String?
     let rssi: Int?
+
+    init(instance: Int64, name: String?, rssi: Int?) {
+        self.instance = instance
+        self.name = name
+        // CoreBluetooth uses 127 when RSSI is unavailable.
+        self.rssi = rssi == 127 ? nil : rssi
+    }
 }
 
 struct MeshchanBleGattService {
@@ -58,6 +67,8 @@ struct MeshchanBleGattSource: Equatable {
 struct MeshchanBleScanStop {
     let stopped: Bool
     let observerSettled: Bool
+
+    static let released = Self(stopped: true, observerSettled: true)
 }
 
 enum MeshchanBleEvent {
@@ -80,6 +91,7 @@ protocol MeshchanBleRadio: AnyObject {
     func startScan(_ services: [String])
     func stopScan()
     func settleScanObserver()
+    func discardPeers()
     func disableCallbacks()
     func arm(_ source: MeshchanBleSource) -> Bool
     func connect(_ source: MeshchanBleSource)
@@ -211,8 +223,25 @@ final class MeshchanBleState {
     }
 
     func scanStop(_ generation: Int64) -> Result<MeshchanBleScanStop, MeshchanBleFailure> {
-        guard let scan, scan.generation == generation else { return .failure(.invalidHandle) }
-        return .success(stop(scan))
+        if let scan, scan.generation == generation { return .success(stop(scan)) }
+        // A missing start acknowledgment cannot prove the method was never
+        // delivered. While idle, explicitly fence this generation so a late
+        // start cannot acquire a radio after the stop reply.
+        guard generation >= lastScan, attempt == nil,
+              scan == nil || scan?.phase == .stopped, radio?.isScanning != true
+        else { return .failure(.invalidHandle) }
+        if generation > lastScan {
+            // The newer generation retires the old mapping even if its start
+            // never arrived. Keep the stopped scan to rotate its radio on the
+            // next start and fence callbacks from the old source.
+            if let prior = scan {
+                prior.candidates.removeAll()
+                prior.radio.discardPeers()
+            }
+            lastScan = generation
+            emit(.scanStopped(generation, .released))
+        }
+        return .success(.released)
     }
 
     func adapterChanged(_ sender: MeshchanBleRadio) {
@@ -227,6 +256,7 @@ final class MeshchanBleState {
                 }
             } else if !available(sender) {
                 scan.candidates.removeAll()
+                sender.discardPeers()
                 _ = stop(scan)
             } else if scan.phase == .stopping {
                 scanStateChanged(sender)
@@ -240,12 +270,14 @@ final class MeshchanBleState {
         }
     }
 
-    func discovered(_ sender: MeshchanBleRadio, peer: MeshchanBlePeer) {
+    func discovered(_ sender: MeshchanBleRadio, peer: () -> MeshchanBlePeer?) {
         guard let scan, scan.radio === sender else { return }
         scanStateChanged(sender)
-        guard scan.phase == .running else { return }
-        scan.candidates.insert(peer.instance)
-        emit(.discovery(scan.generation, peer))
+        guard scan.phase == .running, let candidate = peer(),
+              scan.candidates.contains(candidate.instance) || scan.candidates.count < meshchanBleCandidateLimit
+        else { return }
+        scan.candidates.insert(candidate.instance)
+        emit(.discovery(scan.generation, candidate))
     }
 
     func scanStateChanged(_ sender: MeshchanBleRadio, observedScanning: Bool = false) {
@@ -278,7 +310,8 @@ final class MeshchanBleState {
                           peripheral: Int64) -> Result<Void, MeshchanBleFailure> {
         guard generation > lastAttempt else { return .failure(.invalidHandle) }
         guard attempt == nil else { return .failure(.busy) }
-        guard let scan, scan.generation == scanGeneration, scan.phase == .stopped,
+        guard scanGeneration == lastScan,
+              let scan, scan.generation == scanGeneration, scan.phase == .stopped,
               scan.candidates.contains(peripheral) else { return .failure(.invalidHandle) }
         guard available(scan.radio) else { return .failure(.unavailable) }
         let source = MeshchanBleSource(generation: generation, peripheral: peripheral)
@@ -560,7 +593,7 @@ final class MeshchanBleState {
     }
 
     private func stop(_ scan: Scan, startFailure: MeshchanBleFailure = .aborted) -> MeshchanBleScanStop {
-        if scan.phase == .stopped { return MeshchanBleScanStop(stopped: true, observerSettled: true) }
+        if scan.phase == .stopped { return .released }
         if scan.phase != .stopping {
             scan.phase = .stopping
             if scan.startIssued {

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import 'app.dart';
 import 'ble/ble_backend.dart';
+import 'ble/ble_discovery.dart';
 import 'ble/darwin_ble_backend.dart';
 import 'desktop/commands.dart';
 import 'desktop/host_dispatch.dart';
@@ -111,8 +112,8 @@ void main(List<String> arguments) {
       );
       return;
     }
-    // The App root owns this backend. Construction installs only the channel
-    // handler. Future explicit scan admission will call activate().
+    // Installation and the runtime observer are passive. Root scan admission
+    // is the first path that may acquire Bluetooth resources.
     final bleBackend = DarwinBleBackend();
     Future<void>? lastBleReceipt;
     StreamSubscription<RuntimeSnapshot>? bleVerification;
@@ -131,6 +132,7 @@ void main(List<String> arguments) {
         ? Completer<void>()
         : null;
     final runtime = RuntimeController(
+      bleDiscovery: BleDiscoveryOwner(bleBackend),
       prepareForResources: bootstrap.prepare,
       resolveDirectory: () async {
         if (directoryGate != null) await directoryGate.future;
@@ -155,12 +157,43 @@ void main(List<String> arguments) {
         }
       });
     }
+    var reportedShutdown = false;
     final quitCoordinator = DraftQuitCoordinator(
       runtime,
       afterShutdownIntent: () {
         bootstrap.stop();
         if (directoryGate != null && !directoryGate.isCompleted) {
           directoryGate.complete();
+        }
+      },
+      afterRelease: (result, quitPhase) async {
+        if (reportedShutdown) return;
+        if (config.verifyPassiveBle) {
+          await bleVerification?.cancel();
+          recordBleFacts('beforeQuit');
+          await lastBleReceipt;
+        }
+        await bleBackend.detach();
+        reportedShutdown = true;
+        try {
+          stdout.writeln(
+            jsonEncode({
+              'runtime': 'meshchan.shutdown.1d3',
+              'quitPhase': quitPhase.name,
+              'resourcesReleased': result.resourcesReleased,
+              'workerExited': result.workerExited,
+              'workerWasSpawned': result.workerWasSpawned,
+              'owner': runtime.snapshot.owner.name,
+              'error': runtime.snapshot.error?.code,
+              'maintenanceFailureCount':
+                  runtime.snapshot.maintenance?.failureCount,
+              'pendingRequests': runtime.pendingCount,
+              'receivePorts': runtime.openPortCount,
+            }),
+          );
+          await stdout.flush();
+        } catch (_) {
+          // Logging cannot change the already confirmed resource conclusion.
         }
       },
     );
@@ -177,44 +210,8 @@ void main(List<String> arguments) {
       );
     });
     // Flush an AppKit quit received before Dart's handler was installed.
-    var reportedShutdown = false;
     _installQuit(
-      () async {
-        final quitPhase = runtime.snapshot.phase;
-        final canExit = await quitCoordinator.requestQuit();
-        if (!canExit) return false;
-        final result = await runtime.shutdown();
-        if (!reportedShutdown) {
-          reportedShutdown = true;
-          if (config.verifyPassiveBle) {
-            await bleVerification?.cancel();
-            recordBleFacts('beforeQuit');
-            await lastBleReceipt;
-          }
-          try {
-            stdout.writeln(
-              jsonEncode({
-                'runtime': 'meshchan.shutdown.1d3',
-                'quitPhase': quitPhase.name,
-                'resourcesReleased': result.resourcesReleased,
-                'workerExited': result.workerExited,
-                'workerWasSpawned': result.workerWasSpawned,
-                'owner': runtime.snapshot.owner.name,
-                'error': runtime.snapshot.error?.code,
-                'maintenanceFailureCount':
-                    runtime.snapshot.maintenance?.failureCount,
-                'pendingRequests': runtime.pendingCount,
-                'receivePorts': runtime.openPortCount,
-              }),
-            );
-            await stdout.flush();
-          } catch (_) {
-            // Logging cannot change the already confirmed resource conclusion.
-          }
-        }
-        if (result.canExit) await bleBackend.detach();
-        return result.canExit;
-      },
+      quitCoordinator.requestQuit,
       onFailure: runtime.reportHostFailure,
       commands: desktopCommands,
     );

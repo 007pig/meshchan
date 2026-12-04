@@ -16,6 +16,7 @@ final class DraftQuitCoordinator {
   DraftQuitCoordinator(
     this.runtime, {
     this.afterShutdownIntent,
+    this.afterRelease,
     ExportCoordinator? output,
   }) : editor = DraftEditor(runtime),
        preview = ParameterPreview(runtime),
@@ -62,9 +63,11 @@ final class DraftQuitCoordinator {
   }
 
   final void Function()? afterShutdownIntent;
+  final Future<void> Function(ShutdownOutcome, RuntimePhase)? afterRelease;
   LeavePrompt? prompt;
   Future<bool>? _attempt;
   bool _closing = false;
+  RuntimePhase? _quitPhase;
 
   Future<bool> requestQuit() {
     if (_attempt case final attempt?) return attempt;
@@ -78,9 +81,9 @@ final class DraftQuitCoordinator {
   Future<bool> _quit() async {
     if (_closing) {
       final result = await runtime.shutdown();
-      await output.drain();
-      return result.canExit && output.settled;
+      return _verifyExit(result);
     }
+    final quitPhase = runtime.snapshot.phase;
     if (history.confirming ||
         profiles.deciding ||
         profiles.deleting ||
@@ -109,7 +112,9 @@ final class DraftQuitCoordinator {
     var allowed = false;
     try {
       // Early startup has no document/context to wait for and owns no edits.
-      if (runtime.snapshot.phase == RuntimePhase.ready) {
+      final state = runtime.snapshot;
+      if (state.phase == RuntimePhase.ready ||
+          (state.scanQuarantined && !state.stopReceived)) {
         decision = auxiliaryActive
             ? await runtime.beginDraftDecision(
                 profiles.session,
@@ -136,12 +141,11 @@ final class DraftQuitCoordinator {
         }
       }
       _closing = true;
+      _quitPhase = quitPhase;
       output.stop();
       final closing = runtime.shutdown(); // Save irreversible intent first.
       afterShutdownIntent?.call();
-      final result = await closing;
-      await output.drain();
-      allowed = result.canExit && output.settled;
+      allowed = await _verifyExit(await closing);
       return allowed;
     } catch (_) {
       return false;
@@ -163,6 +167,17 @@ final class DraftQuitCoordinator {
           !runtime.snapshot.admissionPaused) {
         unawaited(editor.refresh());
       }
+    }
+  }
+
+  Future<bool> _verifyExit(ShutdownOutcome result) async {
+    try {
+      await output.drain();
+      if (!result.canExit || !output.settled) return false;
+      await afterRelease?.call(result, _quitPhase!);
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 }

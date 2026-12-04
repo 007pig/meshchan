@@ -2,12 +2,18 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show ConnectionTarget, SerialPortDescription, TcpTarget, UsbSerialTarget;
+    show
+        BleTarget,
+        ConnectionTarget,
+        SerialPortDescription,
+        TcpTarget,
+        UsbSerialTarget;
 
+import '../ble/ble_discovery.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 
-enum DeviceConnectionMode { usb, tcp }
+enum DeviceConnectionMode { usb, tcp, ble }
 
 /// Application-session selection and raw inputs. Widgets own no check lifetime.
 final class DeviceModel extends ChangeNotifier {
@@ -16,6 +22,7 @@ final class DeviceModel extends ChangeNotifier {
       c.addListener(_changed);
     }
     _states = runtime.changes.listen((_) => _notify());
+    _bleStates = _controller?.bleChanges?.listen((_) => _notify());
   }
   final AppRuntime runtime;
   bool _disposed = false;
@@ -36,9 +43,11 @@ final class DeviceModel extends ChangeNotifier {
     port,
   ];
   late final StreamSubscription<RuntimeSnapshot> _states;
+  late final StreamSubscription<BleDiscoverySnapshot>? _bleStates;
   List<SerialPortDescription> ports = const [];
   String? selected;
-  DeviceConnectionMode mode = DeviceConnectionMode.usb;
+  DeviceConnectionMode _mode = DeviceConnectionMode.usb;
+  DeviceConnectionMode get mode => _mode;
   DeviceFailure? refreshFailure;
   RuntimeFault? actionFailure;
   bool refreshing = false, listed = false, stale = false, starting = false;
@@ -46,6 +55,13 @@ final class DeviceModel extends ChangeNotifier {
   DeviceCheckHandle? handle;
   int? cancelRequested;
   RuntimeSnapshot get snapshot => runtime.snapshot;
+  RuntimeController? get _controller => switch (runtime) {
+    RuntimeController controller => controller,
+    _ => null,
+  };
+  BleDiscoverySnapshot? get bleSnapshot => _controller?.bleSnapshot;
+  BleTarget? get bleTarget =>
+      mode == DeviceConnectionMode.ble ? _controller?.bleTarget : null;
   bool get composing => inputs.any(
     (c) => c.value.composing.isValid && !c.value.composing.isCollapsed,
   );
@@ -54,6 +70,7 @@ final class DeviceModel extends ChangeNotifier {
   bool get usbReady => listed && available && !stale;
   ConnectionTarget? get selectedTarget {
     if (mode == DeviceConnectionMode.tcp) return tcpInput.target;
+    if (mode == DeviceConnectionMode.ble) return null;
     if (!usbReady) return null;
     try {
       return UsbSerialTarget(portPath: selected!);
@@ -81,8 +98,7 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   bool get canAccess =>
-      snapshot.phase == RuntimePhase.ready &&
-      !snapshot.admissionPaused &&
+      (_controller?.deviceMutationOpen ?? runtime.ordinaryAdmissionOpen) &&
       snapshot.gate == DeviceGateState.free &&
       !refreshing &&
       !starting;
@@ -108,16 +124,55 @@ final class DeviceModel extends ChangeNotifier {
   void _changed() => _notify();
   bool allowAction() => !composing;
   void selectMode(DeviceConnectionMode value) {
-    if (!allowAction() || value == mode) return;
-    mode = value;
+    if (!canAccess || !allowAction() || value == mode) return;
+    if (value == DeviceConnectionMode.ble &&
+        _controller?.supportsBleDiscovery != true) {
+      return;
+    }
+    if (mode == DeviceConnectionMode.ble) _controller?.clearBleSelection();
+    _mode = value;
     _notify();
   }
 
   void select(String path) {
-    if (!allowAction() || !ports.any((p) => p.path == path)) return;
+    if (!canAccess || !allowAction() || !ports.any((p) => p.path == path)) {
+      return;
+    }
     selected = path;
     _notify();
   }
+
+  Future<void> scanBle() async {
+    final controller = _controller;
+    if (mode != DeviceConnectionMode.ble ||
+        controller == null ||
+        !canAccess ||
+        !allowAction()) {
+      return;
+    }
+    actionFailure = null;
+    try {
+      await controller.startBleScan();
+    } catch (error) {
+      actionFailure = RuntimeFault.from(error);
+    }
+    _notify();
+  }
+
+  void stopBleScan() {
+    if (mode == DeviceConnectionMode.ble) _controller?.stopBleScan();
+  }
+
+  BleTarget? selectBle(BleCandidateId candidate) =>
+      mode == DeviceConnectionMode.ble && canAccess && allowAction()
+      ? _controller?.selectBle(candidate)
+      : null;
+
+  bool clearBleSelection() =>
+      mode == DeviceConnectionMode.ble &&
+      canAccess &&
+      allowAction() &&
+      (_controller?.clearBleSelection() ?? false);
 
   Future<void> refresh() async {
     if (!canAccess || !allowAction()) return;
@@ -191,6 +246,7 @@ final class DeviceModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     unawaited(_states.cancel());
+    unawaited(_bleStates?.cancel());
     for (final c in inputs) {
       c.dispose();
     }

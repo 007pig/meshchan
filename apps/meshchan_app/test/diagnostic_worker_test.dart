@@ -186,6 +186,7 @@ void main() {
       final starting = diagnostics.startDiagnostic();
       final handle = diagnostics.handle!;
       device.select(diagnosticFixtureCheckPath);
+      expect(device.selected, diagnosticPath);
       await starting;
       expect(diagnostics.actionFailure, isNull);
       await deviceState(
@@ -221,9 +222,11 @@ void main() {
         expect(result.applicationRttUs, isNotNull);
       }
       await runtime.cancelRecordedDiagnostic(handle); // Settled idempotence.
+      device.select(diagnosticFixtureCheckPath);
       final checking = device.check();
       final checkId = device.handle!.id;
       device.select(diagnosticPath);
+      expect(device.selected, diagnosticFixtureCheckPath);
       await checking;
       expect(device.actionFailure, isNull);
       await deviceState(

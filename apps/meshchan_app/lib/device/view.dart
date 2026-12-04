@@ -20,6 +20,21 @@ class DeviceView extends StatelessWidget {
       final unknown = model.snapshot.phase == RuntimePhase.fault;
       final released = !unknown && (attempt == null || attempt.released);
       final tcp = model.mode == DeviceConnectionMode.tcp;
+      final connection = GuardedChoice<DeviceConnectionMode>(
+        label: switch (model.mode) {
+          DeviceConnectionMode.usb => 'Connection: USB',
+          DeviceConnectionMode.tcp => 'Connection: TCP',
+          DeviceConnectionMode.ble => 'Connection: BLE',
+        },
+        choices: const [
+          (value: DeviceConnectionMode.usb, label: 'USB'),
+          (value: DeviceConnectionMode.tcp, label: 'TCP'),
+        ],
+        allowOpen: model.allowAction,
+        enabled: model.canAccess,
+        onSelected: model.selectMode,
+      );
+      if (model.mode == DeviceConnectionMode.ble) return connection;
       final input = tcp ? model.tcpInput : null;
       return SingleChildScrollView(
         child: Column(
@@ -37,15 +52,7 @@ class DeviceView extends StatelessWidget {
                   ? 'Not connected'
                   : 'Check ${attempt!.id}: ${attempt.state.name}',
             ),
-            GuardedChoice<DeviceConnectionMode>(
-              label: tcp ? 'Connection: TCP' : 'Connection: USB',
-              choices: const [
-                (value: DeviceConnectionMode.usb, label: 'USB'),
-                (value: DeviceConnectionMode.tcp, label: 'TCP'),
-              ],
-              allowOpen: model.allowAction,
-              onSelected: model.selectMode,
-            ),
+            connection,
             const Text(
               'Check briefly connects to the selected target, initializes it, and closes the connection. No wireless test is performed.',
             ),
@@ -86,7 +93,7 @@ class DeviceView extends StatelessWidget {
                     ],
                     allowOpen: model.allowAction,
                     onSelected: model.select,
-                    enabled: model.ports.isNotEmpty && !model.refreshing,
+                    enabled: model.ports.isNotEmpty && model.canAccess,
                   ),
                 ],
               ),

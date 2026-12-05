@@ -115,6 +115,146 @@ void main() {
     expect(runtime.pendingCount, 0);
     expect((await runtime.shutdown()).canExit, true);
   });
+  for (final (target, snapshotBeforeFault) in [
+    (UsbSerialTarget(portPath: ' explicit fixture '), true),
+    (TcpTarget(host: 'fixture.invalid', port: 5000), false),
+  ]) {
+    test(
+      'dispatched ${target.kind.name} Start keeps its matching result when ACK is unknown',
+      () async {
+        final observer = ReceivePort();
+        final events = StreamIterator<Object?>(observer);
+        final runtime = RuntimeController(
+          resolveDirectory: () async => '/unused-admission-fixture',
+          entry: _delayedAdmission(observer.sendPort),
+        );
+        addTearDown(() async {
+          expect((await runtime.shutdown()).canExit, isTrue);
+          await events.cancel();
+          observer.close();
+        });
+        await runtime.start();
+        expect(await events.moveNext(), isTrue);
+        final control = events.current as SendPort;
+
+        final rejected = runtime.startRecordedDiagnostic(
+          target,
+          diagnosticRequest(),
+        );
+        expect(await events.moveNext(), isTrue);
+        expect((events.current as StartRecordedDiagnostic).id, rejected.id);
+        const busy = RuntimeFault(host: CoordinationFault.deviceBusy);
+        control.send(busy);
+        await expectLater(
+          rejected.accepted,
+          throwsA(isA<RuntimeFault>().having((f) => f.host, 'host', busy.host)),
+        );
+        expect(runtime.snapshot.operation, isNull);
+
+        final start = runtime.startRecordedDiagnostic(
+          target,
+          diagnosticRequest(),
+        );
+        expect(await events.moveNext(), isTrue);
+        expect((events.current as StartRecordedDiagnostic).id, start.id);
+        final matching = OperationSnapshot(
+          generation: 1,
+          attemptId: start.id,
+          runId: 'wired-diagnostic-run',
+          done: true,
+        );
+        Future<void> publishMatchingResult() async {
+          control.send(matching);
+          await deviceState(runtime, (s) => s.operation?.attemptId == start.id);
+        }
+
+        if (snapshotBeforeFault) await publishMatchingResult();
+        // Host observation failures arrive independently of worker snapshots.
+        await Future<void>.microtask(runtime.reportHostFailure);
+        await expectLater(
+          start.accepted,
+          throwsA(
+            isA<RuntimeFault>()
+                .having((f) => f.host, 'host', CoordinationFault.requestUnknown)
+                .having(
+                  (f) => f.cleanupUnconfirmed,
+                  'cleanup unconfirmed',
+                  isTrue,
+                ),
+          ),
+        );
+        if (!snapshotBeforeFault) await publishMatchingResult();
+        expect(
+          runtime.snapshot.error?.host,
+          CoordinationFault.observationFailed,
+        );
+        expect(runtime.snapshot.phase, RuntimePhase.fault);
+        expect(runtime.snapshot.operation?.runId, matching.runId);
+        expect(runtime.pendingCount, 0);
+      },
+    );
+  }
+  for (final hostFault in [false, true]) {
+    test(hostFault ? 'a terminal host fault disables diagnostic Cancel' : 'an unfinished diagnostic can still be canceled after a worker observation fault', () async {
+      final observer = ReceivePort();
+      final events = StreamIterator<Object?>(observer);
+      final runtime = RuntimeController(
+        resolveDirectory: () async => '/unused-admission-fixture',
+        entry: _delayedAdmission(observer.sendPort),
+      );
+      final device = DeviceModel(runtime);
+      final diagnostics = DiagnosticsModel(runtime, device);
+      addTearDown(() async {
+        diagnostics.dispose();
+        device.dispose();
+        expect((await runtime.shutdown()).canExit, isTrue);
+        await events.cancel();
+        observer.close();
+      });
+      await runtime.start();
+      expect(await events.moveNext(), isTrue);
+      final control = events.current as SendPort;
+      device.selectMode(DeviceConnectionMode.tcp);
+      device.host.text = 'fixture.invalid';
+      device.port.text = '5000';
+      final start = diagnostics.startDiagnostic();
+      expect(await events.moveNext(), isTrue);
+      final attemptId = (events.current as StartRecordedDiagnostic).id;
+      control.send(true);
+      await start;
+      control.send(
+        OperationSnapshot(
+          generation: 1,
+          attemptId: attemptId,
+          done: false,
+          observationFailure: !hostFault,
+        ),
+      );
+      await deviceState(runtime, (s) => s.operation?.attemptId == attemptId);
+      if (hostFault) {
+        await Future<void>.microtask(runtime.reportHostFailure);
+      }
+      expect(runtime.snapshot.phase, RuntimePhase.fault);
+      expect(runtime.snapshot.error?.host, CoordinationFault.observationFailed);
+      expect(diagnostics.canStart, isFalse);
+      expect(diagnostics.canCancel, !hostFault);
+
+      await diagnostics.cancelDiagnostic();
+      if (hostFault) {
+        expect(diagnostics.cancelRequested, isNull);
+      } else {
+        expect(
+          await events.moveNext().timeout(const Duration(seconds: 5)),
+          isTrue,
+        );
+        final cancel = events.current as CancelRecordedDiagnostic;
+        expect(cancel.generation, runtime.snapshot.generation);
+        expect(cancel.id, attemptId);
+        expect(diagnostics.cancelFailure, isNull);
+        expect(diagnostics.canCancel, isFalse);
+      }
+    });
+  }
   test('UI sends exact Check, Ping and Responder worker targets', () async {
     const diagnosticPath = ' explicit\tfixture ';
     final dir = Directory.systemTemp.createTempSync(
@@ -291,10 +431,16 @@ void main() {
 void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
   final commands = ReceivePort();
   final held = <RequestEnvelope>[];
-  void releaseStarts() {
+  var sequence = 1;
+  void releaseStarts({RuntimeFault? rejection}) {
     for (final message in held) {
       b.events.send(
-        RequestReply(b.generation, message.id, value: const Accepted()),
+        RequestReply(
+          b.generation,
+          message.id,
+          value: rejection == null ? const Accepted() : null,
+          error: rejection,
+        ),
       );
     }
     held.clear();
@@ -307,7 +453,7 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
       b.generation,
       RuntimeSnapshot(
         generation: b.generation,
-        sequence: 1,
+        sequence: sequence,
         phase: RuntimePhase.ready,
       ),
     ),
@@ -317,6 +463,28 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
       commands.close();
     } else if (message == true) {
       releaseStarts();
+    } else if (message is RuntimeFault) {
+      releaseStarts(rejection: message);
+    } else if (message is OperationSnapshot) {
+      b.events.send(
+        SnapshotEvent(
+          b.generation,
+          RuntimeSnapshot(
+            generation: b.generation,
+            sequence: ++sequence,
+            phase: message.observationFailure
+                ? RuntimePhase.fault
+                : RuntimePhase.ready,
+            error: message.observationFailure
+                ? const RuntimeFault(
+                    host: CoordinationFault.observationFailed,
+                    cleanupUnconfirmed: true,
+                  )
+                : null,
+            operation: message,
+          ),
+        ),
+      );
     } else if (message is RequestEnvelope) {
       if (message.request case final StartRecordedDiagnostic start) {
         held.add(message);
@@ -329,13 +497,16 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
             message.id,
             RuntimeSnapshot(
               generation: b.generation,
-              sequence: 2,
+              sequence: ++sequence,
               phase: RuntimePhase.closed,
             ),
             true,
           ),
         );
       } else {
+        if (message.request is CancelRecordedDiagnostic) {
+          observer.send(message.request);
+        }
         b.events.send(
           RequestReply(b.generation, message.id, value: const Accepted()),
         );

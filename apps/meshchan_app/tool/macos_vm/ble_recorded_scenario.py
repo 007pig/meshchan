@@ -10,6 +10,20 @@ from host import MODES, Product
 from scenario import Scenario
 
 
+def passive_start_accessibility(rows):
+    states = [
+        row.get('enabled')
+        for row in rows
+        if row.get('role') == 'AXButton'
+        and 'Start and record' in (row.get('description'), row.get('title'), row.get('value'))
+    ]
+    if any(state is True for state in states):
+        return 'enabled'
+    if any(state is False for state in states):
+        return 'disabled'
+    return 'unverified'
+
+
 class RecordedBleScenario(Scenario):
     def find(self, name, value, *, scroll=None):
         for _ in range(24):
@@ -31,11 +45,18 @@ class RecordedBleScenario(Scenario):
         self.choose_ble()
         self.act('nav', 'Diagnostics')
         rows = self.find('ble-unselected', 'Scan for and select a BLE Companion on Device.')
-        if any(row.get('enabled') is True
-               and 'Start and record' in (row['description'], row['title'])
-               for row in rows):
-            raise ValueError('Start was enabled without a BLE selection')
+        start_state = passive_start_accessibility(rows)
         self.capture('ble-unselected')
+        (self.out / 'passive-start-state.json').write_text(
+            json.dumps({
+                'accessibilityState': start_state,
+                'screenshot': 'ble-unselected.png',
+            }, indent=2) + '\n'
+        )
+        if start_state == 'enabled':
+            raise ValueError('Start was enabled without a BLE selection')
+        if start_state == 'unverified':
+            print('Start availability is unverified by accessibility. Review ble-unselected.png.')
         self.act('click', 'History')
         self.find('empty-history', 'Rows on this page: 0', scroll=-5)
         self.capture('empty-history')

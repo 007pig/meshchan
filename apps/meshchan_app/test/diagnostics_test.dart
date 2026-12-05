@@ -544,7 +544,35 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
-  testWidgets('TCP diagnostic shows its kind and attempt without an address', (
+  testWidgets('BLE admission timeout does not imply Commit was unsent', (
+    tester,
+  ) async {
+    d.selectMode(DeviceConnectionMode.ble);
+    m.actionFailure = const RuntimeFault(
+      host: CoordinationFault.bleAdmissionTimeout,
+    );
+    final profiles = ProfilesEditor(r, invalidatePreview: m.storageChanged);
+    addTearDown(profiles.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DiagnosticsView(
+            model: m,
+            profiles: profiles,
+            chooseDevice: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(
+      find.text('BLE Start timed out before the diagnostic was admitted.'),
+      findsOneWidget,
+    );
+    final start = find.widgetWithText(FilledButton, 'Start and record');
+    expect(tester.widget<FilledButton>(start).onPressed, isNull);
+  });
+  testWidgets('TCP result stays visible with an unknown Start acknowledgment', (
     tester,
   ) async {
     selectTarget(tcpA);
@@ -556,7 +584,9 @@ void main() {
         phase: RuntimePhase.ready,
         operation: OperationSnapshot(generation: 1, attemptId: 1, done: true),
       );
-      r.accepted.complete();
+      r.accepted.completeError(
+        const RuntimeFault(host: CoordinationFault.requestUnknown),
+      );
       await first;
     });
     final profiles = ProfilesEditor(r, invalidatePreview: () {});
@@ -571,6 +601,7 @@ void main() {
         ),
       ),
     );
+    expect(find.text('The Start acknowledgment is unknown.'), findsOneWidget);
     expect(find.text('Selected connection: TCP'), findsOneWidget);
     expect(find.text('Captured connection for attempt 1: TCP'), findsOneWidget);
     expect(find.textContaining(tcpA.host), findsNothing);

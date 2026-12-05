@@ -682,8 +682,13 @@ void main() {
         expect(events.whereType<RequestReply>().last.error, null);
       }
       // Scoped cancel ACK never waits for the still-pending fake logical signal.
+      if (mode == 'observerFailure') {
+        expect(dispatcher.snapshot.phase, RuntimePhase.fault);
+        expect(dispatcher.snapshot.operation!.done, isFalse);
+      }
       send(const CancelRecordedDiagnostic(1, 7));
       expect(events.whereType<RequestReply>().last.value, isA<Accepted>());
+      expect(op.cancels, 1);
       op.result.complete(
         finishedResult(
           cleanup: healthy ? CleanupState.succeeded : CleanupState.failed,

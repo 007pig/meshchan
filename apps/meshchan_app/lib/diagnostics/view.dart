@@ -302,7 +302,7 @@ String _startFailure(RuntimeFault failure, {required bool ble}) =>
       CoordinationFault.bleSelectionUnavailable =>
         'The BLE selection expired. Select a Companion again on Device.',
       CoordinationFault.bleAdmissionTimeout =>
-        'BLE Start preparation expired before Commit.',
+        'BLE Start timed out before the diagnostic was admitted.',
       CoordinationFault.bleAdmissionInterrupted =>
         'BLE Start preparation was interrupted before Commit.',
       CoordinationFault.startCanceled =>
@@ -313,7 +313,7 @@ String _startFailure(RuntimeFault failure, {required bool ble}) =>
         'The Start acknowledgment is unknown.',
       _ when failure.core == CoreErrorCode.invalidInput =>
         'Check the syntax of the diagnostic inputs (invalid_input).',
-      _ => 'Diagnostic could not start (${failure.code}).',
+      _ => 'Start request failed (${failure.code}).',
     };
 
 /// The header and accessibility actions reach this public controller before

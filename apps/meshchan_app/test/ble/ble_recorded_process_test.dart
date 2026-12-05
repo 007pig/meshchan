@@ -10,6 +10,7 @@ import 'package:meshchan_app/diagnostics/model.dart';
 import 'package:meshchan_app/diagnostics/outcomes.dart';
 import 'package:meshchan_app/export/coordinator.dart';
 import 'package:meshchan_app/history/model.dart';
+import 'package:meshchan_app/profiles/parameter_form.dart';
 import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
@@ -44,7 +45,9 @@ void main() {
       final fixture = await _Fixture.open('round-trips', [
         RecordedPeerMode.check,
         RecordedPeerMode.ping,
+        RecordedPeerMode.ping,
         RecordedPeerMode.respond,
+        RecordedPeerMode.ping,
       ]);
       await fixture.device.check();
       await fixture.state(
@@ -95,23 +98,41 @@ void main() {
       expect(released.runId, pingId);
       await fixture.readExact(released, DiagnosticOperation.ping);
       fixture.backend.holdDisconnect = false;
+      final continuationPing = await fixture.start(DiagnosticOperation.ping);
+      final continuation = await fixture.settled(continuationPing);
+      await fixture.readExact(continuation, DiagnosticOperation.ping);
+      final continuationId = continuation.runId!;
       final responder = await fixture.start(DiagnosticOperation.respond);
       expect(responder, isNot(ping));
       final responded = await fixture.settled(responder);
       final respondId = responded.runId!;
       expect(respondId, isNot(pingId));
       await fixture.readExact(responded, DiagnosticOperation.respond);
-      final nativeRespond = fixture.backend.attempts[2];
-      expect(nativeRespond.registeredRunsAtCreate, 2);
+      final nativeRespond = fixture.backend.attempts.last;
+      expect(nativeRespond.registeredRunsAtCreate, 3);
       expect(nativeRespond.connecting.isCompleted, isTrue);
       expect(nativeRespond.generation, isNot(nativePing.generation));
       expect(fixture.peer.attempts.last.receivedPong, 1);
       expect(fixture.peer.attempts.last.reads, greaterThanOrEqualTo(2));
 
-      final expected = {pingId: 'ping', respondId: 'respond'};
+      // After the newest Ping, the Responder tests the filter and the two
+      // older Pings test the page-size limit.
+      final latestPing = await fixture.start(DiagnosticOperation.ping);
+      final latestPingResult = await fixture.settled(latestPing);
+      await fixture.readExact(latestPingResult, DiagnosticOperation.ping);
+      final latestPingId = latestPingResult.runId!;
+      final expected = {
+        pingId: 'ping',
+        continuationId: 'ping',
+        respondId: 'respond',
+        latestPingId: 'ping',
+      };
+      fixture.history.size = expected.length;
       await fixture.history.apply();
       expect(fixture.history.page!.items.map((run) => run.runId.value), [
+        latestPingId,
         respondId,
+        continuationId,
         pingId,
       ]);
       expect(fixture.history.canExport, isTrue);
@@ -120,7 +141,7 @@ void main() {
       await fixture.export.start(captured);
       final job = fixture.export.job!;
       expect(job.selection, same(captured));
-      expect(job.count, 2);
+      expect(job.count, expected.length);
       expect(job.more, isFalse);
       expect(
         job.published && job.cleanupComplete && job.failure == null,
@@ -145,26 +166,27 @@ void main() {
       );
 
       fixture.history
-        ..recordState = DiagnosticRecordState.settled
+        ..operation = DiagnosticOperation.ping
         ..size = 1;
       await fixture.history.apply();
-      expect(fixture.history.page?.items.single.runId.value, respondId);
+      expect(fixture.history.page?.items.single.runId.value, latestPingId);
       final nextCursor = fixture.history.page!.nextCursor!;
       await fixture.history.next();
+      expect(fixture.history.page?.nextCursor?.runId.value, continuationId);
       final bounded = fixture.history.selection!;
       expect(bounded.after, nextCursor);
-      expect(bounded.filter?.recordState, DiagnosticRecordState.settled);
+      expect(bounded.filter?.operation, DiagnosticOperation.ping);
       expect(bounded.size, 1);
       fixture.platform.target =
           '${fixture.directory.path}/bounded-summary.json';
       await fixture.export.start(bounded);
       expect(fixture.export.job?.published, isTrue);
       expect(fixture.export.job?.count, 1);
-      expect(fixture.export.job?.more, isFalse);
+      expect(fixture.export.job?.more, isTrue);
       final boundedJson = File(fixture.platform.target).readAsStringSync();
       expect(boundedJson, fixture.platform.stagedJson);
       checkExport(jsonDecode(boundedJson) as Map<String, dynamic>, {
-        pingId: 'ping',
+        continuationId: 'ping',
       });
       fixture.checkPrivate(boundedJson, extra: fixture.profileIds.values);
 
@@ -179,9 +201,57 @@ void main() {
       fixture.receipts['exportPublished'] = true;
       fixture.receipts['exactExportByteCount'] = utf8.encode(exported).length;
       fixture.receipts['exclusivePublish'] = true;
-      fixture.receipts['boundedExportRun'] = pingId;
+      fixture.receipts['boundedExportRun'] = continuationId;
+      fixture.receipts['boundedExcludedRun'] = respondId;
+      fixture.receipts['boundedNextRun'] = pingId;
       await fixture.finish();
       fixture.checkPersistedProjection();
+    },
+  );
+
+  test(
+    'BLE Responder suppresses a duplicate with a reply still available',
+    () async {
+      final fixture = await _Fixture.open('responder-duplicate', [
+        RecordedPeerMode.respond,
+      ]);
+      await fixture.configure(DiagnosticOperation.respond);
+      final form = fixture.diagnostics.form;
+      form.explicit.addAll([
+        ParameterField.maxResponses,
+        ParameterField.maxEntries,
+      ]);
+      form.inputs[ParameterField.maxResponses]!.text = '2';
+      form.inputs[ParameterField.maxEntries]!.text = '3';
+      await fixture.diagnostics.startDiagnostic();
+      expect(fixture.diagnostics.actionFailure, isNull);
+      final attempt = await fixture.settled(fixture.diagnostics.handle!.id);
+      final summary = attempt.summary! as RespondSummary;
+      expect(summary.reason, LogicalReason.completed);
+      expect(summary.listenStopReason, ListenStopReason.entryLimit);
+      expect(summary.processedEntries, 3);
+      expect(summary.duplicates, 1);
+      expect(summary.responseAttempts, 1);
+      expect(summary.localResponsesConfirmed, 1);
+      final peer = fixture.peer.attempts.single;
+      expect(peer.receivedPong, 1);
+
+      await fixture.history.select(attempt.runId!);
+      expect(fixture.history.detailError, isNull);
+      final run = fixture.history.detail!;
+      final configuration = run.configuration as RespondConfiguration;
+      expect(configuration.maxResponses, 2);
+      expect((run.result! as RespondSummary).duplicates, 1);
+      fixture.receipts['responderDuplicate'] = {
+        'runId': run.runId.value,
+        'maxResponses': configuration.maxResponses,
+        'stopReason': summary.listenStopReason!.name,
+        'processedEntries': summary.processedEntries,
+        'duplicates': summary.duplicates,
+        'responseAttempts': summary.responseAttempts,
+        'peerPongs': peer.receivedPong,
+      };
+      await fixture.finish();
     },
   );
 

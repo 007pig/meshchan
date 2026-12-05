@@ -21,15 +21,48 @@ import 'ble_recorded_peer.dart';
 
 const _host = MethodChannel('org.meshchan.host/platform');
 
-void main(List<String> arguments) {
+String resolveRecordedGuiFixture(
+  List<String> arguments, {
+  required String executable,
+  required String? home,
+}) {
+  const invalid = FormatException('An owned VM product fixture is required.');
   final config = LaunchConfiguration.parse(arguments);
   final path = config.directory;
+  final product = File(executable).parent.parent.parent.parent.path;
   if (config.mode != LaunchMode.normal ||
       config.verifyPassiveBle ||
       path == null ||
-      !path.contains('/utm-ui-isolation/products/') ||
-      !path.endsWith('/fixture')) {
-    throw const FormatException('An owned VM product fixture is required.');
+      home == null ||
+      Directory(product).parent.path != '$home/utm-ui-isolation/products' ||
+      executable != '$product/Meshchan.app/Contents/MacOS/Meshchan' ||
+      path != '$product/fixture') {
+    throw invalid;
+  }
+  try {
+    if (FileSystemEntity.typeSync(path, followLinks: false) ==
+            FileSystemEntityType.directory &&
+        Directory(path).resolveSymbolicLinksSync() == path) {
+      return path;
+    }
+  } on FileSystemException {
+    throw invalid;
+  }
+  throw invalid;
+}
+
+void main(List<String> arguments) {
+  String fixturePath() => resolveRecordedGuiFixture(
+    arguments,
+    executable: Platform.resolvedExecutable,
+    home: Platform.environment['HOME'],
+  );
+  final String path;
+  try {
+    path = fixturePath();
+  } on FormatException catch (error) {
+    stderr.writeln(error.message);
+    exit(64);
   }
   WidgetsFlutterBinding.ensureInitialized();
   final bootstrap = HostResourceBootstrap(
@@ -45,7 +78,7 @@ void main(List<String> arguments) {
   final workerControl = ReceivePort()..listen((_) {});
   final runtime = RuntimeController(
     bleDiscovery: BleDiscoveryOwner(backend),
-    resolveDirectory: () async => path,
+    resolveDirectory: () async => fixturePath(),
     prepareForResources: bootstrap.prepare,
     entry: companionFixtureWorker(workerControl.sendPort),
   );

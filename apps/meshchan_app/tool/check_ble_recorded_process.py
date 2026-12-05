@@ -53,8 +53,13 @@ def main():
             raise RuntimeError(f'Missing unique {mode} fixture. See {evidence}')
         fixture = fixtures[0]
         receipt = json.loads((fixture / 'recorded-receipt.json').read_text(encoding='utf-8'))
-        if mode == 'round-trips' and receipt.get('boundedExportRun') not in receipt['runs']:
-            raise RuntimeError(f'Missing bounded export receipt. See {evidence}')
+        if mode == 'round-trips':
+            runs = receipt['runs']
+            if (runs.get(receipt.get('boundedExportRun')) != 'ping'
+                    or runs.get(receipt.get('boundedExcludedRun')) != 'respond'
+                    or runs.get(receipt.get('boundedNextRun')) != 'ping'
+                    or receipt.get('boundedNextRun') == receipt.get('boundedExportRun')):
+                raise RuntimeError(f'Missing bounded export evidence. See {evidence}')
         output = run(
             [args.dart, 'run', 'tool/ble_recorded_storage.dart', 'reopen', str(fixture)],
             cwd=app, log=evidence / f'{mode}-reopen.log',
@@ -63,7 +68,7 @@ def main():
         if result != {'passed': True, 'runs': receipt['runs'], 'storageClosed': True}:
             raise RuntimeError(f'Independent reopen returned unexpected facts. See {evidence}')
         reopened[mode] = result['runs']
-    if sorted(reopened['round-trips'].values()) != ['ping', 'respond'] or reopened['default-denied']:
+    if sorted(reopened['round-trips'].values()) != ['ping', 'ping', 'ping', 'respond'] or reopened['default-denied']:
         raise RuntimeError(f'Unexpected recordings in the reopened fixtures. See {evidence}')
     print(json.dumps({
         'passed': True,

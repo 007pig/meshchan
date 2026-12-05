@@ -84,10 +84,10 @@ or connections.
 | Software case | Independent peer observation and App result |
 | --- | --- |
 | BLE-05, App initiates Ping | The peer decoded channel 17, route descriptor 66 and four path bytes, request ID 1, both endpoints, a 16-byte nonce, and all seven binary content bytes including zero and non-text bytes. It sent Pong on receive channel 29 from those decoded values with the endpoints exchanged. The App observed exact content, local write and Companion OK, and a successful application RTT of 5,689 µs in this run. |
-| BLE-06, App runs finite Responder | After seeing the first queue read, the peer sent a nonmatching entry, a directed Ping, and a duplicate. It independently decoded the exact Pong on channel 17 with the configured return route and exchanged endpoints, the same request ID and nonce, and all seven binary content bytes. The App recorded one response attempt, one local confirmation, successful last-send facts, and `responseLimit`. |
+| BLE-06, App runs finite Responder | After seeing the first queue read, the peer queued a nonmatching entry followed by a directed Ping and its duplicate. It independently decoded the exact Pong on channel 17 with the configured return route and exchanged endpoints, the same request ID and nonce, and all seven binary content bytes. The App recorded one response attempt, one local confirmation, successful last-send facts, and `responseLimit` before processing the duplicate. |
 | Unmatched or missing Pong | An actual local write and Companion OK without a matching Pong end at the response budget with no application RTT. Wrong channel, nonce, endpoints, and final content byte were tested in separate Pong entries. |
 | Early matching Pong | An exact Pong arrived while the fixture held the native write. The App preserved the match and exact-content facts, then recorded `sendFailed` with no confirmed local acceptance or successful application RTT. |
-| Responder and framing controls | An empty window completed at its duration with zero responses. Unrelated traffic and the repeated request produced no extra response. Both truncated channel-frame directions failed structurally with no successful content match or extra reply. |
+| Responder and framing controls | An empty window completed at its duration with zero responses. Both truncated channel-frame directions failed structurally with no successful content match or extra reply. The separate review follow-up below exercises duplicate suppression with a reply still available. |
 
 During Ping release, the process read the run by ID through History after the
 logical save and intermediate cleanup save had committed. The saved core
@@ -169,17 +169,24 @@ in separate directories. Verify both with
 `codesign --verify --deep --strict --all-architectures`. Launch each under the
 product runner with `--verify-passive-ble` and use
 `ble_recorded_scenario.py MODE passive` with the same configuration and evidence
-arguments as `host.py`. At the supported 800 by 632 minimum, the guest
-checked disabled Start before valid selection, empty History,
-retained BLE mode, and normal Save/Quit. Both builds reported zero central
-and peripheral allocations at registration, offline ready and before Quit.
+arguments as `host.py`. At the supported 800 by 632 minimum, review
+`ble-unselected.png` for the Start control before a valid selection. The
+runner writes the observed accessibility state to `passive-start-state.json`.
+An omitted control or unavailable enabled attribute is `unverified` and
+requires the screenshot for visual confirmation. At this size the guest
+also checked empty History and retained BLE mode before completing normal
+Save/Quit. Both builds reported zero central and peripheral allocations at
+registration, offline ready and before Quit.
 
 For the distinct no-hardware build, create an empty preset fixture with
 `dart run tool/ble_recorded_storage.dart seed DIRECTORY`. Build
 `flutter build macos --no-pub --debug --target tool/ble_recorded_gui.dart`.
 The alternate entry point lives in `tool/` outside the ordinary App. It uses
 the production controls, native export, and Quit integration with the synthetic
-peer and test worker. Preserve and strict-verify it separately. Launch it
+peer and test worker. Its data directory must be the canonical `fixture`
+sibling of the executing bundle under the guest's dedicated products directory.
+The entry point verifies it before bootstrap and again before worker spawn.
+Preserve and strict-verify it separately. Launch it
 as `DebugDevice` with `--fixture-source DIRECTORY` and run the scenario stages
 in order.
 
@@ -213,6 +220,9 @@ released, worker exited, zero pending requests, and zero open receive ports.
 An independent read-only SQLite check verified each saved offline draft.
 The guest executor exited zero and the SSH control session disconnected.
 See `vm-final-passive` for screenshots, accessibility snapshots, and receipts.
+The accessibility snapshots omitted the disabled Start control. The original
+Debug and Release screenshots show it visibly disabled, and the Flutter
+regression checks that the button has no activation callback.
 
 The final ordinary bundles and test fixture passed strict signature
 verification. The final ordinary bundles also passed the product identity
@@ -235,6 +245,115 @@ SHA-256 `d1d06852f3ab01bf662604d89cc7f4dc58ecb93200122192edefd73bb86f9897`.
 The signed bundle artifacts, screenshots, logs, owned SQLite fixtures, and
 published summaries are archived under `build/phase-2c7/20261205-recorded-ble`
 on the local build volume.
+
+### Review follow-up
+
+The Diagnostics timeout message describes admission failure for both an expired
+Prepare and a received Commit rejected at the cutoff. The focused Flutter run
+passed 82 tests across `diagnostics_test.dart`, `ble/ble_start_admission_test.dart`,
+and `ble/ble_scan_runtime_test.dart`. The four VM harness unit tests passed with
+Python 3.15.2, including missing and explicit Start states. Strict workspace
+analysis, Dart formatting, and diff checks passed.
+
+The rebuilt Debug bundle passed strict signing verification and completed the
+passive scenario in guest run `20261205T163050Z-product-36408`. At 800 by 632,
+the runner recorded Start as `unverified` by accessibility. Visual review of
+the captured screen confirmed that Start was visible and disabled, and the
+widget test confirmed it had no activation callback. The guest completed
+normal Quit with zero Bluetooth manager allocations throughout the passive
+observations. The follow-up receipts and screenshot are under
+`build/phase-2c7/20261205-review`.
+
+The separate recorded BLE duplicate case allows two replies and processes all
+three delivered entries before its entry limit. The App reported one duplicate,
+one attempted and locally confirmed response, and `entryLimit`. The peer
+independently observed one Pong. History retained the two-reply budget and
+the duplicate count. The recorded BLE process gate passed all four scenarios
+and reopened the round-trip and default-refusal databases in separate Dart
+processes. See `build/phase-2c7/20261205-responder-dedup` for the process output
+and duplicate-case receipt.
+
+The wired Start follow-up verifies that USB and TCP diagnostic requests
+preserve an unknown acknowledgment after dispatch if host observation fails.
+A matching operation remains visible whether its snapshot was received before
+or after the fault. A correlated worker refusal retains its reported reason.
+The focused App run passed 90 tests, including wired and BLE admission and
+Quit. The diagnostic fixture and loopback TCP process gates passed with
+independent SQLite reopen. Strict analysis, formatting, and diff checks
+passed. The evidence is under `build/phase-2c7/20261205-wired-ack`.
+
+The filtered export follow-up records a second Ping after the Responder. With
+the Ping operation filter and page size one, the newer Ping supplies the input
+cursor and the export contains the older Ping. On independent SQLite reopen,
+an unfiltered read with that same cursor returns the intervening Responder.
+The reopened filtered export matches the published row. All four recorded BLE
+process scenarios and 34 focused App History and export tests passed, along
+with strict analysis, formatting, and diff checks. The receipts are under
+`build/phase-2c7/20261205-export-filter`.
+
+The page-size follow-up leaves two matching Pings after the same filtered
+input cursor. The App publishes one row and reports that more rows are
+available. On independent SQLite reopen, the one-row export has a continuation
+cursor and a two-row query returns both matching Pings in order. A temporary
+copy of the integration test omitted the page size while keeping the filter
+and cursor. It returned two rows and failed the one-row assertion as expected.
+The recorded BLE process gate, 34 focused History and export tests, and strict
+analysis passed. See `build/phase-2c7/20261205-export-size` for the process
+receipts and the omitted-size control log.
+
+The diagnostic Cancel follow-up verifies that a worker observation fault
+keeps Cancel available for the unfinished attempt while the worker accepts
+control requests. The command carries the matching runtime generation and
+attempt ID. Start stays disabled during the fault. A terminal host fault
+disables Cancel. The worker regression also checks that the active recording
+receives cancellation after an observer error. The focused run passed 103
+tests and strict analysis. Evidence is under
+`build/phase-2c7/20261205-cancel-fault`.
+
+The GUI fixture path follow-up passed 25 fixture, host bootstrap, and
+runtime tests plus strict analysis. In guest run
+`20261205T193159Z-product-39144`, a signed fixture launched with a symlink
+in place of its `fixture` directory exited with status 64. The unrelated
+test directory kept its original sentinel and gained no storage files.
+The canonical fixture in the same guest run completed Ping, finite Responder,
+History, native export, and normal Quit. A separate Dart process reopened the
+closed fixture and verified both run IDs and the published summary.
+The incremental alternate build failed strict signature verification.
+Rebuilding after moving the generated bundle aside passed strict
+verification. The validation evidence is under
+`build/phase-2c7/20261205-fixture-path`.
+
+### Final pre-PR validation
+
+The final branch includes the review follow-ups above. Locked dependency
+resolution left `pubspec.lock` unchanged. Strict workspace analysis, 298 Dart
+source formats, relative Markdown links, and diff checks passed. The full
+sequential suites passed 622 App tests, 364 Core tests, and 377 Link tests.
+The four Python VM harness tests passed with Python 3.15.2.
+
+All eight process gates passed for runtime, Device, diagnostic, loopback TCP,
+History, BLE scan, BLE bridge, and recorded BLE. The independent recorded
+BLE reopen verified three Pings and one Responder in the round-trip fixture
+and zero runs in the default-refusal fixture. The bounded export contained
+one filtered continuation row with another matching Ping still available.
+
+The ordinary App build inputs are recorded in the 168-entry
+`production-sources.sha256`, whose SHA-256 is
+`d1da5e9d193e7f22a4909bf8284bef0f15e2aa8d467b66b106c001b83e5eba10`.
+The signed synthetic fixture from the path follow-up was verified again with
+its archived build hashes and release and reopen receipts.
+
+The ordinary arm64 Debug and universal Release bundles passed strict signature
+and product identity checks. In guest run `20261205T194833Z-product-43554`,
+both confirmed passive Diagnostics and History navigation and normal Save/Quit
+with zero central and peripheral allocations. Both recorded Start as
+`unverified` by accessibility. The minimum-size screenshots confirmed that
+the disabled Start control was visible. The guest executor exited zero.
+
+Logs, SQLite and export receipts, screenshots, and the final signed ordinary
+bundles are archived under `build/phase-2c7/20261205-pre-pr`. The archived
+`bundle-artifacts.sha256` identifies the executable and Dart artifact for
+each build.
 
 ## Hardware scope and handoff
 

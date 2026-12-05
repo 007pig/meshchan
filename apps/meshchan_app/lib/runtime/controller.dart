@@ -626,7 +626,7 @@ final class RuntimeController implements AppRuntime {
         const RuntimeFault(host: CoordinationFault.invalidState),
       );
     }
-    if (_disposed || _terminalFault || _workerExited) {
+    if (!acceptsControlRequests) {
       return Future.error(
         _snapshot.error ??
             const RuntimeFault(host: CoordinationFault.invalidState),
@@ -788,8 +788,10 @@ final class RuntimeController implements AppRuntime {
 
   void _dispatchRequest(SendPort commands, RequestEnvelope envelope) {
     commands.send(envelope);
+    // A wired diagnostic can have started as soon as its envelope is sent.
     if (_pending[envelope.id] case final pending?
-        when pending.startDispatch == _StartDispatch.queued) {
+        when pending.startDispatch == _StartDispatch.queued ||
+            envelope.request is StartRecordedDiagnostic) {
       pending.startDispatch = _StartDispatch.sent;
     }
   }
@@ -1296,6 +1298,16 @@ final class _BleScanRequest {
 /// Main-isolate admission must include intent saved before any worker ACK or
 /// snapshot arrives. Other public runtime implementations use their snapshots.
 extension RuntimeAdmission on AppRuntime {
+  /// Scoped control can remain available while ordinary work is blocked.
+  bool get acceptsControlRequests {
+    final runtime = this;
+    return runtime is RuntimeController
+        ? !runtime._disposed &&
+              !runtime._terminalFault &&
+              !runtime._workerExited
+        : !snapshot.workerExited && snapshot.phase != RuntimePhase.closed;
+  }
+
   bool get ordinaryAdmissionOpen {
     final runtime = this;
     if (runtime is RuntimeController &&

@@ -61,7 +61,7 @@ final class DiagnosticsModel extends ParameterPreview {
     final observed = matchingAttempt;
     return current != null &&
         cancelRequested != current.id &&
-        runtime.snapshot.phase != RuntimePhase.fault &&
+        runtime.acceptsControlRequests &&
         (observed == null ? starting : !observed.done);
   }
 

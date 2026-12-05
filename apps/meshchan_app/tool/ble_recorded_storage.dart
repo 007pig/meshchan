@@ -74,7 +74,9 @@ Future<void> main(List<String> args) async {
           final summary = jsonDecode(published) as Map<String, dynamic>;
           checkExport(summary, expected);
           final fresh = jsonDecode(
-            (await storage.history.exportSummary(size: PageSize(2))).json,
+            (await storage.history.exportSummary(
+              size: PageSize(expected.length),
+            )).json,
           );
           require(
             jsonEncode(summary['runs']) == jsonEncode(fresh['runs']),
@@ -87,20 +89,47 @@ Future<void> main(List<String> args) async {
               File('${directory.path}/bounded-summary.json').readAsStringSync(),
             ) as Map<String, dynamic>;
             checkExport(bounded, {boundedId: 'ping'});
-            final filter = HistoryQuery(
-              recordState: DiagnosticRecordState.settled,
-            );
+            final excludedId = receipt['boundedExcludedRun'] as String?;
+            final filter = excludedId == null
+                ? HistoryQuery(recordState: DiagnosticRecordState.settled)
+                : HistoryQuery(operation: DiagnosticOperation.ping);
             final first = await storage.history.query(
               filter: filter,
               size: PageSize(1),
             );
-            final second = jsonDecode(
-              (await storage.history.exportSummary(
-                filter: filter,
+            final cursor = first.nextCursor!;
+            if (excludedId != null) {
+              final unfiltered = await storage.history.query(
                 size: PageSize(1),
-                after: first.nextCursor!,
-              )).json,
+                after: cursor,
+              );
+              require(
+                unfiltered.items.single.runId.value == excludedId &&
+                    unfiltered.items.single.operation ==
+                        DiagnosticOperation.respond,
+                'Dropping the operation filter changes the continuation row',
+              );
+            }
+            final page = await storage.history.exportSummary(
+              filter: filter,
+              size: PageSize(1),
+              after: cursor,
             );
+            if (receipt['boundedNextRun'] case final String nextId) {
+              final widerPage = await storage.history.query(
+                filter: filter,
+                size: PageSize(2),
+                after: cursor,
+              );
+              require(
+                page.nextCursor?.runId.value == boundedId &&
+                    widerPage.items.length == 2 &&
+                    widerPage.items.first.runId.value == boundedId &&
+                    widerPage.items.last.runId.value == nextId,
+                'A larger page would include another matching Ping',
+              );
+            }
+            final second = jsonDecode(page.json);
             require(
               jsonEncode(bounded['runs']) == jsonEncode(second['runs']),
               'Bounded export preserved the applied filter, size and input cursor',

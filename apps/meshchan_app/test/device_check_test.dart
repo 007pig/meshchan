@@ -48,7 +48,7 @@ void main() {
       expect(transport.sent.length, 2);
       expect(seen.any((s) => s.state == MeshCoreSessionState.opening), true);
       check.cancel();
-      check.cancel();
+      check.cancel(reason: DeviceCheckCancellation.fault);
       release.complete();
       await work;
       expect(transport.closes, 1);
@@ -92,12 +92,39 @@ void main() {
       expect(constructed, stage == 'before construction' ? 0 : 1);
       expect(transport.closes, stage == 'before construction' ? 0 : 1);
       expect(check.snapshot.cancelApplied, true);
+      expect(check.snapshot.cancellation, DeviceCheckCancellation.requested);
       expect(check.snapshot.released, true);
       if (stage != 'before construction') {
         expect(check.snapshot.failure!.kind, 'canceled');
       }
     });
   }
+  test(
+    'fault teardown before Session creation leaves the result unobserved',
+    () async {
+      final check = FiniteDeviceCheck(
+        1,
+        BleTarget(selectionId: 'owned-fault-fixture'),
+        const DeviceCheckOptions(),
+        createTransport: (_) =>
+            throw StateError('Fault should prevent construction.'),
+        publish: (_) {},
+      );
+
+      final work = check.run();
+      check.cancel(reason: DeviceCheckCancellation.fault);
+      check.cancel();
+      await work;
+
+      expect(check.snapshot.state, MeshCoreSessionState.idle);
+      expect(check.snapshot.cancellation, DeviceCheckCancellation.fault);
+      expect(check.snapshot.resultObservedAt, isNull);
+      expect(check.snapshot.info, isNull);
+      expect(check.snapshot.failure, isNull);
+      expect(check.snapshot.released, isTrue);
+    },
+  );
+
   test(
     'primary protocol failure remains after close success and later cancel',
     () async {

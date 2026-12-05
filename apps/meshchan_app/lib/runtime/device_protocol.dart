@@ -1,5 +1,7 @@
 import 'package:meshcore_link/meshcore_link.dart';
 
+import '../ble/ble_bridge_protocol.dart';
+
 /// Session-only host policy, independent of diagnostic/profile parameters.
 final class DeviceCheckOptions {
   const DeviceCheckOptions({
@@ -20,6 +22,9 @@ final class DeviceCheckOptions {
 
 enum DeviceCleanup { notRequired, pending, succeeded, failed }
 
+/// The first reason the worker stopped the Check.
+enum DeviceCheckCancellation { requested, stop, fault }
+
 /// No cause, stack, device text, frames or key material crosses this boundary.
 final class DeviceFailure {
   const DeviceFailure(
@@ -29,20 +34,38 @@ final class DeviceFailure {
     this.expectedResponseOpcode,
     this.deviceErrorCode,
     this.deviceErrorName,
+    this.bleFailure,
+    this.bleStage,
+    this.bleAuthenticationFailed = false,
   });
-  factory DeviceFailure.from(Object error) => error is MeshCoreSessionFailure
-      ? DeviceFailure(
-          error.kind.name,
-          stage: error.stage.name,
-          commandOpcode: error.commandOpcode,
-          expectedResponseOpcode: error.expectedResponseOpcode,
-          deviceErrorCode: error.deviceErrorCode,
-          deviceErrorName: error.deviceErrorName,
-        )
-      : const DeviceFailure('observationFailed');
+  factory DeviceFailure.from(Object error, {bool ble = false}) {
+    final session = error is MeshCoreSessionFailure ? error : null;
+    final cause = session == null ? error : session.cause;
+    final bridge = cause is BleBridgeTransportException ? cause : null;
+    final disconnect = cause is BleBridgeDisconnected ? cause : null;
+    return DeviceFailure(
+      session?.kind.name ??
+          (bridge == null ? 'observationFailed' : 'transport'),
+      stage: session?.stage.name,
+      commandOpcode: session?.commandOpcode,
+      expectedResponseOpcode: session?.expectedResponseOpcode,
+      deviceErrorCode: session?.deviceErrorCode,
+      deviceErrorName: session?.deviceErrorName,
+      bleFailure:
+          bridge?.failure ??
+          (ble && cause is CompanionTransportDisconnected
+              ? BleBridgeFailure.disconnected
+              : null),
+      bleStage: disconnect?.stage ?? bridge?.stage,
+      bleAuthenticationFailed: disconnect?.authenticationFailed ?? false,
+    );
+  }
   final String kind;
   final String? stage, deviceErrorName;
   final int? commandOpcode, expectedResponseOpcode, deviceErrorCode;
+  final BleBridgeFailure? bleFailure;
+  final BleBridgeStage? bleStage;
+  final bool bleAuthenticationFailed;
 }
 
 /// Historical display data only. Deliberately excludes the public key.
@@ -89,23 +112,36 @@ final class DeviceCheckSnapshot {
     required this.target,
     required this.options,
     this.state = MeshCoreSessionState.idle,
-    this.cancelApplied = false,
+    this.cancellation,
     this.sessionCleanup = DeviceCleanup.notRequired,
     this.observerCleanup = DeviceCleanup.notRequired,
     this.failure,
     this.cleanupFailure,
     this.observerFailure,
     this.info,
+    this.resultObservedAt,
+    this.bleRelease,
+    this.gateReleased = false,
     this.settled = false,
   });
   final int id;
   final ConnectionTarget target;
   final DeviceCheckOptions options;
   final MeshCoreSessionState state;
-  final bool cancelApplied, settled;
+  final DeviceCheckCancellation? cancellation;
+  bool get cancelApplied => cancellation != null;
+  final bool settled;
   final DeviceCleanup sessionCleanup, observerCleanup;
   final DeviceFailure? failure, cleanupFailure, observerFailure;
   final DeviceInformation? info;
+  final DateTime? resultObservedAt;
+
+  /// The correlated bridge observation can move from unknown to final while
+  /// the Session close and its observer continue to settle.
+  final BleBridgeReleaseFact? bleRelease;
+
+  /// Recorded after this attempt's matching worker lease has been released.
+  final bool gateReleased;
   bool get released =>
       settled && _released(sessionCleanup) && _released(observerCleanup);
   static bool _released(DeviceCleanup value) =>

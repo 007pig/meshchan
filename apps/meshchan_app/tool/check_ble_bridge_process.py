@@ -73,12 +73,13 @@ def main():
                 or reopened[2] != {'released': True, 'exited': True, 'ports': 0, 'pending': 0}
             ):
                 raise RuntimeError(f'{mode} independent reopen failed. See {evidence}')
-        if mode == 'normal':
-            history = reports(run(evidence, 'normal-history', [
+        if mode in {'normal', 'denied'}:
+            history = reports(run(evidence, f'{mode}-history', [
                 args.dart, 'run', str(tools / 'diagnostic_process.dart'), 'read', fixture,
             ]))
-            if history != [{'passed': True, 'runs': 1}]:
-                raise RuntimeError(f'Unable to reopen a single recording. See {evidence}')
+            expected_runs = 1 if mode == 'normal' else 0
+            if history != [{'passed': True, 'runs': expected_runs}]:
+                raise RuntimeError(f'{mode} returned unexpected recordings. See {evidence}')
 
     print(json.dumps({
         'passed': True,

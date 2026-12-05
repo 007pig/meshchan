@@ -7,10 +7,12 @@ enum BleGattFailure {
   deadline,
   evidenceExpired,
   incompatibleGatt,
+  subscriptionLost,
   frameLength,
   receiveOverflow,
   stopped,
   disconnected,
+  authorization,
   backend,
   cleanup,
 }
@@ -130,6 +132,7 @@ final class BleGattTransport implements CompanionTransport {
   bool _finishing = false;
   BleGattException? _streamFault;
   BleGattException? _stopReason;
+  BleBridgeStage? _preparationStage, _failureStage;
   BleTerminalReason? _remoteTerminalReason;
 
   BleConnectionCleanup? _cleanup;
@@ -230,6 +233,7 @@ final class BleGattTransport implements CompanionTransport {
 
   Future<void> _prepare(BleSelectionScope scope, Duration cutoff) async {
     try {
+      _preparationStage = BleBridgeStage.connect;
       final BleConnection connection;
       try {
         connection = await _openStep(() {
@@ -275,6 +279,7 @@ final class BleGattTransport implements CompanionTransport {
       }, cutoff);
       // Service discovery returns here so Stop can fence characteristic
       // discovery before the root dispatches it.
+      _preparationStage = BleBridgeStage.discover;
       await _openStep(connection.discoverServices, cutoff);
       final services = await _openStep(
         connection.discoverCharacteristics,
@@ -298,16 +303,18 @@ final class BleGattTransport implements CompanionTransport {
           cutoff,
         );
       }
+      _preparationStage = BleBridgeStage.subscribe;
       final notifying = await _openStep(() {
         _notifyRequested = true;
         return connection.setNotify(_tx!, true);
       }, cutoff);
       _requirePreparation(cutoff);
       if (!notifying) {
-        throw const BleGattException(BleGattFailure.incompatibleGatt);
+        throw _backendError(BleFailure.operationFailed);
       }
 
       _initializationTimer?.cancel();
+      _preparationStage = null;
       _ready = true;
       final opening = _opening!;
       _opening = null;
@@ -486,7 +493,7 @@ final class BleGattTransport implements CompanionTransport {
   ]) {
     if (_closing || !identical(_write, write)) return;
     if (_preparationFenced && error != null) {
-      _stopUnlessFenced(error);
+      _stopUnlessFenced(error, stage: BleBridgeStage.write);
       return;
     }
     try {
@@ -496,7 +503,7 @@ final class BleGattTransport implements CompanionTransport {
       return;
     }
     if (error != null) {
-      _stop(error);
+      _stop(error, BleBridgeStage.write);
       return;
     }
     _write = null;
@@ -504,7 +511,7 @@ final class BleGattTransport implements CompanionTransport {
     write.completed.complete();
   }
 
-  void _stopUnlessFenced(BleGattException error) {
+  void _stopUnlessFenced(BleGattException error, {BleBridgeStage? stage}) {
     // Keep an unresolved operation available to Close when it is fenced or
     // expires after Stop. Independent failures still end the attempt.
     if (_preparationFenced &&
@@ -514,7 +521,7 @@ final class BleGattTransport implements CompanionTransport {
             error.backendFailure == BleFailure.aborted)) {
       return;
     }
-    _stop(error);
+    _stop(error, stage);
   }
 
   void _onEvent(BleEvent event) {
@@ -565,9 +572,9 @@ final class BleGattTransport implements CompanionTransport {
         authorization == BleAuthorization.denied ||
         authorization == BleAuthorization.restricted;
     _stop(
-      _backendError(
-        blocked ? BleFailure.authentication : BleFailure.unavailable,
-      ),
+      blocked
+          ? const BleGattException(BleGattFailure.authorization)
+          : _backendError(BleFailure.unavailable),
     );
   }
 
@@ -577,9 +584,16 @@ final class BleGattTransport implements CompanionTransport {
       if (event.localRequested) {
         _stop();
       } else if (event.reason == BleTerminalReason.disconnected) {
-        _stop(const BleGattException(BleGattFailure.disconnected));
+        _stop(BleGattException(BleGattFailure.disconnected, event.error));
       } else {
-        _stop(_backendError(event.error ?? BleFailure.unavailable));
+        _stop(
+          _backendError(
+            event.error ??
+                (event.reason == BleTerminalReason.connectFailed
+                    ? BleFailure.operationFailed
+                    : BleFailure.unavailable),
+          ),
+        );
       }
     }
     if (_cleanup case final cleanup?
@@ -600,13 +614,22 @@ final class BleGattTransport implements CompanionTransport {
     }
     final error = event.error;
     if (error != null || !event.notifying) {
-      _stop(_backendError(error ?? BleFailure.invalidState));
+      final subscriptionLost = _ready && !event.notifying && error == null;
+      _stop(
+        subscriptionLost
+            ? const BleGattException(BleGattFailure.subscriptionLost)
+            : _backendError(error ?? BleFailure.invalidState),
+        _ready ? BleBridgeStage.receive : BleBridgeStage.subscribe,
+      );
       return;
     }
     if (event is! BleNotification) return;
     final bytes = event.bytes;
     if (bytes == null || bytes.isEmpty || bytes.length > maxFrameLength) {
-      _stop(const BleGattException(BleGattFailure.frameLength));
+      _stop(
+        const BleGattException(BleGattFailure.frameLength),
+        BleBridgeStage.receive,
+      );
     } else if (_received.length + (_outstandingWorkerFrames?.call() ?? 0) >=
         receiveLimit) {
       _stop(const BleGattException(BleGattFailure.receiveOverflow));
@@ -640,12 +663,13 @@ final class BleGattTransport implements CompanionTransport {
     return _closed.future;
   }
 
-  void _stop([BleGattException? error]) {
+  void _stop([BleGattException? error, BleBridgeStage? stage]) {
     if (_closing) return;
     _closing = true;
     _ready = false;
     _streamFault = error?.failure == BleGattFailure.disconnected ? null : error;
     _stopReason = error ?? const BleGattException(BleGattFailure.stopped);
+    _failureStage = error == null ? null : stage ?? _preparationStage;
     _initializationTimer?.cancel();
     _write?.timer?.cancel();
     _received.clear();

@@ -247,6 +247,85 @@ void main() {
     await fixture.close();
   });
 
+  test(
+    'BLE Check timeout remains stable across unknown and late release',
+    () async {
+      final fixture = await _WorkerFixture.start();
+      final closeHeld = Completer<BleBridgeClose>();
+      fixture.onClose = closeHeld.complete;
+      const nativeGeneration = 1;
+      fixture.releaseGeneration = nativeGeneration;
+      try {
+        final prepare = fixture.send(
+          PrepareBleStart(
+            fixture.check(1),
+            fixture.clock.now() + const Duration(seconds: 2),
+          ),
+        );
+        fixture.approve(await fixture.next<BleBridgePreflight>());
+        final prepared =
+            (await fixture.reply(prepare)).value! as BleStartPrepared;
+        final commit = fixture.send(CommitBleStart(prepared));
+        expect((await fixture.reply(commit)).value, isA<Accepted>());
+        await fixture.next<BleBridgeCommit>();
+        final open = await fixture.next<BleBridgeOpen>();
+
+        final checks = fixture.events.stream
+            .where((event) => event is SnapshotEvent)
+            .cast<SnapshotEvent>()
+            .map((event) => event.snapshot)
+            .where((snapshot) => snapshot.deviceCheck?.id == 1);
+        final logical = checks.firstWhere(
+          (snapshot) => snapshot.deviceCheck!.failure != null,
+        );
+        final unknown = checks.firstWhere(
+          (snapshot) =>
+              snapshot.deviceCheck!.bleRelease == BleBridgeReleaseFact.unknown,
+        );
+        final released = checks.firstWhere(
+          (snapshot) => snapshot.deviceCheck!.gateReleased,
+        );
+        fixture.clock.current = open.cutoff;
+        fixture.clock.fireDue();
+
+        final outcome = (await logical).deviceCheck!;
+        expect(outcome.failure?.kind, 'initializationTimeout');
+        expect(outcome.failure?.stage, 'opening');
+        expect(outcome.failure?.bleFailure, isNull);
+        expect(outcome.failure?.bleStage, isNull);
+        expect(outcome.resultObservedAt?.isUtc, isTrue);
+        expect(outcome.gateReleased, isFalse);
+
+        final close = await closeHeld.future;
+        fixture.clock.current += const Duration(seconds: 10);
+        fixture.clock.fireDue();
+        final uncertain = await unknown;
+        expect(uncertain.gate, DeviceGateState.quarantined);
+        expect(uncertain.deviceCheck!.settled, isFalse);
+        expect(uncertain.deviceCheck!.gateReleased, isFalse);
+        expect(
+          uncertain.deviceCheck!.resultObservedAt,
+          outcome.resultObservedAt,
+        );
+
+        fixture.replyToClose(close);
+        final finalSnapshot = await released;
+        final settled = finalSnapshot.deviceCheck!;
+        expect(finalSnapshot.gate, DeviceGateState.free);
+        expect(settled.bleRelease, BleBridgeReleaseFact.released);
+        expect(settled.released, isTrue);
+        expect(settled.failure?.kind, outcome.failure?.kind);
+        expect(settled.resultObservedAt, outcome.resultObservedAt);
+      } finally {
+        fixture.onClose = null;
+        if (closeHeld.isCompleted) {
+          fixture.replyToClose(await closeHeld.future);
+        }
+        await fixture.close();
+      }
+    },
+  );
+
   test('an early Prepare wake rearms while the root is silent', () async {
     final fixture = await _WorkerFixture.start();
     final cutoff = fixture.clock.now() + const Duration(seconds: 2);
@@ -598,19 +677,7 @@ final class _WorkerFixture {
     messages = StreamIterator(ordered);
     control.listen((message) {
       if (message is BleBridgeClose) {
-        message.reply.send(
-          BleBridgeRelease(
-            runtime: message.runtime,
-            attempt: message.attempt,
-            request: message.request,
-            nativeGeneration: releaseGeneration,
-            write: message.write,
-            release: BleBridgeReleaseFact.released,
-            submission: releaseGeneration == null
-                ? BleWriteSubmission.notSubmitted
-                : BleWriteSubmission.unknown,
-          ),
-        );
+        (onClose ?? replyToClose)(message);
       }
     });
     worker = WorkerDispatcher(
@@ -652,6 +719,7 @@ final class _WorkerFixture {
   late final WorkerDispatcher worker;
   late final BleBridgeAttach attachment;
   int? releaseGeneration;
+  void Function(BleBridgeClose)? onClose;
   void Function()? onEvidence;
   int _id = 0;
 
@@ -725,6 +793,20 @@ final class _WorkerFixture {
         path: 1,
         cutoff: request.cutoff,
       ),
+    ),
+  );
+
+  void replyToClose(BleBridgeClose close) => close.reply.send(
+    BleBridgeRelease(
+      runtime: close.runtime,
+      attempt: close.attempt,
+      request: close.request,
+      nativeGeneration: releaseGeneration,
+      write: close.write,
+      release: BleBridgeReleaseFact.released,
+      submission: releaseGeneration == null
+          ? BleWriteSubmission.notSubmitted
+          : BleWriteSubmission.unknown,
     ),
   );
 

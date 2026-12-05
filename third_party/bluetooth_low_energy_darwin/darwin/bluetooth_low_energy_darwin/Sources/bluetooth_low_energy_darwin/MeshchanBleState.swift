@@ -3,7 +3,7 @@ import Foundation
 let meshchanBleCandidateLimit = 64
 
 enum MeshchanBleFailure: String, Error {
-    case operationFailed, authentication, unavailable, invalidState, aborted, invalidHandle, busy
+    case operationFailed, authentication, peerAuthorization, unavailable, invalidState, aborted, invalidHandle, busy
     case dispatchFenced, evidenceExpired, initializationDeadlineExpired, writeDeadlineExpired
     case protocolError = "protocol"
 }
@@ -649,9 +649,9 @@ final class MeshchanBleState {
         }
         let expected = attempt.services[service].characteristics[characteristic].notifying || enabling
         guard expected || notifying || error != nil else { return }
-        // The production radio has no read operation. A missing value or
-        // unexpected subscription loss is still evidence from this binding.
-        let actualError = error ?? (value == nil ? .protocolError : nil)
+        // An off-state callback can report subscription loss without a value.
+        // A callback that is still notifying must carry bytes or a native error.
+        let actualError = error ?? (notifying && value == nil ? .protocolError : nil)
         if actualError != nil || (expected && !notifying) {
             attempt.ioUsable = false
         } else if !usable(attempt) {

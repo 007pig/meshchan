@@ -92,7 +92,18 @@ case "restore-window":
     AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
     pump(0.5)
 case "snapshot":
-    emit(tree.map { ["role":text($0,kAXRoleAttribute),"title":text($0,kAXTitleAttribute),"description":text($0,kAXDescriptionAttribute),"value":text($0,kAXValueAttribute)] })
+    emit(tree.map { element -> [String: Any] in
+        var attributes: [String: Any] = [
+            "role": text(element, kAXRoleAttribute),
+            "title": text(element, kAXTitleAttribute),
+            "description": text(element, kAXDescriptionAttribute),
+            "value": text(element, kAXValueAttribute),
+        ]
+        if let enabled = attr(element, kAXEnabledAttribute) as? Bool {
+            attributes["enabled"] = enabled
+        }
+        return attributes
+    })
 case "geometry": emit(["window":geometry(window),"fields":fields.map { geometry($0) }])
 case "size":
     var s = CGSize(width: Double(args[2])!, height: Double(args[3])!); AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &s)!); pump()

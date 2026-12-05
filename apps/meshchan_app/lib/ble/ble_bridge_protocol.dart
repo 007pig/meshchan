@@ -1,7 +1,8 @@
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:meshcore_link/meshcore_link.dart' show BleTarget;
+import 'package:meshcore_link/meshcore_link.dart'
+    show BleTarget, CompanionTransportDisconnected;
 
 import 'ble_backend.dart' show BleWriteSubmission;
 
@@ -24,19 +25,30 @@ enum BleBridgeStartKind { check, diagnostic }
 enum BleBridgeFailure {
   stale,
   unavailable,
+  bridgeRetired,
   protocol,
   disconnected,
   capacity,
+  receiveOverflow,
   io,
   closed,
   expired,
   evidenceExpired,
   incompatibleGatt,
+  subscriptionLost,
   authentication,
+  peerAuthorization,
   authorization,
 }
 
 enum BleBridgeStage { connect, discover, subscribe, write, receive }
+
+final class BleBridgeDisconnected extends CompanionTransportDisconnected {
+  const BleBridgeDisconnected(this.stage, {this.authenticationFailed = false});
+
+  final BleBridgeStage? stage;
+  final bool authenticationFailed;
+}
 
 final class BleBridgeTransportException implements Exception {
   const BleBridgeTransportException(this.failure, [this.stage]);
@@ -256,11 +268,13 @@ final class BleBridgeOpenFailed extends BleBridgeData {
     required this.request,
     required this.failure,
     this.stage,
+    this.authenticationFailed = false,
   });
 
   final int request;
   final BleBridgeFailure failure;
   final BleBridgeStage? stage;
+  final bool authenticationFailed;
 }
 
 final class BleBridgeFrame extends BleBridgeData {
@@ -303,11 +317,13 @@ final class BleBridgeTerminal extends BleBridgeData {
     required super.nativeGeneration,
     required this.failure,
     this.stage,
+    this.authenticationFailed = false,
     this.shutdown,
   });
 
   final BleBridgeFailure failure;
   final BleBridgeStage? stage;
+  final bool authenticationFailed;
   final int? shutdown;
 }
 

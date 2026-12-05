@@ -752,6 +752,8 @@ void main() {
             isButton: true,
             hasEnabledState: true,
             isEnabled: available,
+            isFocusable: available,
+            hasFocusAction: available,
             hasTapAction: available,
           ),
         );
@@ -777,7 +779,7 @@ void main() {
           'generation': generation,
           'peripheral': _fixturePeripheral + 1,
           'name': _fixtureName,
-          'rssi': -38,
+          'rssi': -62,
         });
         await fixture.backend.emit({
           'type': 'discovery',
@@ -807,15 +809,17 @@ void main() {
         return generation;
       }))!;
       await tester.pump();
-      final first = '$_fixtureName · -62 dBm';
-      final second = '$_fixtureName · -38 dBm';
+      final firstName = '$_fixtureName (device 1)';
+      final secondName = '$_fixtureName (device 2)';
+      final first = '$firstName · -62 dBm';
+      final second = '$secondName · -62 dBm';
       expect(find.text('Scanning for Companion devices…'), findsOneWidget);
       expect(find.textContaining('has reached 64 devices'), findsOneWidget);
       expect(device.bleSnapshot!.candidates, hasLength(64));
-      expect(find.text('$_fixtureName · -53 dBm'), findsNothing);
+      expect(find.textContaining('-53 dBm'), findsNothing);
       expect(find.text(first), findsOneWidget);
       expect(find.text(second), findsOneWidget);
-      expect(find.text('Unnamed Bluetooth device'), findsOneWidget);
+      expect(find.text('Unnamed Bluetooth device (device 3)'), findsOneWidget);
       expect(enabled(first), isFalse);
 
       await tester.runAsync(() async {
@@ -838,9 +842,15 @@ void main() {
       expect(find.textContaining('Scan complete.'), findsOneWidget);
       expect(find.text('Selected Bluetooth device: None'), findsOneWidget);
       await tester.ensureVisible(find.text(first));
+      await tester.pump();
+      expect(find.bySemanticsLabel(first), findsOneWidget);
       await tester.tap(find.text(first));
       await tester.pump();
       expect(find.text('Selected · $first'), findsOneWidget);
+      expect(
+        find.text('Selected Bluetooth device: $firstName · Scan 1'),
+        findsOneWidget,
+      );
       expect(
         runtime.resolveBleSelection(device.bleTarget!)!.peripheral,
         _fixturePeripheral,
@@ -854,10 +864,14 @@ void main() {
       await tester.pump();
       expect(find.text('Selected · $second'), findsOneWidget);
       expect(
+        find.text('Selected Bluetooth device: $secondName · Scan 1'),
+        findsOneWidget,
+      );
+      expect(
         runtime.resolveBleSelection(device.bleTarget!)!.peripheral,
         _fixturePeripheral + 1,
       );
-      expect(find.bySemanticsLabel(RegExp('-38 dBm')), findsOneWidget);
+      expect(find.bySemanticsLabel('Selected · $second'), findsOneWidget);
       expect(
         find.bySemanticsLabel(
           RegExp(
@@ -897,6 +911,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Request status observed:'), findsOneWidget);
+      expect(find.text('Check target: $secondName · Scan 1'), findsOneWidget);
       expect(runtime.snapshot.deviceCheck, isNull);
       expect(runtime.snapshot.lastDeviceInfo, isNull);
       expect(runtime.snapshot.operation, isNull);

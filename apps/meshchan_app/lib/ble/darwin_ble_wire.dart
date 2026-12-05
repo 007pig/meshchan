@@ -204,16 +204,17 @@ BleEvent _decodeEvent(Map<Object?, Object?> fields, int sequence) {
         error: _decodeEventError(fields['error']),
       );
     case 'notification':
+      final notifying = _boolean(fields['notifying']);
       final bytes = _optional(fields['bytes'], _bytes);
       final error = _decodeEventError(fields['error']);
-      if (bytes == null && error == null) throw _protocolFailure;
+      if (notifying && bytes == null && error == null) throw _protocolFailure;
       return BleNotification(
         sequence,
         generation: generation,
         peripheral: peripheral,
         service: _positive(fields['service']),
         characteristic: _positive(fields['characteristic']),
-        notifying: _boolean(fields['notifying']),
+        notifying: notifying,
         bytes: bytes,
         error: error,
       );

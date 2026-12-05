@@ -167,6 +167,7 @@ class DeviceView extends StatelessWidget {
                 attempt: attempt!,
                 runtimeFault: unknown,
                 gate: model.snapshot.gate,
+                targetLabel: model.checkBleLabel,
               )
             else if (attempt != null) ...[
               const Divider(),
@@ -187,7 +188,7 @@ class DeviceView extends StatelessWidget {
               const Divider(),
               const Text('Last successful device information'),
               SelectableLabel(
-                '${_source(info.target)}\nObserved: ${_localTime(info.observedAt)}\nName: ${info.nodeName}\nModel: ${info.hardwareModel}\nFirmware: ${info.firmwareVersion}\nBuild date: ${info.firmwareBuildDate}\nReported protocol code: ${info.protocolVersion}\nInitialization app target: ${info.appTargetVersion}\nTX power: ${info.txPowerDbm} dBm · Maximum: ${info.maxTxPowerDbm} dBm\nFrequency: ${info.radioFrequencyKhz} kHz\nBandwidth: ${info.radioBandwidthHz} Hz\nSpreading factor: ${info.radioSpreadingFactor}\nCoding rate code: ${info.radioCodingRate}\nAdvert type: ${info.advertType}\nMax contacts: ${info.maxContacts} · Max channels: ${info.maxChannels}\nRepeat enabled: ${info.repeatEnabled ?? 'Unavailable'}\nPath hash mode: ${info.pathHashMode ?? 'Unavailable'}',
+                '${_source(info.target, bleLabel: model.lastBleInfoLabel)}\nObserved: ${_localTime(info.observedAt)}\nName: ${info.nodeName}\nModel: ${info.hardwareModel}\nFirmware: ${info.firmwareVersion}\nBuild date: ${info.firmwareBuildDate}\nReported protocol code: ${info.protocolVersion}\nInitialization app target: ${info.appTargetVersion}\nTX power: ${info.txPowerDbm} dBm · Maximum: ${info.maxTxPowerDbm} dBm\nFrequency: ${info.radioFrequencyKhz} kHz\nBandwidth: ${info.radioBandwidthHz} Hz\nSpreading factor: ${info.radioSpreadingFactor}\nCoding rate code: ${info.radioCodingRate}\nAdvert type: ${info.advertType}\nMax contacts: ${info.maxContacts} · Max channels: ${info.maxChannels}\nRepeat enabled: ${info.repeatEnabled ?? 'Unavailable'}\nPath hash mode: ${info.pathHashMode ?? 'Unavailable'}',
               ),
             ],
           ],
@@ -208,9 +209,8 @@ class _BleControls extends StatelessWidget {
       return const Text('Bluetooth discovery is unavailable in this app.');
     }
     final selectedId = model.selectedBleCandidate;
-    final selected = scan.candidates
-        .where((candidate) => identical(candidate.id, selectedId))
-        .firstOrNull;
+    final candidates = scan.candidates;
+    final selectedLabel = model.selectedBleLabel;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -236,28 +236,28 @@ class _BleControls extends StatelessWidget {
           spacing: 12,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Text('Selected Bluetooth device: ${selected?.name ?? 'None'}'),
-            if (selected != null)
+            Text('Selected Bluetooth device: ${selectedLabel ?? 'None'}'),
+            if (selectedLabel != null)
               _deviceButton(
                 'Clear selection',
                 model.canSelectBle ? model.clearBleSelection : null,
               ),
           ],
         ),
-        if (scan.candidates.isNotEmpty)
+        if (candidates.isNotEmpty)
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 192),
             child: ListView.builder(
               padding: EdgeInsets.zero,
               primary: false,
               shrinkWrap: true,
-              itemCount: scan.candidates.length,
+              itemCount: candidates.length,
               itemBuilder: (context, index) {
-                final candidate = scan.candidates[index];
+                final candidate = candidates[index];
                 final chosen = identical(candidate.id, selectedId);
                 final signal = candidate.rssi;
                 return _deviceButton(
-                  '${chosen ? 'Selected · ' : ''}${candidate.name}${signal == null ? '' : ' · $signal dBm'}',
+                  '${chosen ? 'Selected · ' : ''}${bleCandidateLabel(candidate, index)}${signal == null ? '' : ' · $signal dBm'}',
                   model.canSelectBle
                       ? () => model.selectBle(candidate.id)
                       : null,
@@ -286,17 +286,24 @@ Widget _deviceButton(
   ButtonStyle? style,
 }) {
   final caption = Text(label);
+  final button = filled
+      ? FilledButton(onPressed: onPressed, child: caption)
+      : TextButton(onPressed: onPressed, style: style, child: caption);
+  if (onPressed != null) {
+    if (selected == null) return KeyedSubtree(key: key, child: button);
+    return MergeSemantics(
+      key: key,
+      child: Semantics(selected: selected, child: button),
+    );
+  }
   return Semantics(
     key: key,
     label: label,
-    enabled: onPressed != null,
+    enabled: false,
     button: true,
     selected: selected,
-    onTap: onPressed,
     excludeSemantics: true,
-    child: filled
-        ? FilledButton(onPressed: onPressed, child: caption)
-        : TextButton(onPressed: onPressed, style: style, child: caption),
+    child: button,
   );
 }
 
@@ -347,8 +354,11 @@ class _CheckRequest extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final attempt = model.checkAttempt;
+    final targetLabel = model.checkBleLabel;
     final failure = model.checkRequestFailure;
     final canceled = model.cancelRequested != null;
+    final showRequestStatus =
+        attempt == null || (attempt.target is! BleTarget && failure != null);
     final admission = model.starting
         ? 'Check requested. Waiting for admission…'
         : 'Check accepted. Waiting for device status…';
@@ -358,19 +368,22 @@ class _CheckRequest extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (failure != null || (attempt == null && model.handle != null))
+        if (attempt == null && targetLabel != null)
+          Text('Check target: $targetLabel'),
+        if (showRequestStatus && (failure != null || model.handle != null))
           Semantics(
             liveRegion: true,
             child: Text(
               failure == null ? admission : _checkAdmissionFailure(failure),
             ),
           ),
-        if ((failure != null || attempt == null) && time != null)
+        if (showRequestStatus && time != null)
           Text(
             '${failure == null ? 'Requested' : 'Request status observed'}: ${_localTime(time)}',
           ),
         if (attempt == null &&
-            failure?.host == CoordinationFault.requestUnknown &&
+            (failure?.host == CoordinationFault.requestUnknown ||
+                failure?.host == CoordinationFault.bleAdmissionInterrupted) &&
             model.snapshot.gate != DeviceGateState.free)
           const Text('Device resource release is unconfirmed.'),
         if (attempt == null &&
@@ -378,16 +391,19 @@ class _CheckRequest extends StatelessWidget {
                 failure?.host == CoordinationFault.startCanceled) &&
             model.snapshot.gate != DeviceGateState.free)
           const Text('Waiting for Check preparation to release its resources.'),
-        if (attempt?.cancelApplied == true)
+        if (attempt?.cancellation == DeviceCheckCancellation.requested &&
+            attempt?.id == model.cancelRequested)
           const Text('The Check received the cancellation request.')
+        else if (model.cancelFailure != null)
+          const Text('Meshchan could not confirm that Cancel was received.')
         else if (canceled)
           Text(
-            attempt?.settled == true || failure != null
+            attempt?.settled == true ||
+                    failure != null ||
+                    model.snapshot.phase == RuntimePhase.fault
                 ? 'Cancel was requested.'
                 : 'Cancel requested. Waiting for the Check to respond…',
           ),
-        if (model.cancelFailure != null)
-          const Text('Meshchan could not confirm that Cancel was received.'),
       ],
     );
   }
@@ -397,6 +413,9 @@ String _checkAdmissionFailure(RuntimeFault failure) => switch (failure.host) {
   CoordinationFault.bleSelectionUnavailable => 'Check could not start because the Bluetooth selection expired. Select a device again, or scan for it.',
   CoordinationFault.commandPathUnverified => 'Check could not start because Meshchan could not verify the Companion command path.',
   CoordinationFault.bleAdmissionTimeout => 'Check could not start because preparation timed out. Try again when Check device is available.',
+  CoordinationFault.bleAdmissionInterrupted =>
+    'Check could not start because Bluetooth preparation was interrupted.',
+  CoordinationFault.checkDispatchTimeout => 'Check could not start because the request timed out before it could be sent.',
   CoordinationFault.startCanceled => 'Check was canceled before it started.',
   CoordinationFault.requestUnknown => 'The Check start acknowledgment is unknown. Meshchan will show device status as it becomes available.',
   CoordinationFault.deviceBusy =>
@@ -409,19 +428,30 @@ class _BleCheckResult extends StatelessWidget {
     required this.attempt,
     required this.runtimeFault,
     required this.gate,
+    required this.targetLabel,
   });
   final DeviceCheckSnapshot attempt;
   final bool runtimeFault;
   final DeviceGateState gate;
+  final String? targetLabel;
 
   @override
   Widget build(BuildContext context) {
+    final bridgeRetired =
+        attempt.failure?.bleFailure == BleBridgeFailure.bridgeRetired;
+    final stoppedByFault =
+        attempt.cancellation == DeviceCheckCancellation.fault;
     final result = switch (attempt) {
-      DeviceCheckSnapshot(failure: final failure?) => _bleCheckFailure(failure),
+      DeviceCheckSnapshot(failure: final failure?)
+          when !bridgeRetired &&
+              !(stoppedByFault && failure.kind == 'canceled') =>
+        _bleCheckFailure(failure),
       DeviceCheckSnapshot(info: final DeviceInformation _) =>
         'Check succeeded. Device information received.',
+      _ when bridgeRetired || stoppedByFault => null,
       DeviceCheckSnapshot(cancelApplied: true, settled: true) =>
         'Check canceled.',
+      _ when runtimeFault => null,
       _ => switch (attempt.state) {
         MeshCoreSessionState.idle => 'Check accepted. Preparing to connect…',
         MeshCoreSessionState.opening => 'Connecting over Bluetooth and preparing notifications. Respond to a macOS pairing prompt if one appears, or cancel the Check.',
@@ -458,9 +488,14 @@ class _BleCheckResult extends StatelessWidget {
       children: [
         const Divider(),
         const Text('Latest Check result'),
-        Semantics(liveRegion: true, child: Text(result)),
-        if (attempt.resultObservedAt case final observed?)
-          Text('Observed: ${_localTime(observed)}'),
+        if (targetLabel case final label?) Text('Check target: $label'),
+        Semantics(
+          liveRegion: true,
+          child: Text(result ?? 'The Check result is unknown.'),
+        ),
+        if (result != null)
+          if (attempt.resultObservedAt case final observed?)
+            Text('Observed: ${_localTime(observed)}'),
         const Text('Check cleanup'),
         Semantics(liveRegion: true, child: Text(cleanup)),
         if (attempt.cleanupFailure != null &&
@@ -484,12 +519,17 @@ String _bleCheckFailure(DeviceFailure failure) {
     null => null,
   };
   final phase = stage == null ? '' : ' $stage';
+  final disconnectPhase = switch ((stage, failure.stage)) {
+    (null, 'opening') => ' while opening the Bluetooth connection',
+    (null, 'initializing') => ' during Companion initialization',
+    _ => phase,
+  };
   return switch (failure.kind) {
     'canceled' => 'Check canceled.',
     'commandPathUnverified' =>
       'Meshchan could no longer verify the Companion command path.',
     'requestTimeout' =>
-      'Check timed out waiting for a Companion response (${_failure(failure)}).',
+      'Check reached the Companion request deadline (${_failure(failure)}).',
     'initializationTimeout' =>
       'Check reached the initialization deadline$phase (${_failure(failure)}).',
     'protocol' => 'The Companion response was invalid (${_failure(failure)}).',
@@ -499,6 +539,8 @@ String _bleCheckFailure(DeviceFailure failure) {
       BleBridgeFailure.incompatibleGatt => 'The device is missing a compatible Companion service or characteristic.',
       BleBridgeFailure.authentication =>
         'Bluetooth authentication failed$phase. Check pairing in macOS.',
+      BleBridgeFailure.peerAuthorization =>
+        'The Bluetooth device denied access$phase.',
       BleBridgeFailure.authorization =>
         'Bluetooth access was denied$phase. Check Meshchan’s Bluetooth permission in macOS.',
       BleBridgeFailure.stale => 'The Bluetooth selection expired. Select a device again, or scan for it.',
@@ -506,15 +548,22 @@ String _bleCheckFailure(DeviceFailure failure) {
       BleBridgeFailure.unavailable =>
         'Bluetooth became unavailable$phase. Check Bluetooth in macOS.',
       BleBridgeFailure.disconnected =>
-        'The Bluetooth device disconnected unexpectedly$phase.',
+        'The Bluetooth device disconnected unexpectedly$disconnectPhase.'
+            '${failure.bleAuthenticationFailed ? ' Bluetooth authentication failed. Check pairing in macOS.' : ''}',
+      BleBridgeFailure.subscriptionLost =>
+        'The Bluetooth device stopped sending Companion notifications.',
+      BleBridgeFailure.capacity
+          when failure.bleStage == BleBridgeStage.receive =>
+        'Bluetooth received a Companion notification with an invalid frame length.',
       BleBridgeFailure.capacity =>
-        'Bluetooth could not carry the full Companion frame$phase.',
+        'Bluetooth could not send the full Companion frame$phase.',
+      BleBridgeFailure.receiveOverflow => 'The Bluetooth receive queue filled before Meshchan could process the notifications.',
       BleBridgeFailure.protocol =>
         'Bluetooth delivered invalid Companion data$phase.',
       BleBridgeFailure.io ||
       BleBridgeFailure.closed => 'Bluetooth failed$phase.',
       _ when failure.kind == 'disconnected' =>
-        'The Bluetooth device disconnected unexpectedly.',
+        'The Bluetooth device disconnected unexpectedly$disconnectPhase.',
       _ => 'Bluetooth Check failed (${_failure(failure)}).',
     },
   };
@@ -560,9 +609,11 @@ String _target(ConnectionTarget target) => switch (target) {
   BleTarget() => 'BLE',
 };
 
-String _source(ConnectionTarget target) => target is UsbSerialTarget
-    ? 'Source port: ${target.portPath}'
-    : 'Source target: ${_target(target)}';
+String _source(ConnectionTarget target, {String? bleLabel}) => switch (target) {
+  UsbSerialTarget() => 'Source port: ${target.portPath}',
+  BleTarget() when bleLabel != null => 'Source target: BLE $bleLabel',
+  _ => 'Source target: ${_target(target)}',
+};
 
 String _failure(DeviceFailure f) =>
     '${f.kind}${f.stage == null ? '' : ' · ${f.stage}'}${f.commandOpcode == null ? '' : ' · command ${f.commandOpcode}'}${f.expectedResponseOpcode == null ? '' : ' · expected ${f.expectedResponseOpcode}'}${f.deviceErrorCode == null ? '' : ' · device error ${f.deviceErrorCode} ${f.deviceErrorName ?? ''}'}';

@@ -37,6 +37,12 @@ void main() {
         BleBridgeStage.discover,
       ),
       ('notify', BleBridgeFailure.io, BleBridgeStage.subscribe),
+      ('unavailable', BleBridgeFailure.unavailable, BleBridgeStage.subscribe),
+      (
+        'peerAuthorization',
+        BleBridgeFailure.peerAuthorization,
+        BleBridgeStage.subscribe,
+      ),
     ]) {
       test('projects $step failure and matching release', () async {
         final fixture = await _Fixture.selected();
@@ -54,6 +60,10 @@ void main() {
             await fixture.discover([]);
           case 'notify':
             (await fixture.enable()).reply(false);
+          case 'unavailable':
+            (await fixture.enable()).fail('unavailable');
+          case 'peerAuthorization':
+            (await fixture.enable()).fail('peerAuthorization');
         }
 
         final opening = await bridge.next<BleBridgeOpenFailed>();
@@ -64,13 +74,44 @@ void main() {
         expect(terminal.stage, stage);
         expect('$opening $terminal', isNot(contains('private-device-uuid')));
         bridge.close(1);
-        await fixture.release(allowDisable: step == 'notify');
+        await fixture.release(allowDisable: stage == BleBridgeStage.subscribe);
         expect(
           (await bridge.next<BleBridgeRelease>()).release,
           BleBridgeReleaseFact.released,
         );
       });
     }
+
+    test(
+      'forced bridge retirement during notification setup has its own reason',
+      () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1);
+        await fixture.enable();
+
+        final retirement = bridge.broker.retire(peerLost: true);
+        expect(
+          (await bridge.next<BleBridgeOpenFailed>()).failure,
+          BleBridgeFailure.bridgeRetired,
+        );
+        expect(
+          (await bridge.next<BleBridgeTerminal>()).failure,
+          BleBridgeFailure.bridgeRetired,
+        );
+        bridge.close(1);
+        await fixture.release(allowDisable: true);
+        expect(
+          (await bridge.next<BleBridgeRelease>()).release,
+          BleBridgeReleaseFact.released,
+        );
+        bridge.broker.workerExited();
+        await retirement;
+      },
+    );
 
     for (final phase in [
       'createConnection',
@@ -395,6 +436,34 @@ void main() {
       expect(fixture.native.hasWaitingRequest, isFalse);
     });
 
+    for (final length in [0, BleGattTransport.maxFrameLength + 1]) {
+      test(
+        'projects invalid incoming frame length $length at receive stage',
+        () async {
+          final fixture = await _Fixture.selected();
+          final bridge = _BridgeDriver(fixture);
+          addTearDown(bridge.dispose);
+          final grant = await bridge.prepare(1);
+          bridge.commit(grant);
+          bridge.open(grant, attempt: 9);
+          final notify = await fixture.enable();
+          notify.reply(true);
+          await bridge.next<BleBridgeReady>();
+
+          await fixture.notification(Uint8List(length));
+          final terminal = await bridge.next<BleBridgeTerminal>();
+          bridge.close(9);
+          await fixture.release(allowDisable: true);
+          expect(
+            (await bridge.next<BleBridgeRelease>()).release,
+            BleBridgeReleaseFact.released,
+          );
+          expect(terminal.failure, BleBridgeFailure.capacity);
+          expect(terminal.stage, BleBridgeStage.receive);
+        },
+      );
+    }
+
     test(
       'Ready orders frames and root shares 16 credits with the mailbox',
       () async {
@@ -437,7 +506,7 @@ void main() {
         await fixture.notification(original);
         final terminal = await bridge.next<BleBridgeTerminal>();
         expect(terminal.sequence, 18);
-        expect(terminal.failure, BleBridgeFailure.capacity);
+        expect(terminal.failure, BleBridgeFailure.receiveOverflow);
         expect(fixture.discovery.canScan, isFalse);
 
         bridge.close(9);
@@ -1468,6 +1537,36 @@ void main() {
   });
 
   group('Receiving and scoped control', () {
+    for (final (error, failure) in [
+      (null, BleGattFailure.subscriptionLost),
+      (BleFailure.authentication, BleGattFailure.backend),
+    ]) {
+      test(
+        'notifying false with no bytes projects ${error?.name ?? 'subscription loss'} through the Darwin channel',
+        () async {
+          final fixture = await _Fixture.selected();
+          final link = fixture.link();
+          final frames = _Frames(link);
+          await fixture.open(link);
+          await fixture.notification(
+            null,
+            notifying: false,
+            error: error?.name,
+          );
+          await fixture.release(allowDisable: true);
+          await link.close();
+          await _settle();
+          expect(frames.values, isEmpty);
+          expect(frames.errors, [_failure(failure)]);
+          expect(
+            (frames.errors.single as BleGattException).backendFailure,
+            error,
+          );
+          await fixture.dispose();
+        },
+      );
+    }
+
     final faults = <String, Future<void> Function(_Fixture)>{
       'notification error with a value': (fixture) =>
           fixture.notification(Uint8List(1), error: 'authentication'),

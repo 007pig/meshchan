@@ -60,7 +60,12 @@ final class BleCandidate {
 }
 
 final class BleDiscoverySnapshot {
-  const BleDiscoverySnapshot._(this.phase, this.candidates, this.failure);
+  const BleDiscoverySnapshot._(
+    this.phase,
+    this.candidates,
+    this.failure, {
+    this.scanNumber,
+  });
 
   static const inactive = BleDiscoverySnapshot._(
     BleDiscoveryPhase.inactive,
@@ -72,14 +77,25 @@ final class BleDiscoverySnapshot {
   final List<BleCandidate> candidates;
   final BleDiscoveryFailure? failure;
 
+  /// Process-local scan number for display alongside candidate ordinals.
+  final int? scanNumber;
+
   bool get full => candidates.length == BleDiscoveryOwner.candidateLimit;
 
   /// A pending worker reservation leaves the previous list intact.
-  BleDiscoverySnapshot get preparing =>
-      BleDiscoverySnapshot._(BleDiscoveryPhase.preparing, candidates, null);
+  BleDiscoverySnapshot get preparing => BleDiscoverySnapshot._(
+    BleDiscoveryPhase.preparing,
+    candidates,
+    null,
+    scanNumber: scanNumber,
+  );
 
-  BleDiscoverySnapshot get stoppingReservation =>
-      BleDiscoverySnapshot._(BleDiscoveryPhase.stopping, candidates, null);
+  BleDiscoverySnapshot get stoppingReservation => BleDiscoverySnapshot._(
+    BleDiscoveryPhase.stopping,
+    candidates,
+    null,
+    scanNumber: scanNumber,
+  );
 }
 
 /// Root-local result of validating the current in-memory selection token.
@@ -208,6 +224,7 @@ final class BleDiscoveryBinding {
     _phase,
     List.unmodifiable(_candidates.values),
     releaseUnconfirmed ? BleDiscoveryFailure.releaseUnconfirmed : _failure,
+    scanNumber: _candidateGeneration,
   );
   late final changes = Stream<BleDiscoverySnapshot>.multi((listener) {
     if (_observerRetired) {

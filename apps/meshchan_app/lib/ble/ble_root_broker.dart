@@ -176,7 +176,7 @@ final class BleRootBroker {
     if (open.sequence != 1 || open.request <= 0) {
       attempt.fault(BleBridgeFailure.protocol);
     } else if (_retiring) {
-      attempt.fault(BleBridgeFailure.unavailable);
+      attempt.fault(BleBridgeFailure.bridgeRetired);
     } else if (approved == null ||
         !approved.committed ||
         approved.grant.scope != grant.scope ||
@@ -483,7 +483,7 @@ final class _RootAttempt {
     final link = _transport;
     final priorStop = link?.stopFailure;
     _beginClose(
-      priorStop == null ? BleBridgeFailure.unavailable : _projectStop(link!),
+      priorStop == null ? BleBridgeFailure.bridgeRetired : _projectStop(link!),
       link?._failureStage,
     );
   }
@@ -510,6 +510,9 @@ final class _RootAttempt {
     _closing = true;
     _lastConsumedFrame = _frameSequence;
     final pending = _write;
+    final authenticationFailed =
+        failure == BleBridgeFailure.disconnected &&
+        _transport?._stopReason?.backendFailure == BleFailure.authentication;
     if (!_openReported) {
       _openReported = true;
       _open.replies.send(
@@ -521,6 +524,7 @@ final class _RootAttempt {
           request: _open.request,
           failure: failure,
           stage: stage,
+          authenticationFailed: authenticationFailed,
         ),
       );
     }
@@ -537,6 +541,7 @@ final class _RootAttempt {
         nativeGeneration: nativeGeneration,
         failure: failure,
         stage: stage,
+        authenticationFailed: authenticationFailed,
         shutdown: _shutdown,
       ),
     );
@@ -615,12 +620,14 @@ final class _RootAttempt {
       BleBridgeFailure.disconnected,
     BleGattException(failure: BleGattFailure.incompatibleGatt) =>
       BleBridgeFailure.incompatibleGatt,
+    BleGattException(failure: BleGattFailure.subscriptionLost) =>
+      BleBridgeFailure.subscriptionLost,
     BleGattException(failure: BleGattFailure.authorization) =>
       BleBridgeFailure.authorization,
-    BleGattException(
-      failure: BleGattFailure.frameLength || BleGattFailure.receiveOverflow,
-    ) =>
+    BleGattException(failure: BleGattFailure.frameLength) =>
       BleBridgeFailure.capacity,
+    BleGattException(failure: BleGattFailure.receiveOverflow) =>
+      BleBridgeFailure.receiveOverflow,
     BleGattException(failure: BleGattFailure.selectionLost) =>
       BleBridgeFailure.stale,
     BleGattException(failure: BleGattFailure.stopped) =>
@@ -629,6 +636,8 @@ final class _RootAttempt {
       BleBridgeFailure.protocol,
     BleGattException(backendFailure: BleFailure.authentication) =>
       BleBridgeFailure.authentication,
+    BleGattException(backendFailure: BleFailure.peerAuthorization) =>
+      BleBridgeFailure.peerAuthorization,
     BleGattException(backendFailure: BleFailure.unavailable) =>
       BleBridgeFailure.unavailable,
     _ => BleBridgeFailure.io,

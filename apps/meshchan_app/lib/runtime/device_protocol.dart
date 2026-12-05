@@ -22,6 +22,9 @@ final class DeviceCheckOptions {
 
 enum DeviceCleanup { notRequired, pending, succeeded, failed }
 
+/// The first reason the worker stopped the Check.
+enum DeviceCheckCancellation { requested, stop, fault }
+
 /// No cause, stack, device text, frames or key material crosses this boundary.
 final class DeviceFailure {
   const DeviceFailure(
@@ -33,11 +36,13 @@ final class DeviceFailure {
     this.deviceErrorName,
     this.bleFailure,
     this.bleStage,
+    this.bleAuthenticationFailed = false,
   });
   factory DeviceFailure.from(Object error, {bool ble = false}) {
     final session = error is MeshCoreSessionFailure ? error : null;
     final cause = session == null ? error : session.cause;
     final bridge = cause is BleBridgeTransportException ? cause : null;
+    final disconnect = cause is BleBridgeDisconnected ? cause : null;
     return DeviceFailure(
       session?.kind.name ??
           (bridge == null ? 'observationFailed' : 'transport'),
@@ -51,7 +56,8 @@ final class DeviceFailure {
           (ble && cause is CompanionTransportDisconnected
               ? BleBridgeFailure.disconnected
               : null),
-      bleStage: bridge?.stage,
+      bleStage: disconnect?.stage ?? bridge?.stage,
+      bleAuthenticationFailed: disconnect?.authenticationFailed ?? false,
     );
   }
   final String kind;
@@ -59,6 +65,7 @@ final class DeviceFailure {
   final int? commandOpcode, expectedResponseOpcode, deviceErrorCode;
   final BleBridgeFailure? bleFailure;
   final BleBridgeStage? bleStage;
+  final bool bleAuthenticationFailed;
 }
 
 /// Historical display data only. Deliberately excludes the public key.
@@ -105,7 +112,7 @@ final class DeviceCheckSnapshot {
     required this.target,
     required this.options,
     this.state = MeshCoreSessionState.idle,
-    this.cancelApplied = false,
+    this.cancellation,
     this.sessionCleanup = DeviceCleanup.notRequired,
     this.observerCleanup = DeviceCleanup.notRequired,
     this.failure,
@@ -121,7 +128,9 @@ final class DeviceCheckSnapshot {
   final ConnectionTarget target;
   final DeviceCheckOptions options;
   final MeshCoreSessionState state;
-  final bool cancelApplied, settled;
+  final DeviceCheckCancellation? cancellation;
+  bool get cancelApplied => cancellation != null;
+  final bool settled;
   final DeviceCleanup sessionCleanup, observerCleanup;
   final DeviceFailure? failure, cleanupFailure, observerFailure;
   final DeviceInformation? info;

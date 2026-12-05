@@ -59,9 +59,12 @@ class Scenario:
         self.field(2,'0'); self.act('nav','Drafts'); self.act('nav','Device')
         self.expect('navigation-return','Selected port: None')
 
-    def ble_passive(self):
-        if not self.product.state['products'][self.mode].get('verifyPassiveBle'):
+    def _require_passive_ble(self):
+        if self.product.state['products'][self.mode].get('verifyPassiveBle') is not True:
             raise ValueError('Launch a fresh fixture with --verify-passive-ble')
+
+    def ble_passive(self):
+        self._require_passive_ble()
         for _ in range(20):
             try:
                 self.expect('ble-offline-ready', 'Storage ready')
@@ -112,6 +115,7 @@ class Scenario:
         )
 
     def ble_passive_quit(self):
+        self._require_passive_ble()
         self.act('size', '1200', '850')
         self.act('nav', 'Drafts')
         self.act('click', 'New')

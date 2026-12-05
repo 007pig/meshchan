@@ -45,7 +45,8 @@ final class FiniteDeviceCheck {
   final void Function(DeviceCheckSnapshot) publish;
   MeshCoreSession? _sessionValue;
   Future<void>? _closing;
-  bool _cancel = false, _settled = false, _gateReleased = false;
+  DeviceCheckCancellation? _cancellation;
+  bool _settled = false, _gateReleased = false;
   MeshCoreSessionState _state = MeshCoreSessionState.idle;
   DeviceCleanup _cleanup = DeviceCleanup.notRequired,
       _observer = DeviceCleanup.notRequired;
@@ -58,7 +59,7 @@ final class FiniteDeviceCheck {
     target: target,
     options: options,
     state: _state,
-    cancelApplied: _cancel,
+    cancellation: _cancellation,
     sessionCleanup: _cleanup,
     observerCleanup: _observer,
     failure: _failure,
@@ -71,10 +72,12 @@ final class FiniteDeviceCheck {
     settled: _settled,
   );
   void _emit() => publish(snapshot);
-  void cancel() {
-    if (_settled || _cancel) return;
-    _cancel = true;
-    if (_sessionValue == null) {
+  void cancel({
+    DeviceCheckCancellation reason = DeviceCheckCancellation.requested,
+  }) {
+    if (_settled || _cancellation != null) return;
+    _cancellation = reason;
+    if (_sessionValue == null && reason != DeviceCheckCancellation.fault) {
       _resultObservedAt ??= DateTime.now().toUtc();
     }
     _emit();
@@ -124,7 +127,7 @@ final class FiniteDeviceCheck {
     try {
       // A processable stop/cancel checkpoint precedes construction/open.
       await Future<void>.delayed(Duration.zero);
-      if (_cancel) return;
+      if (_cancellation != null) return;
       unowned = createTransport(target);
       _cleanup = DeviceCleanup.pending;
       final session = _sessionValue = createSession(unowned, options);
@@ -141,11 +144,11 @@ final class FiniteDeviceCheck {
         },
         onError: (Object _) {
           _observerFailure = const DeviceFailure('observationFailed');
-          cancel();
+          cancel(reason: DeviceCheckCancellation.fault);
         },
       );
       _observer = DeviceCleanup.pending;
-      if (_cancel) return;
+      if (_cancellation != null) return;
       try {
         final info = await session.connect();
         final observedAt = DateTime.now().toUtc();

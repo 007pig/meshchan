@@ -28,7 +28,7 @@ final class CompanionDeadlineExpired implements Exception {
 }
 
 /// A remote disconnect, independently observed before local shutdown.
-final class CompanionTransportDisconnected implements Exception {
+base class CompanionTransportDisconnected implements Exception {
   const CompanionTransportDisconnected();
 
   @override

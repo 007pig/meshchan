@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:meshchan_app/ble/ble_backend.dart';
+import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshchan_app/runtime/controller.dart';
@@ -13,6 +14,7 @@ import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
     show BleTarget, TcpTarget, UsbSerialTarget;
+import 'package:sqlite3/sqlite3.dart';
 
 import 'device_scenario.dart' show deviceState, require;
 import 'diagnostic_fixture.dart' show diagnosticRequest;
@@ -200,7 +202,11 @@ Future<void> main(List<String> args) async {
         snapshot.deviceCheck?.id == overflow.id &&
         snapshot.gate == DeviceGateState.free,
   );
-  require(runtime.snapshot.deviceCheck!.failure != null, '17th frame failed');
+  require(
+    runtime.snapshot.deviceCheck!.failure?.bleFailure ==
+        BleBridgeFailure.receiveOverflow,
+    '17th complete frame reported receive-queue overflow',
+  );
   require(runtime.snapshot.deviceCheck!.released, 'overflow native release');
   require(backend.attempts.last.writeCount == 0, 'no post-overflow write');
   backend.overflowOnEnable = false;
@@ -282,9 +288,9 @@ Future<void> _finish(
 
 void _report(Map<String, Object?> value) => stdout.writeln(jsonEncode(value));
 
-enum CompanionFixtureControl { exit, sendHeldReply }
+enum CompanionFixtureControl { exit, sendHeldReply, sendHeldCheckSnapshot }
 
-enum CompanionFixtureHold { prepare, commit }
+enum CompanionFixtureHold { prepare, commit, commitAndCheckSnapshot }
 
 void Function(WorkerBootstrap) companionFixtureWorker(
   SendPort observer, {
@@ -292,6 +298,9 @@ void Function(WorkerBootstrap) companionFixtureWorker(
 }) => (bootstrap) {
   final commands = ReceivePort();
   RequestReply? heldReply;
+  SnapshotEvent? heldCheckSnapshot;
+  var holdCheckSnapshot =
+      holdFirstReply == CompanionFixtureHold.commitAndCheckSnapshot;
   int? commitId;
   var intercepted = false;
   final dispatcher = WorkerDispatcher(
@@ -301,12 +310,19 @@ void Function(WorkerBootstrap) companionFixtureWorker(
           event is RequestReply &&
           switch (holdFirstReply) {
             CompanionFixtureHold.prepare => event.value is BleStartPrepared,
-            CompanionFixtureHold.commit => event.id == commitId,
+            CompanionFixtureHold.commit ||
+            CompanionFixtureHold.commitAndCheckSnapshot => event.id == commitId,
             null => false,
           }) {
         intercepted = true;
         heldReply = event;
         observer.send(holdFirstReply);
+        return;
+      }
+      if (holdCheckSnapshot &&
+          event is SnapshotEvent &&
+          event.snapshot.deviceCheck != null) {
+        heldCheckSnapshot = event;
         return;
       }
       bootstrap.events.send(event);
@@ -320,6 +336,14 @@ void Function(WorkerBootstrap) companionFixtureWorker(
     if (message == CompanionFixtureControl.sendHeldReply) {
       if (heldReply case final reply?) bootstrap.events.send(reply);
       heldReply = null;
+      return;
+    }
+    if (message == CompanionFixtureControl.sendHeldCheckSnapshot) {
+      holdCheckSnapshot = false;
+      if (heldCheckSnapshot case final snapshot?) {
+        bootstrap.events.send(snapshot);
+      }
+      heldCheckSnapshot = null;
       return;
     }
     if (message case RequestEnvelope(:final id, request: CommitBleStart())) {
@@ -352,16 +376,24 @@ enum CompanionFixtureFailure {
   connect,
   incompatible,
   authentication,
+  peerAuthorizationOnSubscribe,
+  peerAuthorizationOnWrite,
+  authenticationDisconnect,
+  authenticationDisconnectDuringSubscription,
   disconnect,
+  disconnectDuringSubscription,
+  subscriptionLost,
+  subscriptionLostFromValue,
   write,
 }
 
 final class CompanionFixtureBackend implements BleBackend {
-  CompanionFixtureBackend(this.directory) {
+  CompanionFixtureBackend(this.directory, {this.sameNamePeers = false}) {
     _events.onCancel = () => observersRetired.complete();
   }
 
   final Directory directory;
+  final bool sameNamePeers;
   final _events = StreamController<BleEvent>.broadcast(sync: true);
   final scanning = Completer<void>();
   final observersRetired = Completer<void>();
@@ -421,8 +453,21 @@ final class CompanionFixtureBackend implements BleBackend {
         peripheral: 1,
         peerIdentity: '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
         name: 'DISCOVERY_ONLY_FIXTURE',
+        rssi: sameNamePeers ? -45 : null,
       ),
     );
+    if (sameNamePeers) {
+      publish(
+        BleDiscovery(
+          nextSequence(),
+          generation: generation,
+          peripheral: 2,
+          peerIdentity: '79EAA38B-0CD2-4F81-A478-DF9789FD378E',
+          name: 'DISCOVERY_ONLY_FIXTURE',
+          rssi: -45,
+        ),
+      );
+    }
     if (!scanning.isCompleted) scanning.complete();
   }
 
@@ -443,20 +488,25 @@ final class CompanionFixtureBackend implements BleBackend {
       'bridged Open supplies native initialization and evidence cutoffs',
     );
     nativeCalls++;
-    final recorded = Process.runSync('/usr/bin/sqlite3', [
-      '-readonly',
+    final database = sqlite3.open(
       '${directory.path}/meshchan.sqlite',
-      'SELECT COUNT(*) FROM stored_runs',
-    ]);
-    require(
-      recorded.exitCode == 0,
-      'read committed registration through owned database',
+      mode: OpenMode.readOnly,
     );
+    final int registeredRuns;
+    try {
+      registeredRuns =
+          database
+                  .select('SELECT COUNT(*) AS total FROM stored_runs')
+                  .single['total']
+              as int;
+    } finally {
+      database.close();
+    }
     final attempt = CompanionFixtureConnection(
       this,
       generation,
       peripheral,
-      int.parse((recorded.stdout as String).trim()),
+      registeredRuns,
       failure,
     );
     attempts.add(attempt);
@@ -571,6 +621,18 @@ final class CompanionFixtureConnection implements BleConnection {
     if (failure == CompanionFixtureFailure.authentication) {
       throw const BleBackendException(BleFailure.authentication);
     }
+    if (failure == CompanionFixtureFailure.peerAuthorizationOnSubscribe) {
+      throw const BleBackendException(BleFailure.peerAuthorization);
+    }
+    if (failure == CompanionFixtureFailure.disconnectDuringSubscription) {
+      _disconnect();
+      return _heldEnable.future;
+    }
+    if (failure ==
+        CompanionFixtureFailure.authenticationDisconnectDuringSubscription) {
+      _disconnect(error: BleFailure.authentication);
+      return _heldEnable.future;
+    }
     if (enabled && backend.overflowOnEnable) {
       // The reply remains pending even after all synthetic notifications.
       scheduleMicrotask(() {
@@ -586,17 +648,18 @@ final class CompanionFixtureConnection implements BleConnection {
 
   void confirmSubscription() => _heldEnable.complete(true);
 
-  void _notification(Uint8List bytes) => backend.publish(
-    BleNotification(
-      backend.nextSequence(),
-      generation: generation,
-      peripheral: peripheral,
-      service: 1,
-      characteristic: 3,
-      notifying: true,
-      bytes: bytes,
-    ),
-  );
+  void _notification(Uint8List bytes, {bool notifying = true}) =>
+      backend.publish(
+        BleNotification(
+          backend.nextSequence(),
+          generation: generation,
+          peripheral: peripheral,
+          service: 1,
+          characteristic: 3,
+          notifying: notifying,
+          bytes: bytes,
+        ),
+      );
 
   @override
   Future<void> write(
@@ -620,19 +683,28 @@ final class CompanionFixtureConnection implements BleConnection {
         if (failure == CompanionFixtureFailure.write) {
           throw const BleBackendException(BleFailure.operationFailed);
         }
-        if (failure == CompanionFixtureFailure.disconnect) {
-          backend.publish(
-            BleTerminal(
-              backend.nextSequence(),
-              generation: generation,
-              peripheral: peripheral,
-              reason: BleTerminalReason.disconnected,
-              localRequested: false,
-              release: BleRelease.pending,
-            ),
-          );
-        } else if (!backend.holdResponses) {
-          replyToQuery();
+        switch (failure) {
+          case CompanionFixtureFailure.disconnect:
+            _disconnect();
+          case CompanionFixtureFailure.authenticationDisconnect:
+            _disconnect(error: BleFailure.authentication);
+          case CompanionFixtureFailure.peerAuthorizationOnWrite:
+            throw const BleBackendException(BleFailure.peerAuthorization);
+          case CompanionFixtureFailure.subscriptionLost:
+            backend.publish(
+              BleNotifyState(
+                backend.nextSequence(),
+                generation: generation,
+                peripheral: peripheral,
+                service: 1,
+                characteristic: 3,
+                notifying: false,
+              ),
+            );
+          case CompanionFixtureFailure.subscriptionLostFromValue:
+            replyToQuery(notifying: false);
+          default:
+            if (!backend.holdResponses) replyToQuery();
         }
       case 0x01:
         appStart.complete();
@@ -642,8 +714,21 @@ final class CompanionFixtureConnection implements BleConnection {
     }
   }
 
-  void replyToQuery() => _notification(
+  void _disconnect({BleFailure? error}) => backend.publish(
+    BleTerminal(
+      backend.nextSequence(),
+      generation: generation,
+      peripheral: peripheral,
+      reason: BleTerminalReason.disconnected,
+      localRequested: false,
+      release: BleRelease.pending,
+      error: error,
+    ),
+  );
+
+  void replyToQuery({bool notifying = true}) => _notification(
     Uint8List(82)..setRange(0, 8, [0x0d, 14, 25, 8, 0x78, 0x56, 0x34, 0x12]),
+    notifying: notifying,
   );
 
   void replyToAppStart() => _notification(

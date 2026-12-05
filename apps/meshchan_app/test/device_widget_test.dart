@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
@@ -29,6 +30,7 @@ class DeviceRuntime implements AppRuntime {
   List<SerialPortDescription> ports = const [];
   DeviceFailure? failure;
   Completer<void>? ack;
+  Completer<void>? cancelAck;
   ConnectionTarget? capturedTarget;
   DeviceCheckOptions? capturedOptions;
   @override
@@ -51,6 +53,7 @@ class DeviceRuntime implements AppRuntime {
   @override
   Future<void> cancelDeviceCheck(int id) async {
     cancels.add(id);
+    await cancelAck?.future;
   }
 }
 
@@ -547,6 +550,164 @@ void main() {
     expect(find.textContaining('Session cleanup: pending'), findsOneWidget);
     expect(find.text('Not connected'), findsNothing);
   });
+  testWidgets('Tab focus is exposed on enabled Device Check controls', (
+    tester,
+  ) async {
+    model.selectMode(DeviceConnectionMode.tcp);
+    model.host.text = 'device.example';
+    model.port.text = '434';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    final startup = find.widgetWithText(
+      TextField,
+      'Startup delay (milliseconds)',
+    );
+    final check = find.bySemanticsLabel('Check device');
+    final cancel = find.bySemanticsLabel('Cancel check');
+    await tester.ensureVisible(startup);
+    await tester.tap(startup);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(check),
+      isSemantics(
+        label: 'Check device',
+        isButton: true,
+        isFocusable: true,
+        isFocused: true,
+        hasEnabledState: true,
+        isEnabled: true,
+        hasFocusAction: true,
+        hasTapAction: true,
+      ),
+    );
+
+    runtime.ack = Completer<void>();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(runtime.starts, 1);
+    await tester.tap(startup);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(cancel),
+      isSemantics(
+        label: 'Cancel check',
+        isButton: true,
+        isFocusable: true,
+        isFocused: true,
+        hasEnabledState: true,
+        isEnabled: true,
+        hasFocusAction: true,
+        hasTapAction: true,
+      ),
+    );
+    runtime.ack!.complete();
+    await tester.pumpAndSettle();
+  });
+
+  for (final snapshotFirst in [false, true]) {
+    testWidgets(
+      'matching Cancel snapshot prevails with snapshotFirst=$snapshotFirst',
+      (tester) async {
+        model.selectMode(DeviceConnectionMode.tcp);
+        model.host.text = 'device.example';
+        model.port.text = '434';
+        await model.check();
+        void publish({required bool applied}) {
+          runtime.snapshot = RuntimeSnapshot(
+            generation: 1,
+            phase: RuntimePhase.ready,
+            gate: DeviceGateState.occupied,
+            deviceCheck: DeviceCheckSnapshot(
+              id: model.handle!.id,
+              target: model.checkTarget!,
+              options: const DeviceCheckOptions(),
+              cancellation: applied ? DeviceCheckCancellation.requested : null,
+            ),
+          );
+          runtime.states.add(runtime.snapshot);
+        }
+
+        publish(applied: false);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: DeviceView(model: model)),
+          ),
+        );
+        final received = find.text(
+          'The Check received the cancellation request.',
+        );
+        final unknown = find.text(
+          'Meshchan could not confirm that Cancel was received.',
+        );
+        runtime.cancelAck = Completer<void>();
+        final cancellation = model.cancel();
+        if (snapshotFirst) publish(applied: true);
+        runtime.cancelAck!.completeError(
+          const RuntimeFault(host: CoordinationFault.requestUnknown),
+        );
+        await cancellation;
+        await tester.pump();
+        expect(unknown, snapshotFirst ? findsNothing : findsOneWidget);
+        expect(received, snapshotFirst ? findsOneWidget : findsNothing);
+        publish(applied: true);
+        await tester.pump();
+        expect(received, findsOneWidget);
+        expect(unknown, findsNothing);
+      },
+    );
+  }
+
+  testWidgets(
+    'fault teardown preserves unknown results and prior Check cancellation',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: model)),
+        ),
+      );
+      final target = BleTarget(selectionId: 'stopped-before-session');
+      for (final (reason, failure, result) in [
+        (DeviceCheckCancellation.fault, null, 'The Check result is unknown.'),
+        (
+          DeviceCheckCancellation.fault,
+          const DeviceFailure('canceled'),
+          'The Check result is unknown.',
+        ),
+        (DeviceCheckCancellation.requested, null, 'Check canceled.'),
+      ]) {
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.fault,
+          deviceCheck: DeviceCheckSnapshot(
+            id: 1,
+            target: target,
+            options: const DeviceCheckOptions(),
+            cancellation: reason,
+            failure: failure,
+            settled: true,
+            gateReleased: true,
+          ),
+        );
+        runtime.states.add(runtime.snapshot);
+        await tester.pump();
+        expect(find.text(result), findsOneWidget);
+        expect(
+          find.text('The Check received the cancellation request.'),
+          findsNothing,
+        );
+        expect(
+          find.text('The Check’s device gate was released.'),
+          findsOneWidget,
+        );
+      }
+    },
+  );
+
   testWidgets(
     'BLE result time, historical information and release are independent',
     (tester) async {
@@ -564,13 +725,14 @@ void main() {
         required int id,
         required DeviceGateState gate,
         required BleBridgeReleaseFact bridge,
+        RuntimePhase phase = RuntimePhase.ready,
         bool released = false,
         DeviceInformation? result,
         DeviceFailure? failure,
       }) {
         runtime.snapshot = RuntimeSnapshot(
           generation: 1,
-          phase: RuntimePhase.ready,
+          phase: phase,
           gate: gate,
           lastDeviceInfo: info,
           deviceCheck: DeviceCheckSnapshot(
@@ -636,6 +798,28 @@ void main() {
       expect(find.textContaining('device gate were released'), findsNothing);
       publish(
         id: 1,
+        gate: DeviceGateState.occupied,
+        bridge: BleBridgeReleaseFact.released,
+        result: info,
+        failure: const DeviceFailure(
+          'transport',
+          bleFailure: BleBridgeFailure.bridgeRetired,
+        ),
+        phase: RuntimePhase.fault,
+      );
+      await tester.pump();
+      expect(
+        find.text('Check succeeded. Device information received.'),
+        findsOneWidget,
+      );
+      expect(find.text('The Check result is unknown.'), findsNothing);
+      expect(
+        find.text('Check resource release is unconfirmed.'),
+        findsOneWidget,
+      );
+      expect(tester.widget<Text>(history).data, historicalText);
+      publish(
+        id: 1,
         gate: DeviceGateState.free,
         bridge: BleBridgeReleaseFact.released,
         released: true,
@@ -645,6 +829,13 @@ void main() {
       expect(find.textContaining('device gate were released'), findsOneWidget);
 
       for (final (failure, message) in [
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.unavailable,
+          ),
+          'Bluetooth became unavailable. Check Bluetooth in macOS.',
+        ),
         (
           const DeviceFailure(
             'transport',
@@ -663,11 +854,74 @@ void main() {
         ),
         (
           const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.peerAuthorization,
+            bleStage: BleBridgeStage.subscribe,
+          ),
+          'The Bluetooth device denied access while enabling Companion notifications.',
+        ),
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.authorization,
+          ),
+          'Check Meshchan’s Bluetooth permission in macOS.',
+        ),
+        (
+          const DeviceFailure(
             'disconnected',
             bleFailure: BleBridgeFailure.disconnected,
+            stage: 'opening',
+            bleStage: BleBridgeStage.subscribe,
+          ),
+          'disconnected unexpectedly while enabling Companion notifications',
+        ),
+        (
+          const DeviceFailure(
+            'disconnected',
+            bleFailure: BleBridgeFailure.disconnected,
+            stage: 'initializing',
+          ),
+          'disconnected unexpectedly during Companion initialization.',
+        ),
+        (
+          const DeviceFailure(
+            'disconnected',
+            bleFailure: BleBridgeFailure.disconnected,
+            stage: 'initializing',
+            bleAuthenticationFailed: true,
+          ),
+          'disconnected unexpectedly during Companion initialization. Bluetooth authentication failed. Check pairing in macOS.',
+        ),
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.subscriptionLost,
             bleStage: BleBridgeStage.receive,
           ),
-          'disconnected unexpectedly while receiving a Companion response',
+          'stopped sending Companion notifications',
+        ),
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.receiveOverflow,
+          ),
+          'The Bluetooth receive queue filled before Meshchan could process the notifications.',
+        ),
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.capacity,
+            bleStage: BleBridgeStage.receive,
+          ),
+          'Bluetooth received a Companion notification with an invalid frame length.',
+        ),
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.capacity,
+          ),
+          'Bluetooth could not send the full Companion frame.',
         ),
         (
           const DeviceFailure(
@@ -675,7 +929,7 @@ void main() {
             stage: 'initializing',
             commandOpcode: 22,
           ),
-          'timed out waiting for a Companion response (requestTimeout · initializing · command 22)',
+          'reached the Companion request deadline (requestTimeout · initializing · command 22)',
         ),
       ]) {
         publish(

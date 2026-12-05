@@ -21,6 +21,7 @@ enum BleAuthorization {
 enum BleFailure {
   operationFailed,
   authentication,
+  peerAuthorization,
   unavailable,
   invalidState,
   aborted,

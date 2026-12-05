@@ -15,13 +15,17 @@ import '../runtime/protocol.dart';
 
 enum DeviceConnectionMode { usb, tcp, ble }
 
+// Discovery keeps insertion order for the lifetime of the scan.
+String bleCandidateLabel(BleCandidate candidate, int index) =>
+    '${candidate.name} (device ${index + 1})';
+
 /// Application-session selection and raw inputs. Widgets own no check lifetime.
 final class DeviceModel extends ChangeNotifier {
   DeviceModel(this.runtime) {
     for (final c in inputs) {
       c.addListener(_changed);
     }
-    _states = runtime.changes.listen((_) => _notify());
+    _states = runtime.changes.listen(_observeRuntimeState);
     _bleStates = _controller?.bleChanges?.listen((_) => _notify());
   }
   final AppRuntime runtime;
@@ -58,6 +62,37 @@ final class DeviceModel extends ChangeNotifier {
   DateTime? checkRequestedAt, checkRequestResolvedAt;
   ({BleCandidateId candidate, BleTarget target})? _bleSelection;
 
+  // Display labels are captured locally and follow the request and observation.
+  String? _checkBleLabel;
+  String? get checkBleLabel => _checkBleLabel;
+  ({ConnectionTarget target, DateTime observedAt, String label})?
+  _lastBleInfoSource;
+
+  void _observeRuntimeState(RuntimeSnapshot state) {
+    final attempt = state.deviceCheck;
+    final info = attempt?.info;
+    final label = _checkBleLabel;
+    if (label != null && info != null && attempt?.id == handle?.id) {
+      _lastBleInfoSource = (
+        target: info.target,
+        observedAt: info.observedAt,
+        label: label,
+      );
+    }
+    _notify();
+  }
+
+  String? get lastBleInfoLabel {
+    final source = _lastBleInfoSource;
+    final info = snapshot.lastDeviceInfo;
+    if (source != null &&
+        info?.target == source.target &&
+        info?.observedAt == source.observedAt) {
+      return source.label;
+    }
+    return null;
+  }
+
   RuntimeSnapshot get snapshot => runtime.snapshot;
   DeviceCheckSnapshot? get checkAttempt {
     final attempt = snapshot.deviceCheck;
@@ -77,6 +112,17 @@ final class DeviceModel extends ChangeNotifier {
   BleCandidateId? get selectedBleCandidate {
     final selection = _bleSelection;
     return selection?.target == bleTarget ? selection?.candidate : null;
+  }
+
+  String? get selectedBleLabel {
+    final scan = bleSnapshot;
+    final id = selectedBleCandidate;
+    final scanNumber = scan?.scanNumber;
+    if (scan == null || scanNumber == null || id == null) return null;
+    final index = scan.candidates.indexWhere((row) => identical(row.id, id));
+    if (index < 0) return null;
+    final label = bleCandidateLabel(scan.candidates[index], index);
+    return '$label · Scan $scanNumber';
   }
 
   bool get composing => inputs.any(
@@ -281,11 +327,12 @@ final class DeviceModel extends ChangeNotifier {
     cancelFailure = null;
     cancelRequested = null;
     handle = null;
+    _checkBleLabel = target is BleTarget ? selectedBleLabel : null;
     checkRequestedAt = DateTime.now();
     checkRequestResolvedAt = null;
     try {
       final next = handle = runtime.startDeviceCheck(target, checkOptions);
-      _notify();
+      _observeRuntimeState(snapshot);
       await next.accepted;
     } catch (e) {
       checkRequestFailure = RuntimeFault.from(e);

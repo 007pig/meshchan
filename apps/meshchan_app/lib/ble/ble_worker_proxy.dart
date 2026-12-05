@@ -152,16 +152,15 @@ final class BleWorkerBridge {
     switch (message) {
       case BleBridgePeerRetired(runtime: final runtime)
           when runtime == endpoint.runtime && !_peerRetired:
+        const retirement = BleBridgeTransportException(
+          BleBridgeFailure.bridgeRetired,
+        );
         _peerRetired = true;
         final pending = _preflight;
         _preflight = null;
-        pending?.result.completeError(
-          const BleBridgeTransportException(BleBridgeFailure.unavailable),
-        );
+        pending?.result.completeError(retirement);
         _approved = _committed = null;
-        _opened?._fail(
-          const BleBridgeTransportException(BleBridgeFailure.unavailable),
-        );
+        _opened?._fail(retirement);
         onPeerRetired();
       case BleBridgePreflightResult():
         _receivePreflight(message);
@@ -476,7 +475,11 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
           _expire(pending);
         } else {
           _fail(
-            _transportError(message.failure, message.stage),
+            _transportError(
+              message.failure,
+              stage: message.stage,
+              authenticationFailed: message.authenticationFailed,
+            ),
             notifySubscriber: shutdown == null,
           );
         }
@@ -525,7 +528,11 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
       _expire(pending);
     } else {
       _fail(
-        _transportError(message.failure, message.stage),
+        _transportError(
+          message.failure,
+          stage: message.stage,
+          authenticationFailed: message.authenticationFailed,
+        ),
         notifySubscriber: false,
       );
     }
@@ -579,7 +586,10 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     } else if (deadlineClock.now() >= pending.deadline.cutoff) {
       _expire(pending);
     } else if (message.failure case final failure?) {
-      _fail(_transportError(failure, message.stage), notifySubscriber: false);
+      _fail(
+        _transportError(failure, stage: message.stage),
+        notifySubscriber: false,
+      );
     } else {
       pending.timer?.cancel();
       pending.result.complete();
@@ -594,9 +604,12 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     notifySubscriber: pending.result.isCompleted,
   );
 
-  Object _transportError(BleBridgeFailure reason, [BleBridgeStage? stage]) =>
-      reason == BleBridgeFailure.disconnected
-      ? const CompanionTransportDisconnected()
+  Object _transportError(
+    BleBridgeFailure reason, {
+    BleBridgeStage? stage,
+    bool authenticationFailed = false,
+  }) => reason == BleBridgeFailure.disconnected
+      ? BleBridgeDisconnected(stage, authenticationFailed: authenticationFailed)
       : BleBridgeTransportException(reason, stage);
 
   void _protocolFailure() =>

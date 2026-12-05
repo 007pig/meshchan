@@ -432,7 +432,10 @@ final class WorkerDispatcher {
             error: const RuntimeFault(host: CoordinationFault.staleRequest),
           );
         } else {
-          if (!_check!.snapshot.settled) _ble?.markCancellation(id);
+          final status = _check!.snapshot;
+          if (!status.settled && !status.cancelApplied) {
+            _ble?.markCancellation(id);
+          }
           _check!.cancel();
           _reply(id, value: const Accepted());
         }
@@ -706,7 +709,10 @@ final class WorkerDispatcher {
     }
   }
 
-  void _stopNow({bool permanent = true}) {
+  void _stopNow({
+    bool permanent = true,
+    DeviceCheckCancellation checkCancellation = DeviceCheckCancellation.stop,
+  }) {
     if (permanent) _permanentStop = true;
     _stop = true;
     _paused = true;
@@ -714,7 +720,7 @@ final class WorkerDispatcher {
     _retirePreparation(CoordinationFault.stopped);
     _attempt?.canceled = true;
     _adapter?.cancel();
-    _check?.cancel();
+    _check?.cancel(reason: checkCancellation);
     if (_scan case final scan?) {
       send(
         BleScanStopRequested(bootstrap.generation, scan.requestId, scan.lease),
@@ -728,7 +734,7 @@ final class WorkerDispatcher {
 
   void _blePeerRetired() {
     _rootRetired = true;
-    _stopNow();
+    _stopNow(checkCancellation: DeviceCheckCancellation.fault);
     _shutdown ??= _close();
   }
 

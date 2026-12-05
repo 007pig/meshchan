@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
+import 'package:meshcore_link/meshcore_link.dart' show BleTarget;
 
 import 'widgets/selectable_label.dart';
 
@@ -355,7 +356,9 @@ class _NavigationState extends State<_Navigation> {
                                 Text('Owner: ${state!.owner.name}'),
                               if (state?.deviceCheck case final check?)
                                 Text(
-                                  'Device check ${check.id}: ${check.state.name} · session cleanup ${check.sessionCleanup.name} · host cleanup ${check.observerCleanup.name}',
+                                  'Device check ${check.id}: '
+                                  '${state!.phase == RuntimePhase.fault && check.target is BleTarget ? 'last observed ' : ''}'
+                                  '${check.state.name} · session cleanup ${check.sessionCleanup.name} · host cleanup ${check.observerCleanup.name}',
                                 ),
                               if (state?.error case final error?)
                                 Text(

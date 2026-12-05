@@ -3,6 +3,9 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_app/device/model.dart';
+import 'package:meshchan_app/device/view.dart';
 import 'package:meshchan_app/drafts/editor.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/runtime/controller.dart';
@@ -203,6 +206,147 @@ void main() {
       dir.deleteSync(recursive: true);
     },
   );
+
+  test('a host fault before dispatch preserves the cause of a queued Check rejection', () async {
+    final runtime = RuntimeController(
+      resolveDirectory: () async => throw StateError('Worker must not start.'),
+    );
+    addTearDown(runtime.shutdown);
+    final check = runtime.startDeviceCheck(
+      TcpTarget(host: 'device.example', port: 5000),
+      const DeviceCheckOptions(),
+    );
+    final rejected = expectLater(
+      check.accepted,
+      throwsA(
+        isA<RuntimeFault>().having(
+          (fault) => fault.host,
+          'host',
+          CoordinationFault.observationFailed,
+        ),
+      ),
+    );
+    runtime.reportHostFailure();
+    await rejected;
+    expect(runtime.snapshot.deviceCheck, isNull);
+  });
+
+  test(
+    'a startup timeout refuses a queued Check before worker dispatch',
+    () async {
+      final directory = Completer<String>();
+      final runtime = RuntimeController(
+        resolveDirectory: () => directory.future,
+        deadline: const Duration(milliseconds: 100),
+      );
+      final starting = runtime.start();
+      addTearDown(() async {
+        directory.complete('/unused');
+        await starting;
+        final outcome = await runtime.shutdown();
+        expect(outcome.canExit, isTrue);
+        expect(outcome.workerWasSpawned, isFalse);
+      });
+      final check = runtime.startDeviceCheck(
+        TcpTarget(host: 'device.example', port: 5000),
+        const DeviceCheckOptions(),
+      );
+
+      await expectLater(
+        check.accepted,
+        throwsA(
+          isA<RuntimeFault>().having(
+            (fault) => fault.host,
+            'Check fault',
+            CoordinationFault.checkDispatchTimeout,
+          ),
+        ),
+      );
+      expect(runtime.snapshot.error?.host, CoordinationFault.requestUnknown);
+      expect(runtime.snapshot.deviceCheck, isNull);
+    },
+  );
+
+  for (final mode in [DeviceConnectionMode.usb, DeviceConnectionMode.tcp]) {
+    testWidgets(
+      'a fault during ${mode.name.toUpperCase()} Check acknowledgment preserves its result',
+      (tester) async {
+        final (runtime, model, commands) = (await tester.runAsync(() async {
+          final directory = await Directory.systemTemp.createTemp(
+            'meshchan-check-ack-',
+          );
+          final port = ReceivePort();
+          final ready = port.first;
+          final runtime = RuntimeController(
+            resolveDirectory: () async => directory.path,
+            entry: deviceFixtureEntry(port.sendPort, delayAck: true),
+          );
+          final model = DeviceModel(runtime);
+          SendPort? commands;
+          addTearDown(() async {
+            model.dispose();
+            commands?.send(DeviceFixtureControl.release);
+            expect((await runtime.shutdown()).canExit, isTrue);
+            port.close();
+            await directory.delete(recursive: true);
+          });
+          await runtime.start();
+          commands = ((await ready) as DeviceFixtureReady).commands;
+          model.selectMode(mode);
+          if (mode == DeviceConnectionMode.usb) {
+            await model.refresh();
+            model.select(model.ports.first.path);
+          } else {
+            model.host.text = 'device.example';
+            model.port.text = '5000';
+          }
+          return (runtime, model, commands);
+        }))!;
+        final (start, info) = (await tester.runAsync(() async {
+          final start = model.check();
+          await deviceState(runtime, (s) => s.deviceCheck?.info != null);
+          return (start, model.checkAttempt!.info!);
+        }))!;
+        expect(model.starting, isTrue);
+        expect(model.checkAttempt?.sessionCleanup, DeviceCleanup.pending);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: DeviceView(model: model)),
+          ),
+        );
+
+        runtime.reportHostFailure();
+        await tester.runAsync(() async => start);
+        await tester.pump();
+        expect(find.textContaining('Check could not start'), findsNothing);
+        expect(
+          find.textContaining('The Check start acknowledgment is unknown.'),
+          findsOneWidget,
+        );
+        expect(find.text('Last successful device information'), findsOneWidget);
+        expect(
+          model.checkRequestFailure?.host,
+          CoordinationFault.requestUnknown,
+        );
+        expect(
+          runtime.snapshot.error?.host,
+          CoordinationFault.observationFailed,
+        );
+        expect(model.checkAttempt?.info?.observedAt, info.observedAt);
+
+        await tester.runAsync(() async {
+          commands.send(DeviceFixtureControl.release);
+          await deviceState(
+            runtime,
+            (s) => s.deviceCheck?.gateReleased == true,
+          );
+        });
+        await tester.pump();
+        expect(find.text('Last successful device information'), findsOneWidget);
+        expect(model.checkAttempt?.info?.observedAt, info.observedAt);
+      },
+    );
+  }
 
   test('Quit observation times out while TCP cleanup owns the gate', () async {
     final dir = Directory.systemTemp.createTempSync('meshchan-tcp-quit-');

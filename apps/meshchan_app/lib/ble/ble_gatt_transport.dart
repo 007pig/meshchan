@@ -7,6 +7,7 @@ enum BleGattFailure {
   deadline,
   evidenceExpired,
   incompatibleGatt,
+  subscriptionLost,
   frameLength,
   receiveOverflow,
   stopped,
@@ -582,10 +583,8 @@ final class BleGattTransport implements CompanionTransport {
     if (!_closing) {
       if (event.localRequested) {
         _stop();
-      } else if (event.error == BleFailure.authentication) {
-        _stop(_backendError(BleFailure.authentication));
       } else if (event.reason == BleTerminalReason.disconnected) {
-        _stop(const BleGattException(BleGattFailure.disconnected));
+        _stop(BleGattException(BleGattFailure.disconnected, event.error));
       } else {
         _stop(
           _backendError(
@@ -615,18 +614,22 @@ final class BleGattTransport implements CompanionTransport {
     }
     final error = event.error;
     if (error != null || !event.notifying) {
+      final subscriptionLost = _ready && !event.notifying && error == null;
       _stop(
-        _backendError(error ?? BleFailure.invalidState),
-        event is BleNotifyState || !_ready
-            ? BleBridgeStage.subscribe
-            : BleBridgeStage.receive,
+        subscriptionLost
+            ? const BleGattException(BleGattFailure.subscriptionLost)
+            : _backendError(error ?? BleFailure.invalidState),
+        _ready ? BleBridgeStage.receive : BleBridgeStage.subscribe,
       );
       return;
     }
     if (event is! BleNotification) return;
     final bytes = event.bytes;
     if (bytes == null || bytes.isEmpty || bytes.length > maxFrameLength) {
-      _stop(const BleGattException(BleGattFailure.frameLength));
+      _stop(
+        const BleGattException(BleGattFailure.frameLength),
+        BleBridgeStage.receive,
+      );
     } else if (_received.length + (_outstandingWorkerFrames?.call() ?? 0) >=
         receiveLimit) {
       _stop(const BleGattException(BleGattFailure.receiveOverflow));

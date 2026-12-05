@@ -475,7 +475,7 @@ final class RuntimeController implements AppRuntime {
         // These envelopes keep original order and ID. Stop intent never needs
         // the UI or directory resolver to rediscover it after the handshake.
         for (final request in _queued) {
-          _commands!.send(request);
+          _dispatchRequest(event.commands, request);
         }
         _queued.clear();
         _sendShutdownIfPossible();
@@ -611,8 +611,7 @@ final class RuntimeController implements AppRuntime {
     );
     _changes.add(_snapshot);
     for (final pending in _pending.values) {
-      pending.timer.cancel();
-      pending.completer.completeError(error);
+      pending.failWithoutReply(error);
     }
     _pending.clear();
     _queued.clear();
@@ -770,18 +769,31 @@ final class RuntimeController implements AppRuntime {
     final timer =
         prepareTimer ??
         Timer(deadline, () => _fail(CoordinationFault.requestUnknown));
+    final startsCheck =
+        request is StartDeviceCheck ||
+        (request is CommitBleStart &&
+            request.prepared.scope.kind == BleBridgeStartKind.check);
     _pending[id] = _Pending(
       completion,
       timer,
       beginDecision: request is BeginDraftDecision ? request.decision : null,
+      checkStartDispatch: startsCheck ? _CheckStartDispatch.queued : null,
     );
     final message = RequestEnvelope(generation, id, request);
     if (_commands case final commands?) {
-      commands.send(message);
+      _dispatchRequest(commands, message);
     } else {
       _queued.add(message);
     }
     return completion.future;
+  }
+
+  void _dispatchRequest(SendPort commands, RequestEnvelope envelope) {
+    commands.send(envelope);
+    if (_pending[envelope.id] case final pending?
+        when pending.checkStartDispatch == _CheckStartDispatch.queued) {
+      pending.checkStartDispatch = _CheckStartDispatch.sent;
+    }
   }
 
   Future<ReplyValue> _prepareBleStart(DeviceStartRequest start) async {
@@ -795,6 +807,7 @@ final class RuntimeController implements AppRuntime {
         _retirePreparingStart(CoordinationFault.bleAdmissionTimeout);
       }
     });
+    final BleStartPrepared prepared;
     try {
       final reply = await _sendRequest(
         PrepareBleStart(start, cutoff),
@@ -817,13 +830,18 @@ final class RuntimeController implements AppRuntime {
         _retirePreparingStart(CoordinationFault.bleAdmissionTimeout);
         throw const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout);
       }
-      // The next send is the side-effecting boundary. It uses the ordinary
-      // unknown-outcome request policy and never reuses the Prepare timer.
-      _preparingStart = null;
-      return await _sendRequest(CommitBleStart(reply));
+      prepared = reply;
+    } on RuntimeFault catch (fault) {
+      if (fault.host != CoordinationFault.requestUnknown) rethrow;
+      throw RuntimeFault(
+        host: CoordinationFault.bleAdmissionInterrupted,
+        cleanupUnconfirmed: fault.cleanupUnconfirmed,
+      );
     } finally {
       if (identical(_preparingStart, prepare)) _preparingStart = null;
     }
+    // Commit can start the operation and uses its own acknowledgment timer.
+    return _sendRequest(CommitBleStart(prepared));
   }
 
   void _retirePreparingStart(CoordinationFault fault) {
@@ -1203,8 +1221,7 @@ final class RuntimeController implements AppRuntime {
   Future<void> _disposeClientPorts() async {
     _disposed = true;
     for (final p in _pending.values) {
-      p.timer.cancel();
-      p.completer.completeError(
+      p.failWithoutReply(
         const RuntimeFault(host: CoordinationFault.workerExited),
       );
     }
@@ -1222,11 +1239,38 @@ final class RuntimeController implements AppRuntime {
   }
 }
 
+enum _CheckStartDispatch { queued, sent }
+
 final class _Pending {
-  const _Pending(this.completer, this.timer, {this.beginDecision});
+  _Pending(
+    this.completer,
+    this.timer, {
+    this.beginDecision,
+    this.checkStartDispatch,
+  });
   final Completer<ReplyValue> completer;
   final Timer timer;
   final DraftDecision? beginDecision;
+  _CheckStartDispatch? checkStartDispatch;
+
+  void failWithoutReply(RuntimeFault fault) {
+    timer.cancel();
+    final host = switch (checkStartDispatch) {
+      _CheckStartDispatch.sent => CoordinationFault.requestUnknown,
+      _CheckStartDispatch.queued
+          when fault.host == CoordinationFault.requestUnknown =>
+        CoordinationFault.checkDispatchTimeout,
+      _ => null,
+    };
+    completer.completeError(
+      host == null
+          ? fault
+          : RuntimeFault(
+              host: host,
+              cleanupUnconfirmed: fault.cleanupUnconfirmed,
+            ),
+    );
+  }
 }
 
 final class _PreparingStart {

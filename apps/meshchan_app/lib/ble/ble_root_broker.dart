@@ -321,8 +321,9 @@ final class _RootAttempt {
     _transport = transport;
     _frames = transport.frames.listen(
       _sendFrame,
-      onError: (Object error) => fault(_project(error)),
-      onDone: () => fault(_projectStop(transport)),
+      onError: (Object error) =>
+          fault(_project(error), transport._failureStage),
+      onDone: () => fault(_projectStop(transport), transport._failureStage),
     );
     unawaited(_openNative(transport));
   }
@@ -352,7 +353,7 @@ final class _RootAttempt {
         ),
       );
     } catch (error) {
-      fault(_project(error));
+      fault(_project(error), transport._failureStage);
     }
   }
 
@@ -450,11 +451,15 @@ final class _RootAttempt {
       _reportWrite(record);
       if (record.settled) _write = null;
     } catch (error) {
-      fault(_project(error));
+      fault(_project(error), _transport?._failureStage);
     }
   }
 
-  void _reportWrite(_RootWrite record, [BleBridgeFailure? failure]) {
+  void _reportWrite(
+    _RootWrite record, [
+    BleBridgeFailure? failure,
+    BleBridgeStage? stage,
+  ]) {
     if (record.reported) return;
     record.reported = true;
     _open.replies.send(
@@ -465,18 +470,21 @@ final class _RootAttempt {
         nativeGeneration: nativeGeneration,
         write: record.id,
         failure: failure,
+        stage: stage,
         timeout: failure == BleBridgeFailure.expired ? record.timeout : null,
       ),
     );
   }
 
-  void fault(BleBridgeFailure failure) => _beginClose(failure);
+  void fault(BleBridgeFailure failure, [BleBridgeStage? stage]) =>
+      _beginClose(failure, stage);
 
   void peerLost() {
     final link = _transport;
     final priorStop = link?.stopFailure;
     _beginClose(
       priorStop == null ? BleBridgeFailure.unavailable : _projectStop(link!),
+      link?._failureStage,
     );
   }
 
@@ -491,12 +499,13 @@ final class _RootAttempt {
       }
       _beginClose(
         stopped == null ? BleBridgeFailure.closed : _projectStop(_transport!),
+        _transport?._failureStage,
       );
     }
     _sendRelease();
   }
 
-  void _beginClose(BleBridgeFailure failure) {
+  void _beginClose(BleBridgeFailure failure, [BleBridgeStage? stage]) {
     if (_closing) return;
     _closing = true;
     _lastConsumedFrame = _frameSequence;
@@ -511,13 +520,14 @@ final class _RootAttempt {
           nativeGeneration: nativeGeneration,
           request: _open.request,
           failure: failure,
+          stage: stage,
         ),
       );
     }
     // Deliver a matching typed expiry before its derived terminal. For an
     // independent remote failure the terminal precedes the write abort.
     if (pending != null && failure == BleBridgeFailure.expired) {
-      _reportWrite(pending, failure);
+      _reportWrite(pending, failure, stage);
     }
     _open.replies.send(
       BleBridgeTerminal(
@@ -526,10 +536,11 @@ final class _RootAttempt {
         sequence: ++_dataSequence,
         nativeGeneration: nativeGeneration,
         failure: failure,
+        stage: stage,
         shutdown: _shutdown,
       ),
     );
-    if (pending != null) _reportWrite(pending, failure);
+    if (pending != null) _reportWrite(pending, failure, stage);
     unawaited(_finishClose());
   }
 
@@ -592,7 +603,7 @@ final class _RootAttempt {
   }
 
   static BleBridgeFailure _projectStop(BleGattTransport transport) => _project(
-    BleGattException(transport.stopFailure ?? BleGattFailure.stopped),
+    transport._stopReason ?? const BleGattException(BleGattFailure.stopped),
   );
 
   static BleBridgeFailure _project(Object error) => switch (error) {
@@ -602,6 +613,10 @@ final class _RootAttempt {
       BleBridgeFailure.evidenceExpired,
     BleGattException(failure: BleGattFailure.disconnected) =>
       BleBridgeFailure.disconnected,
+    BleGattException(failure: BleGattFailure.incompatibleGatt) =>
+      BleBridgeFailure.incompatibleGatt,
+    BleGattException(failure: BleGattFailure.authorization) =>
+      BleBridgeFailure.authorization,
     BleGattException(
       failure: BleGattFailure.frameLength || BleGattFailure.receiveOverflow,
     ) =>
@@ -612,6 +627,10 @@ final class _RootAttempt {
       BleBridgeFailure.closed,
     BleGattException(backendFailure: BleFailure.protocol) =>
       BleBridgeFailure.protocol,
+    BleGattException(backendFailure: BleFailure.authentication) =>
+      BleBridgeFailure.authentication,
+    BleGattException(backendFailure: BleFailure.unavailable) =>
+      BleBridgeFailure.unavailable,
     _ => BleBridgeFailure.io,
   };
 }

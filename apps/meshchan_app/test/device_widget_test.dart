@@ -3,6 +3,7 @@ import 'dart:ui' show PointerDeviceKind;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/device/view.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
@@ -270,6 +271,10 @@ void main() {
       );
       expect(runtime.enumerations, 0);
       expect(find.text('Not connected'), findsOneWidget);
+      expect(
+        find.text('Bluetooth discovery is unavailable in this app.'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('Refresh'));
       await tester.pumpAndSettle();
       expect(model.selected, null);
@@ -449,6 +454,249 @@ void main() {
       expect(tester.takeException(), isNull);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+  testWidgets('pending Check still accepts Cancel after the view is rebuilt', (
+    tester,
+  ) async {
+    model.selectMode(DeviceConnectionMode.tcp);
+    model.host.text = 'device.example';
+    model.port.text = '434';
+    runtime.snapshot = RuntimeSnapshot(
+      generation: 1,
+      phase: RuntimePhase.ready,
+      deviceCheck: DeviceCheckSnapshot(
+        id: 99,
+        target: TcpTarget(host: 'previous.example', port: 434),
+        options: const DeviceCheckOptions(),
+        settled: true,
+      ),
+    );
+    final check = find.text('Check device');
+    final cancel = find.widgetWithText(TextButton, 'Cancel check');
+    Future<void> showDevice() => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    await showDevice();
+    expect(
+      find.textContaining('Check 99 · TCP previous.example'),
+      findsOneWidget,
+    );
+    runtime.ack = Completer<void>();
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pump();
+    expect(
+      find.textContaining('Check 99 · TCP previous.example'),
+      findsNothing,
+    );
+    expect(
+      find.text('Check requested. Waiting for admission…'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await showDevice();
+    await tester.ensureVisible(cancel);
+    expect(tester.widget<TextButton>(cancel).onPressed, isNotNull);
+    await tester.tap(cancel);
+    await tester.pump();
+    expect(
+      find.text('Cancel requested. Waiting for the Check to respond…'),
+      findsOneWidget,
+    );
+    expect(runtime.cancels, [1]);
+    expect(tester.widget<TextButton>(cancel).onPressed, isNull);
+    runtime.ack!.completeError(
+      const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('preparation timed out'), findsOneWidget);
+    expect(find.textContaining('Request status observed:'), findsOneWidget);
+    expect(
+      find.textContaining('Check 99 · TCP previous.example'),
+      findsNothing,
+    );
+
+    runtime.ack = Completer<void>();
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pump();
+    expect(find.textContaining('preparation timed out'), findsNothing);
+    runtime.snapshot = RuntimeSnapshot(
+      generation: 1,
+      phase: RuntimePhase.ready,
+      gate: DeviceGateState.occupied,
+      deviceCheck: DeviceCheckSnapshot(
+        id: 2,
+        target: TcpTarget(host: 'device.example', port: 434),
+        options: const DeviceCheckOptions(),
+        state: MeshCoreSessionState.closing,
+        sessionCleanup: DeviceCleanup.pending,
+      ),
+    );
+    runtime.states.add(runtime.snapshot);
+    runtime.ack!.completeError(
+      const RuntimeFault(host: CoordinationFault.requestUnknown),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('start acknowledgment is unknown'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Session cleanup: pending'), findsOneWidget);
+    expect(find.text('Not connected'), findsNothing);
+  });
+  testWidgets(
+    'BLE result time, historical information and release are independent',
+    (tester) async {
+      final ble = BleTarget(selectionId: 'selection-privacy-sentinel');
+      final observed = DateTime.utc(2026, 12, 5, 1, 23, 45);
+      final info = (await tester.runAsync(() async {
+        final session = MeshCoreSession(transport: DeviceFixtureTransport());
+        try {
+          return DeviceInformation(await session.connect(), ble, observed);
+        } finally {
+          await session.close();
+        }
+      }))!;
+      void publish({
+        required int id,
+        required DeviceGateState gate,
+        required BleBridgeReleaseFact bridge,
+        bool released = false,
+        DeviceInformation? result,
+        DeviceFailure? failure,
+      }) {
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.ready,
+          gate: gate,
+          lastDeviceInfo: info,
+          deviceCheck: DeviceCheckSnapshot(
+            id: id,
+            target: ble,
+            options: const DeviceCheckOptions(),
+            info: result,
+            resultObservedAt: id == 1
+                ? observed
+                : observed.add(const Duration(seconds: 1)),
+            failure: failure,
+            bleRelease: bridge,
+            gateReleased: released,
+            settled: released,
+            state: released
+                ? MeshCoreSessionState.closed
+                : MeshCoreSessionState.closing,
+            sessionCleanup: released
+                ? DeviceCleanup.succeeded
+                : DeviceCleanup.pending,
+            observerCleanup: released
+                ? DeviceCleanup.succeeded
+                : DeviceCleanup.pending,
+          ),
+        );
+        runtime.states.add(runtime.snapshot);
+      }
+
+      publish(
+        id: 1,
+        gate: DeviceGateState.occupied,
+        bridge: BleBridgeReleaseFact.unknown,
+        result: info,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: model)),
+        ),
+      );
+      final history = find.textContaining('Source target: BLE');
+      expect(
+        find.text('Check succeeded. Device information received.'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Bluetooth release is unconfirmed.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('device gate were released'), findsNothing);
+      expect(history, findsOneWidget);
+      final historicalText = tester.widget<Text>(history).data;
+      publish(
+        id: 1,
+        gate: DeviceGateState.occupied,
+        bridge: BleBridgeReleaseFact.released,
+        result: info,
+      );
+      await tester.pump();
+      expect(
+        find.textContaining('Bluetooth was released. Waiting'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('device gate were released'), findsNothing);
+      publish(
+        id: 1,
+        gate: DeviceGateState.free,
+        bridge: BleBridgeReleaseFact.released,
+        released: true,
+        result: info,
+      );
+      await tester.pump();
+      expect(find.textContaining('device gate were released'), findsOneWidget);
+
+      for (final (failure, message) in [
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.incompatibleGatt,
+            bleStage: BleBridgeStage.discover,
+          ),
+          'missing a compatible Companion service or characteristic',
+        ),
+        (
+          const DeviceFailure(
+            'transport',
+            bleFailure: BleBridgeFailure.authentication,
+            bleStage: BleBridgeStage.subscribe,
+          ),
+          'Bluetooth authentication failed while enabling Companion notifications',
+        ),
+        (
+          const DeviceFailure(
+            'disconnected',
+            bleFailure: BleBridgeFailure.disconnected,
+            bleStage: BleBridgeStage.receive,
+          ),
+          'disconnected unexpectedly while receiving a Companion response',
+        ),
+        (
+          const DeviceFailure(
+            'requestTimeout',
+            stage: 'initializing',
+            commandOpcode: 22,
+          ),
+          'timed out waiting for a Companion response (requestTimeout · initializing · command 22)',
+        ),
+      ]) {
+        publish(
+          id: 2,
+          gate: DeviceGateState.quarantined,
+          bridge: BleBridgeReleaseFact.failed,
+          failure: failure,
+        );
+        await tester.pump();
+        expect(find.textContaining(message), findsOneWidget);
+        expect(find.text('Bluetooth release failed.'), findsOneWidget);
+        expect(find.textContaining('device gate were released'), findsNothing);
+        expect(tester.widget<Text>(history).data, historicalText);
+        expect(find.textContaining(ble.selectionId), findsNothing);
+      }
+      expect(find.textContaining('authentication failed'), findsNothing);
+      expect(
+        find.text('Check succeeded. Device information received.'),
+        findsNothing,
+      );
+    },
   );
   testWidgets(
     'TCP information stays visible through pending and failed cleanup',

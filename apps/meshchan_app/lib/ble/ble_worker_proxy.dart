@@ -8,15 +8,6 @@ import '../runtime/ble_command_path.dart';
 import 'ble_backend.dart' show BleWriteSubmission;
 import 'ble_bridge_protocol.dart';
 
-final class BleBridgeTransportException implements Exception {
-  const BleBridgeTransportException(this.failure);
-
-  final BleBridgeFailure failure;
-
-  @override
-  String toString() => 'Bluetooth bridge: ${failure.name}';
-}
-
 /// The worker's passive bridge attachment and control observer. A transport
 /// itself gets an ordered receiving port only when Open is dispatched.
 final class BleWorkerBridge {
@@ -125,6 +116,7 @@ final class BleWorkerBridge {
     required void Function(int write) onWriteDispatched,
     required void Function(int write, BlePathWriteDisposition disposition)
     onWriteSettled,
+    void Function(BleBridgeReleaseFact)? onRelease,
   }) {
     if (_peerRetired ||
         _disposed ||
@@ -143,6 +135,7 @@ final class BleWorkerBridge {
       onOpened,
       onWriteDispatched,
       onWriteSettled,
+      onRelease,
     );
   }
 
@@ -240,6 +233,7 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     this._onOpened,
     this._onWriteDispatched,
     this._onWriteSettled,
+    this._onRelease,
   ) {
     _frames = StreamController<Uint8List>(
       sync: true,
@@ -266,9 +260,11 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
   final void Function(int write) _onWriteDispatched;
   final void Function(int write, BlePathWriteDisposition disposition)
   _onWriteSettled;
+  final void Function(BleBridgeReleaseFact)? _onRelease;
   late final StreamController<Uint8List> _frames;
   final _streamRetired = Completer<void>();
   final _releaseObservation = Completer<BleBridgeReleaseFact>();
+  BleBridgeReleaseFact? _lastReleaseFact;
   Completer<void>? _closeResult;
   ReceivePort? _dataReplies;
   _OpenWaiter? _opening;
@@ -480,7 +476,7 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
           _expire(pending);
         } else {
           _fail(
-            _transportError(message.failure),
+            _transportError(message.failure, message.stage),
             notifySubscriber: shutdown == null,
           );
         }
@@ -528,7 +524,10 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
         deadlineClock.now() >= pending.deadline.cutoff) {
       _expire(pending);
     } else {
-      _fail(_transportError(message.failure), notifySubscriber: false);
+      _fail(
+        _transportError(message.failure, message.stage),
+        notifySubscriber: false,
+      );
     }
   }
 
@@ -580,7 +579,7 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     } else if (deadlineClock.now() >= pending.deadline.cutoff) {
       _expire(pending);
     } else if (message.failure case final failure?) {
-      _fail(_transportError(failure), notifySubscriber: false);
+      _fail(_transportError(failure, message.stage), notifySubscriber: false);
     } else {
       pending.timer?.cancel();
       pending.result.complete();
@@ -595,10 +594,10 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     notifySubscriber: pending.result.isCompleted,
   );
 
-  Object _transportError(BleBridgeFailure reason) =>
+  Object _transportError(BleBridgeFailure reason, [BleBridgeStage? stage]) =>
       reason == BleBridgeFailure.disconnected
       ? const CompanionTransportDisconnected()
-      : BleBridgeTransportException(reason);
+      : BleBridgeTransportException(reason, stage);
 
   void _protocolFailure() =>
       _fail(const BleBridgeTransportException(BleBridgeFailure.protocol));
@@ -664,6 +663,10 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
   void _setReleaseObservation(BleBridgeReleaseFact fact) {
     _releaseTimer?.cancel();
     if (!_releaseObservation.isCompleted) _releaseObservation.complete(fact);
+    if (_lastReleaseFact != fact) {
+      _lastReleaseFact = fact;
+      _onRelease?.call(fact);
+    }
   }
 
   void _receiveRelease(BleBridgeRelease message) {

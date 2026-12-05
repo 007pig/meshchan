@@ -752,8 +752,9 @@ final class WorkerDispatcher {
   CompanionTransport _operationTransport(
     ConnectionTarget target,
     CompanionTransportFactory wired,
-    _BlePreparation? prepared,
-  ) {
+    _BlePreparation? prepared, {
+    void Function(BleBridgeReleaseFact)? onBleRelease,
+  }) {
     if (prepared == null) {
       if (!_commandPaths.otherStarting(target)) {
         throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
@@ -772,25 +773,23 @@ final class WorkerDispatcher {
     }
     final grant = prepared.grant!;
     final evidence = _verifyBlePath(grant);
-    final proxy = _ble!.createTransport(
+    return _ble!.createTransport(
       grant,
       evidenceCutoff: evidence.validUntil,
       onOpened: () => _commandPaths.bleOpened(evidence),
       onWriteDispatched: (id) => _commandPaths.bleWriteDispatched(grant, id),
       onWriteSettled: (id, disposition) =>
           _commandPaths.bleWriteSettled(grant, id, disposition),
-    );
-    unawaited(
-      proxy.releaseObservation.then((fact) {
+      onRelease: (fact) {
+        if (gate.generation != prepared.scope.lease) return;
         if (fact == BleBridgeReleaseFact.unknown &&
-            gate.generation == prepared.scope.lease &&
             gate.state == DeviceGateState.occupied) {
           gate.settle(prepared.scope.lease, released: false);
-          _emit();
+          if (onBleRelease == null) _emit();
         }
-      }),
+        onBleRelease?.call(fact);
+      },
     );
-    return proxy;
   }
 
   void _verifyWiredPath(ConnectionTarget target) {
@@ -831,12 +830,17 @@ final class WorkerDispatcher {
         );
       case StartDeviceCheck():
         _lastCheckId = request.id;
-        final check = _check = FiniteDeviceCheck(
+        late final FiniteDeviceCheck check;
+        check = _check = FiniteDeviceCheck(
           request.id,
           request.target,
           request.options,
-          createTransport: (target) =>
-              _operationTransport(target, _createCheckTransport, prepared),
+          createTransport: (target) => _operationTransport(
+            target,
+            _createCheckTransport,
+            prepared,
+            onBleRelease: check.observeBleRelease,
+          ),
           publish: (value) {
             if (gate.generation != lease) return;
             _checkSnapshot = value;
@@ -994,7 +998,11 @@ final class WorkerDispatcher {
       );
     }
     if (_stop) _stopApplied = true;
-    _emit();
+    if (gate.generation == lease && gate.state == DeviceGateState.free) {
+      check.confirmGateRelease();
+    } else {
+      _emit();
+    }
   }
 
   bool _matchesDecision(DraftDecision value) =>

@@ -31,6 +31,21 @@ enum BleBridgeFailure {
   closed,
   expired,
   evidenceExpired,
+  incompatibleGatt,
+  authentication,
+  authorization,
+}
+
+enum BleBridgeStage { connect, discover, subscribe, write, receive }
+
+final class BleBridgeTransportException implements Exception {
+  const BleBridgeTransportException(this.failure, [this.stage]);
+
+  final BleBridgeFailure failure;
+  final BleBridgeStage? stage;
+
+  @override
+  String toString() => 'Bluetooth bridge: ${failure.name}';
 }
 
 enum BleBridgeTimeout { initialization, request }
@@ -240,10 +255,12 @@ final class BleBridgeOpenFailed extends BleBridgeData {
     required super.nativeGeneration,
     required this.request,
     required this.failure,
+    this.stage,
   });
 
   final int request;
   final BleBridgeFailure failure;
+  final BleBridgeStage? stage;
 }
 
 final class BleBridgeFrame extends BleBridgeData {
@@ -268,11 +285,13 @@ final class BleBridgeWriteResult extends BleBridgeData {
     required super.nativeGeneration,
     required this.write,
     this.failure,
+    this.stage,
     this.timeout,
   });
 
   final int write;
   final BleBridgeFailure? failure;
+  final BleBridgeStage? stage;
   final BleBridgeTimeout? timeout;
 }
 
@@ -283,10 +302,12 @@ final class BleBridgeTerminal extends BleBridgeData {
     required super.sequence,
     required super.nativeGeneration,
     required this.failure,
+    this.stage,
     this.shutdown,
   });
 
   final BleBridgeFailure failure;
+  final BleBridgeStage? stage;
   final int? shutdown;
 }
 

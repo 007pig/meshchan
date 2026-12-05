@@ -77,6 +77,9 @@ final class BleDiscoverySnapshot {
   /// A pending worker reservation leaves the previous list intact.
   BleDiscoverySnapshot get preparing =>
       BleDiscoverySnapshot._(BleDiscoveryPhase.preparing, candidates, null);
+
+  BleDiscoverySnapshot get stoppingReservation =>
+      BleDiscoverySnapshot._(BleDiscoveryPhase.stopping, candidates, null);
 }
 
 /// Root-local result of validating the current in-memory selection token.

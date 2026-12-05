@@ -54,20 +54,43 @@ final class DeviceModel extends ChangeNotifier {
   int listGeneration = 0;
   DeviceCheckHandle? handle;
   int? cancelRequested;
+  RuntimeFault? checkRequestFailure, cancelFailure;
+  DateTime? checkRequestedAt, checkRequestResolvedAt;
+  ({BleCandidateId candidate, BleTarget target})? _bleSelection;
+
   RuntimeSnapshot get snapshot => runtime.snapshot;
+  DeviceCheckSnapshot? get checkAttempt {
+    final attempt = snapshot.deviceCheck;
+    return checkRequestedAt == null || attempt?.id == handle?.id
+        ? attempt
+        : null;
+  }
+
   RuntimeController? get _controller => switch (runtime) {
     RuntimeController controller => controller,
     _ => null,
   };
+  bool get supportsBleDiscovery => _controller?.supportsBleDiscovery ?? false;
   BleDiscoverySnapshot? get bleSnapshot => _controller?.bleSnapshot;
   BleTarget? get bleTarget =>
       mode == DeviceConnectionMode.ble ? _controller?.bleTarget : null;
+  BleCandidateId? get selectedBleCandidate {
+    final selection = _bleSelection;
+    return selection?.target == bleTarget ? selection?.candidate : null;
+  }
+
   bool get composing => inputs.any(
     (c) => c.value.composing.isValid && !c.value.composing.isCollapsed,
   );
   bool get available =>
       selected != null && ports.any((p) => p.path == selected);
   bool get usbReady => listed && available && !stale;
+
+  /// Target for Device Check only. Recorded diagnostics still use
+  /// [selectedTarget], which is limited to USB and TCP.
+  ConnectionTarget? get checkTarget =>
+      mode == DeviceConnectionMode.ble ? bleTarget : selectedTarget;
+
   ConnectionTarget? get selectedTarget {
     if (mode == DeviceConnectionMode.tcp) return tcpInput.target;
     if (mode == DeviceConnectionMode.ble) return null;
@@ -102,6 +125,38 @@ final class DeviceModel extends ChangeNotifier {
       snapshot.gate == DeviceGateState.free &&
       !refreshing &&
       !starting;
+  bool get canScanBle =>
+      mode == DeviceConnectionMode.ble &&
+      supportsBleDiscovery &&
+      canAccess &&
+      allowAction();
+  bool get canStopBleScan =>
+      mode == DeviceConnectionMode.ble &&
+      allowAction() &&
+      switch (bleSnapshot?.phase) {
+        BleDiscoveryPhase.preparing ||
+        BleDiscoveryPhase.waitingForAdapter ||
+        BleDiscoveryPhase.scanning => true,
+        _ => false,
+      };
+  bool get canSelectBle =>
+      canScanBle && bleSnapshot?.phase == BleDiscoveryPhase.frozen;
+  bool get canCheck =>
+      canAccess && allowAction() && checkTarget != null && options != null;
+
+  int? get _cancelableCheck {
+    final attempt = checkAttempt;
+    if (snapshot.phase == RuntimePhase.fault || !allowAction()) return null;
+    final id = starting && attempt == null
+        ? handle?.id
+        : attempt != null && !attempt.settled
+        ? attempt.id
+        : null;
+    return id == cancelRequested ? null : id;
+  }
+
+  bool get canCancelCheck => _cancelableCheck != null;
+
   static final _nonDecimal = RegExp(r'[^0-9]');
   static int? _decimal(String value) =>
       value.isEmpty || _nonDecimal.hasMatch(value) ? null : int.tryParse(value);
@@ -125,11 +180,11 @@ final class DeviceModel extends ChangeNotifier {
   bool allowAction() => !composing;
   void selectMode(DeviceConnectionMode value) {
     if (!canAccess || !allowAction() || value == mode) return;
-    if (value == DeviceConnectionMode.ble &&
-        _controller?.supportsBleDiscovery != true) {
+    if (value == DeviceConnectionMode.ble && !supportsBleDiscovery) {
       return;
     }
-    if (mode == DeviceConnectionMode.ble) _controller?.clearBleSelection();
+    if (mode == DeviceConnectionMode.ble) clearBleSelection();
+    actionFailure = null;
     _mode = value;
     _notify();
   }
@@ -144,35 +199,42 @@ final class DeviceModel extends ChangeNotifier {
 
   Future<void> scanBle() async {
     final controller = _controller;
-    if (mode != DeviceConnectionMode.ble ||
-        controller == null ||
-        !canAccess ||
-        !allowAction()) {
-      return;
-    }
+    if (controller == null || !canScanBle) return;
     actionFailure = null;
     try {
       await controller.startBleScan();
     } catch (error) {
-      actionFailure = RuntimeFault.from(error);
+      final failure = RuntimeFault.from(error);
+      if (failure.host != CoordinationFault.stopped) actionFailure = failure;
     }
     _notify();
   }
 
   void stopBleScan() {
-    if (mode == DeviceConnectionMode.ble) _controller?.stopBleScan();
+    if (canStopBleScan) _controller?.stopBleScan();
   }
 
-  BleTarget? selectBle(BleCandidateId candidate) =>
-      mode == DeviceConnectionMode.ble && canAccess && allowAction()
-      ? _controller?.selectBle(candidate)
-      : null;
+  BleTarget? selectBle(BleCandidateId candidate) {
+    if (!canSelectBle) return null;
+    final target = _controller?.selectBle(candidate);
+    if (target != null) {
+      _bleSelection = (candidate: candidate, target: target);
+      _notify();
+    }
+    return target;
+  }
 
-  bool clearBleSelection() =>
-      mode == DeviceConnectionMode.ble &&
-      canAccess &&
-      allowAction() &&
-      (_controller?.clearBleSelection() ?? false);
+  bool clearBleSelection() {
+    if (mode != DeviceConnectionMode.ble ||
+        !canAccess ||
+        !allowAction() ||
+        _controller?.clearBleSelection() != true) {
+      return false;
+    }
+    _bleSelection = null;
+    _notify();
+    return true;
+  }
 
   Future<void> refresh() async {
     if (!canAccess || !allowAction()) return;
@@ -203,7 +265,7 @@ final class DeviceModel extends ChangeNotifier {
     if (!canAccess || !allowAction()) return;
     final checkOptions = options;
     if (checkOptions == null) return;
-    final target = selectedTarget;
+    final target = checkTarget;
     if (target == null) {
       if (mode == DeviceConnectionMode.usb && usbReady) {
         actionFailure = const RuntimeFault(
@@ -215,29 +277,35 @@ final class DeviceModel extends ChangeNotifier {
     }
     starting = true;
     actionFailure = null;
+    checkRequestFailure = null;
+    cancelFailure = null;
     cancelRequested = null;
+    handle = null;
+    checkRequestedAt = DateTime.now();
+    checkRequestResolvedAt = null;
     try {
       final next = handle = runtime.startDeviceCheck(target, checkOptions);
       _notify();
       await next.accepted;
     } catch (e) {
-      actionFailure = RuntimeFault.from(e);
+      checkRequestFailure = RuntimeFault.from(e);
     } finally {
+      checkRequestResolvedAt = DateTime.now();
       starting = false;
       _notify();
     }
   }
 
   Future<void> cancel() async {
-    final id = starting ? handle?.id : snapshot.deviceCheck?.id;
-    if (id == null || !allowAction() || cancelRequested == id) return;
+    final id = _cancelableCheck;
+    if (id == null) return;
     cancelRequested = id;
     _notify();
     try {
       await runtime.cancelDeviceCheck(id);
     } catch (e) {
       if (cancelRequested != id) return;
-      actionFailure = RuntimeFault.from(e);
+      cancelFailure = RuntimeFault.from(e);
       _notify();
     }
   }

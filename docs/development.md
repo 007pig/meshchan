@@ -11,11 +11,13 @@ for test selection and reporting.
 
 The macOS App uses the production root BLE broker through
 `RuntimeController` and the existing worker. Internal Start takes an
-immutable `BleTarget` from the current discovery binding. Both Device Check
-and recorded diagnostics require scoped command-path evidence before worker
-Commit. No qualified production evidence provider is configured in 2C.5.
-See the [2C.5 validation record](validation/phase-2c5-ble-worker-bridge.md)
-and [BLE bridge contract](protocol/ble-transport.md#root-and-worker-bridge).
+immutable `BleTarget` from the current discovery binding. **Device → BLE**
+exposes finite discovery and Check. Worker Commit requires scoped
+command-path evidence. The default worker declines BLE Check at admission
+until a qualified production evidence provider is configured.
+See the [2C.6 Device Check record](validation/phase-2c6-ble-device-check.md),
+[2C.5 bridge validation](validation/phase-2c5-ble-worker-bridge.md), and
+[BLE bridge contract](protocol/ble-transport.md#root-and-worker-bridge).
 
 Start with the [Phase 2B source delivery](releases/phase-2b-delivery.md) for
 the implemented TCP entry points, controlled deployment limits, and 2C–2F

@@ -35,7 +35,7 @@ Future<void> main(List<String> args) async {
     'owned directory',
   );
 
-  final backend = _CompanionBackend(directory);
+  final backend = CompanionFixtureBackend(directory);
   final control = ReceivePort();
   final workerControl = Completer<SendPort>();
   control.listen((message) {
@@ -45,7 +45,9 @@ Future<void> main(List<String> args) async {
   final runtime = RuntimeController(
     resolveDirectory: () async => directory.path,
     bleDiscovery: BleDiscoveryOwner(backend),
-    entry: mode == 'denied' ? runtimeWorkerEntry : _fixtureEntry(observer),
+    entry: mode == 'denied'
+        ? runtimeWorkerEntry
+        : companionFixtureWorker(observer),
   );
   await runtime.start();
   require(runtime.snapshot.phase == RuntimePhase.ready, 'runtime ready');
@@ -93,7 +95,7 @@ Future<void> main(List<String> args) async {
     final attempt = await backend.awaitAttempt(1);
     await attempt.query.future;
     if (mode == 'worker-loss') {
-      worker.send(_Control.exit);
+      worker.send(CompanionFixtureControl.exit);
       await deviceState(runtime, (snapshot) => snapshot.workerExited);
       await attempt.canceled.future;
       await backend.observersRetired.future;
@@ -269,7 +271,7 @@ Future<void> _refusedUnverified(Future<void> accepted) async {
 
 Future<void> _finish(
   RuntimeController runtime,
-  _CompanionBackend backend,
+  CompanionFixtureBackend backend,
   ReceivePort control,
 ) async {
   final outcome = await runtime.shutdown();
@@ -280,19 +282,49 @@ Future<void> _finish(
 
 void _report(Map<String, Object?> value) => stdout.writeln(jsonEncode(value));
 
-enum _Control { exit }
+enum CompanionFixtureControl { exit, sendHeldReply }
 
-void Function(WorkerBootstrap) _fixtureEntry(SendPort observer) => (bootstrap) {
+enum CompanionFixtureHold { prepare, commit }
+
+void Function(WorkerBootstrap) companionFixtureWorker(
+  SendPort observer, {
+  CompanionFixtureHold? holdFirstReply,
+}) => (bootstrap) {
   final commands = ReceivePort();
+  RequestReply? heldReply;
+  int? commitId;
+  var intercepted = false;
   final dispatcher = WorkerDispatcher(
     bootstrap,
-    send: bootstrap.events.send,
+    send: (event) {
+      if (!intercepted &&
+          event is RequestReply &&
+          switch (holdFirstReply) {
+            CompanionFixtureHold.prepare => event.value is BleStartPrepared,
+            CompanionFixtureHold.commit => event.id == commitId,
+            null => false,
+          }) {
+        intercepted = true;
+        heldReply = event;
+        observer.send(holdFirstReply);
+        return;
+      }
+      bootstrap.events.send(event);
+    },
     finish: commands.close,
     bleEvidence: const _ExclusiveFixtureEvidence(),
     enumeratePorts: () => [],
   );
   commands.listen((message) {
-    if (message == _Control.exit) Isolate.exit();
+    if (message == CompanionFixtureControl.exit) Isolate.exit();
+    if (message == CompanionFixtureControl.sendHeldReply) {
+      if (heldReply case final reply?) bootstrap.events.send(reply);
+      heldReply = null;
+      return;
+    }
+    if (message case RequestEnvelope(:final id, request: CommitBleStart())) {
+      commitId = id;
+    }
     dispatcher.receive(message);
   });
   bootstrap.events.send(WorkerHello(bootstrap.generation, commands.sendPort));
@@ -316,8 +348,16 @@ final class _ExclusiveFixtureEvidence implements BlePathEvidenceProvider {
   }
 }
 
-final class _CompanionBackend implements BleBackend {
-  _CompanionBackend(this.directory) {
+enum CompanionFixtureFailure {
+  connect,
+  incompatible,
+  authentication,
+  disconnect,
+  write,
+}
+
+final class CompanionFixtureBackend implements BleBackend {
+  CompanionFixtureBackend(this.directory) {
     _events.onCancel = () => observersRetired.complete();
   }
 
@@ -325,16 +365,22 @@ final class _CompanionBackend implements BleBackend {
   final _events = StreamController<BleEvent>.broadcast(sync: true);
   final scanning = Completer<void>();
   final observersRetired = Completer<void>();
-  final attempts = <_CompanionConnection>[];
-  final _waiters = <int, Completer<_CompanionConnection>>{};
-  bool overflowOnEnable = false, holdQuery = false, holdDisconnect = false;
+  final attempts = <CompanionFixtureConnection>[];
+  final _waiters = <int, Completer<CompanionFixtureConnection>>{};
+  bool overflowOnEnable = false,
+      holdQuery = false,
+      holdDisconnect = false,
+      holdResponses = false,
+      holdSubscription = false,
+      holdConnect = false;
+  CompanionFixtureFailure? failure;
   int _sequence = 0, nativeCalls = 0;
   bool get eventsObserved => _events.hasListener;
   int nextSequence() => ++_sequence;
   void publish(BleEvent event) => _events.add(event);
   Future<void> dispose() => _events.close();
 
-  Future<_CompanionConnection> awaitAttempt(int ordinal) {
+  Future<CompanionFixtureConnection> awaitAttempt(int ordinal) {
     if (ordinal <= attempts.length) return Future.value(attempts[ordinal - 1]);
     return (_waiters[ordinal] ??= Completer()).future;
   }
@@ -374,9 +420,10 @@ final class _CompanionBackend implements BleBackend {
         generation: generation,
         peripheral: 1,
         peerIdentity: '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
+        name: 'DISCOVERY_ONLY_FIXTURE',
       ),
     );
-    scanning.complete();
+    if (!scanning.isCompleted) scanning.complete();
   }
 
   @override
@@ -405,11 +452,12 @@ final class _CompanionBackend implements BleBackend {
       recorded.exitCode == 0,
       'read committed registration through owned database',
     );
-    final attempt = _CompanionConnection(
+    final attempt = CompanionFixtureConnection(
       this,
       generation,
       peripheral,
       int.parse((recorded.stdout as String).trim()),
+      failure,
     );
     attempts.add(attempt);
     _waiters.remove(attempts.length)?.complete(attempt);
@@ -421,26 +469,33 @@ final class _CompanionBackend implements BleBackend {
       attempts.where((attempt) => attempt.generation == generation).firstOrNull;
 }
 
-final class _CompanionConnection implements BleConnection {
+final class CompanionFixtureConnection implements BleConnection {
   @override
   void fenceDispatch() {}
 
-  _CompanionConnection(
+  CompanionFixtureConnection(
     this.backend,
     this.generation,
     this.peripheral,
     this.registeredRunsAtCreate,
+    this.failure,
   );
 
-  final _CompanionBackend backend;
+  final CompanionFixtureBackend backend;
   @override
   final int generation, peripheral;
   final int registeredRunsAtCreate;
+  final CompanionFixtureFailure? failure;
   final query = Completer<void>();
+  final appStart = Completer<void>();
+  final connecting = Completer<void>();
+  final subscribing = Completer<void>();
   final canceled = Completer<void>();
+  final _heldConnect = Completer<void>();
   final _heldWrite = Completer<void>();
   final _heldEnable = Completer<bool>();
   final _submitted = <int>{};
+  bool _subscribed = false;
   bool retired = false;
   @override
   BleRelease release = BleRelease.pending;
@@ -457,28 +512,38 @@ final class _CompanionConnection implements BleConnection {
       : BleWriteSubmission.notSubmitted;
 
   @override
-  Future<void> connect() async => backend.publish(
-    BleConnected(
-      backend.nextSequence(),
-      generation: generation,
-      peripheral: peripheral,
-    ),
-  );
+  Future<void> connect() async {
+    connecting.complete();
+    if (failure == CompanionFixtureFailure.connect) {
+      throw const BleBackendException(BleFailure.operationFailed);
+    }
+    if (backend.holdConnect) return _heldConnect.future;
+    backend.publish(
+      BleConnected(
+        backend.nextSequence(),
+        generation: generation,
+        peripheral: peripheral,
+      ),
+    );
+  }
 
   @override
   Future<void> discoverServices() async {}
 
   @override
-  Future<List<BleGattService>> discoverCharacteristics() async => [
-    BleGattService(
-      instance: 1,
-      uuid: BleDiscoveryOwner.companionService,
-      characteristics: [
-        _characteristic(2, '6E400002-B5A3-F393-E0A9-E50E24DCCA9E', 0x08),
-        _characteristic(3, '6E400003-B5A3-F393-E0A9-E50E24DCCA9E', 0x10),
-      ],
-    ),
-  ];
+  Future<List<BleGattService>> discoverCharacteristics() async =>
+      failure == CompanionFixtureFailure.incompatible
+      ? []
+      : [
+          BleGattService(
+            instance: 1,
+            uuid: BleDiscoveryOwner.companionService,
+            characteristics: [
+              _characteristic(2, '6E400002-B5A3-F393-E0A9-E50E24DCCA9E', 0x08),
+              _characteristic(3, '6E400003-B5A3-F393-E0A9-E50E24DCCA9E', 0x10),
+            ],
+          ),
+        ];
 
   BleGattCharacteristic _characteristic(
     int instance,
@@ -501,6 +566,11 @@ final class _CompanionConnection implements BleConnection {
     BleGattCharacteristic characteristic,
     bool enabled,
   ) async {
+    if (!enabled) return false;
+    subscribing.complete();
+    if (failure == CompanionFixtureFailure.authentication) {
+      throw const BleBackendException(BleFailure.authentication);
+    }
     if (enabled && backend.overflowOnEnable) {
       // The reply remains pending even after all synthetic notifications.
       scheduleMicrotask(() {
@@ -510,8 +580,11 @@ final class _CompanionConnection implements BleConnection {
       });
       return _heldEnable.future;
     }
-    return enabled;
+    _subscribed = backend.holdSubscription ? await _heldEnable.future : true;
+    return _subscribed;
   }
+
+  void confirmSubscription() => _heldEnable.complete(true);
 
   void _notification(Uint8List bytes) => backend.publish(
     BleNotification(
@@ -539,39 +612,61 @@ final class _CompanionConnection implements BleConnection {
     );
     _submitted.add(operation);
     require(bytes.length <= 176, 'one complete inner frame');
+    require(_subscribed, 'notification confirmed before initialization write');
     switch (bytes.first) {
       case 0x16:
         query.complete();
         if (backend.holdQuery) return _heldWrite.future;
-        _notification(
-          Uint8List(82)
-            ..setRange(0, 8, [0x0d, 14, 25, 8, 0x78, 0x56, 0x34, 0x12]),
-        );
+        if (failure == CompanionFixtureFailure.write) {
+          throw const BleBackendException(BleFailure.operationFailed);
+        }
+        if (failure == CompanionFixtureFailure.disconnect) {
+          backend.publish(
+            BleTerminal(
+              backend.nextSequence(),
+              generation: generation,
+              peripheral: peripheral,
+              reason: BleTerminalReason.disconnected,
+              localRequested: false,
+              release: BleRelease.pending,
+            ),
+          );
+        } else if (!backend.holdResponses) {
+          replyToQuery();
+        }
       case 0x01:
-        _notification(
-          Uint8List.fromList([
-            0x05,
-            1,
-            20,
-            22,
-            ...List.filled(32, 0xab),
-            ...List.filled(12, 0),
-            0x95,
-            0x44,
-            0x0d,
-            0,
-            0x90,
-            0xd0,
-            3,
-            0,
-            11,
-            7,
-          ]),
-        );
+        appStart.complete();
+        if (!backend.holdResponses) replyToAppStart();
       default:
         throw StateError('Unexpected synthetic command');
     }
   }
+
+  void replyToQuery() => _notification(
+    Uint8List(82)..setRange(0, 8, [0x0d, 14, 25, 8, 0x78, 0x56, 0x34, 0x12]),
+  );
+
+  void replyToAppStart() => _notification(
+    Uint8List.fromList([
+      0x05,
+      1,
+      20,
+      22,
+      ...List.filled(32, 0xab),
+      ...List.filled(12, 0),
+      0x95,
+      0x44,
+      0x0d,
+      0,
+      0x90,
+      0xd0,
+      3,
+      0,
+      11,
+      7,
+      ...ascii.encode('PROTOCOL_ONLY_FIXTURE'),
+    ]),
+  );
 
   @override
   Future<BleRelease> cancel() async {
@@ -593,6 +688,7 @@ final class _CompanionConnection implements BleConnection {
         release: release,
       ),
     );
+    if (!_heldConnect.isCompleted) _heldConnect.complete();
     if (!_heldWrite.isCompleted) _heldWrite.complete();
     if (!_heldEnable.isCompleted) _heldEnable.complete(false);
   }

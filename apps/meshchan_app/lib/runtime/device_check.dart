@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:meshcore_link/meshcore_link.dart';
 
+import '../ble/ble_bridge_protocol.dart';
 import 'device_protocol.dart';
+import 'protocol.dart' show CoordinationFault, RuntimeFault;
 
 /// Worker-owned single attempt. The dispatcher registers its full settlement
 /// barrier before run() can construct anything. No native objects leave here.
@@ -43,12 +45,14 @@ final class FiniteDeviceCheck {
   final void Function(DeviceCheckSnapshot) publish;
   MeshCoreSession? _sessionValue;
   Future<void>? _closing;
-  bool _cancel = false, _settled = false;
+  bool _cancel = false, _settled = false, _gateReleased = false;
   MeshCoreSessionState _state = MeshCoreSessionState.idle;
   DeviceCleanup _cleanup = DeviceCleanup.notRequired,
       _observer = DeviceCleanup.notRequired;
   DeviceFailure? _failure, _cleanupFailure, _observerFailure;
   DeviceInformation? _info;
+  DateTime? _resultObservedAt;
+  BleBridgeReleaseFact? _bleRelease;
   DeviceCheckSnapshot get snapshot => DeviceCheckSnapshot(
     id: id,
     target: target,
@@ -61,14 +65,41 @@ final class FiniteDeviceCheck {
     cleanupFailure: _cleanupFailure,
     observerFailure: _observerFailure,
     info: _info,
+    resultObservedAt: _resultObservedAt,
+    bleRelease: _bleRelease,
+    gateReleased: _gateReleased,
     settled: _settled,
   );
   void _emit() => publish(snapshot);
   void cancel() {
-    if (_settled) return;
+    if (_settled || _cancel) return;
     _cancel = true;
+    if (_sessionValue == null) {
+      _resultObservedAt ??= DateTime.now().toUtc();
+    }
     _emit();
     if (_sessionValue != null) _close();
+  }
+
+  void observeBleRelease(BleBridgeReleaseFact fact) {
+    _bleRelease = fact;
+    _emit();
+  }
+
+  void confirmGateRelease() {
+    _gateReleased = true;
+    _emit();
+  }
+
+  DeviceFailure _describe(Object error) => switch (error) {
+    RuntimeFault(host: CoordinationFault.commandPathUnverified) =>
+      const DeviceFailure('commandPathUnverified'),
+    _ => DeviceFailure.from(error, ble: target is BleTarget),
+  };
+
+  void _observeFailure(Object error) {
+    _failure ??= _describe(error);
+    _resultObservedAt ??= DateTime.now().toUtc();
   }
 
   Future<void> _close() => _closing ??= _observeClose();
@@ -81,7 +112,7 @@ final class FiniteDeviceCheck {
       _cleanup = DeviceCleanup.succeeded;
     } catch (e) {
       _cleanup = DeviceCleanup.failed;
-      _cleanupFailure = DeviceFailure.from(e);
+      _cleanupFailure = _describe(e);
     }
     _state = _sessionValue!.state;
     _emit();
@@ -104,7 +135,7 @@ final class FiniteDeviceCheck {
           if (event is MeshCoreSessionStateChanged) _state = event.state;
           if (event is MeshCoreSessionFailed &&
               event.failure.kind != MeshCoreSessionFailureKind.cleanup) {
-            _failure ??= DeviceFailure.from(event.failure);
+            _observeFailure(event.failure);
           }
           _emit();
         },
@@ -117,15 +148,17 @@ final class FiniteDeviceCheck {
       if (_cancel) return;
       try {
         final info = await session.connect();
-        _info = DeviceInformation(info, target, DateTime.now().toUtc());
+        final observedAt = DateTime.now().toUtc();
+        _info = DeviceInformation(info, target, observedAt);
+        _resultObservedAt ??= observedAt;
         _state = session.state;
         _emit(); // Information is visible even if close never settles.
       } catch (e) {
-        _failure ??= DeviceFailure.from(e);
+        _observeFailure(e);
         _emit();
       }
     } catch (e) {
-      _failure ??= DeviceFailure.from(e);
+      _observeFailure(e);
       _emit();
     } finally {
       if (_sessionValue != null) {
@@ -136,13 +169,13 @@ final class FiniteDeviceCheck {
           _cleanup = DeviceCleanup.succeeded;
         } catch (e) {
           _cleanup = DeviceCleanup.failed;
-          _cleanupFailure = DeviceFailure.from(e);
+          _cleanupFailure = _describe(e);
         }
       }
       final primary = _sessionValue?.lastFailure;
       if (primary != null &&
           primary.kind != MeshCoreSessionFailureKind.cleanup) {
-        _failure ??= DeviceFailure.from(primary);
+        _observeFailure(primary);
       }
       if (observer != null) {
         try {

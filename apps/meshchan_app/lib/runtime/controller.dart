@@ -192,9 +192,8 @@ final class RuntimeController implements AppRuntime {
   BleDiscoverySnapshot? get bleSnapshot {
     final value = _ble?.snapshot;
     final request = _bleRequest;
-    return request != null && request.lease == null && !request.done
-        ? value?.preparing
-        : value;
+    if (request == null || request.lease != null) return value;
+    return request.done ? value?.stoppingReservation : value?.preparing;
   }
 
   BleTarget? get bleTarget => _ble?.currentTarget;

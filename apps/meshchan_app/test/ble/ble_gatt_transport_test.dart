@@ -29,6 +29,49 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Root broker', () {
+    for (final (step, failure, stage) in [
+      ('connect', BleBridgeFailure.io, BleBridgeStage.connect),
+      (
+        'incompatible',
+        BleBridgeFailure.incompatibleGatt,
+        BleBridgeStage.discover,
+      ),
+      ('notify', BleBridgeFailure.io, BleBridgeStage.subscribe),
+    ]) {
+      test('projects $step failure and matching release', () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1);
+
+        switch (step) {
+          case 'connect':
+            final native = await fixture.advanceThrough('connect');
+            native.fail('operationFailed', message: 'private-device-uuid');
+          case 'incompatible':
+            await fixture.discover([]);
+          case 'notify':
+            (await fixture.enable()).reply(false);
+        }
+
+        final opening = await bridge.next<BleBridgeOpenFailed>();
+        expect(opening.failure, failure);
+        expect(opening.stage, stage);
+        final terminal = await bridge.next<BleBridgeTerminal>();
+        expect(terminal.failure, failure);
+        expect(terminal.stage, stage);
+        expect('$opening $terminal', isNot(contains('private-device-uuid')));
+        bridge.close(1);
+        await fixture.release(allowDisable: step == 'notify');
+        expect(
+          (await bridge.next<BleBridgeRelease>()).release,
+          BleBridgeReleaseFact.released,
+        );
+      });
+    }
+
     for (final phase in [
       'createConnection',
       'connect',
@@ -73,7 +116,7 @@ void main() {
     }
 
     for (final (error, failure) in [
-      ('authentication', BleBridgeFailure.io),
+      ('authentication', BleBridgeFailure.authentication),
       ('aborted', BleBridgeFailure.closed),
       ('dispatchFenced', BleBridgeFailure.closed),
       ('initializationDeadlineExpired', BleBridgeFailure.closed),
@@ -105,6 +148,10 @@ void main() {
         expect(open.failure, failure);
         expect(open.nativeGeneration, fixture.generation);
         expect(terminal.failure, failure);
+        if (independentFailure) {
+          expect(open.stage, BleBridgeStage.discover);
+          expect(terminal.stage, BleBridgeStage.discover);
+        }
         expect(terminal.shutdown, independentFailure ? isNull : 99);
         expect(cleanupStartedBeforeClose, independentFailure);
         expect(release.release, BleBridgeReleaseFact.released);
@@ -227,7 +274,7 @@ void main() {
         false,
         'authentication',
         BleWriteSubmission.unknown,
-        BleBridgeFailure.io,
+        BleBridgeFailure.authentication,
       ),
     ]) {
       test('Stop handles $label before worker Close', () async {
@@ -277,6 +324,16 @@ void main() {
           events.whereType<BleBridgeWriteResult>().single.failure,
           failure,
         );
+        if (independentFailure) {
+          expect(
+            events.whereType<BleBridgeTerminal>().single.stage,
+            BleBridgeStage.write,
+          );
+          expect(
+            events.whereType<BleBridgeWriteResult>().single.stage,
+            BleBridgeStage.write,
+          );
+        }
         expect(release.release, BleBridgeReleaseFact.released);
         expect(release.submission, submission);
         expect(retiring.error, isNull);

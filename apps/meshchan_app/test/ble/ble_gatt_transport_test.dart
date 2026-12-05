@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/ble/ble_backend.dart';
 import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
+import 'package:meshchan_app/ble/ble_worker_proxy.dart';
+import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
 import 'support/fake_ble_backend.dart';
@@ -515,6 +517,13 @@ void main() {
         expect(release.release, BleBridgeReleaseFact.released);
         expect(release.nativeGeneration, fixture.generation);
         expect(fixture.discovery.canScan, isTrue);
+        bridge.close(9);
+        final replay = await bridge.next<BleBridgeRelease>();
+        expect(replay.attempt, release.attempt);
+        expect(replay.request, release.request);
+        expect(replay.release, release.release);
+        expect(replay.nativeGeneration, release.nativeGeneration);
+        expect(fixture.native.hasWaitingRequest, isFalse);
       },
     );
 
@@ -2085,6 +2094,25 @@ void main() {
         final frames = _Frames(second);
         await fixture.open(second);
         expect(fixture.generation, 2);
+        await fixture.native.emit({
+          'type': 'connected',
+          'generation': 1,
+          'peripheral': _peripheral,
+        });
+        await fixture.native.emit({
+          'type': 'servicesInvalidated',
+          'generation': 1,
+          'peripheral': _peripheral,
+          'services': [_service],
+        });
+        await fixture.native.emit({
+          'type': 'notifyState',
+          'generation': 1,
+          'peripheral': _peripheral,
+          'service': _service,
+          'characteristic': _tx,
+          'notifying': false,
+        });
         await fixture.notification(
           Uint8List(1),
           generation: 1,
@@ -2225,6 +2253,307 @@ void main() {
       },
     );
   });
+
+  group('Darwin channel through worker Session', () {
+    const second = Duration(seconds: 1);
+    const microsecond = Duration(microseconds: 1);
+    for (final (label, initialization, request, opening, expectedKind) in [
+      ('Open', 15, 5, true, MeshCoreSessionFailureKind.initializationTimeout),
+      (
+        'shorter request',
+        15,
+        5,
+        false,
+        MeshCoreSessionFailureKind.requestTimeout,
+      ),
+      (
+        'shorter initialization',
+        4,
+        5,
+        false,
+        MeshCoreSessionFailureKind.initializationTimeout,
+      ),
+      (
+        'tied deadlines',
+        5,
+        5,
+        false,
+        MeshCoreSessionFailureKind.initializationTimeout,
+      ),
+    ]) {
+      for (final timerFirst in [false, true]) {
+        test('$label expiry with Session timer first=$timerFirst', () async {
+          final bridge = await _SessionBridge.start(
+            initialization: second * initialization,
+            request: second * request,
+          );
+          final fixture = bridge.fixture;
+          final cutoff =
+              second *
+              (opening || initialization < request ? initialization : request);
+          final notify = await fixture.enable();
+          bridge.expectOpenCutoff(second * initialization);
+          FakeBleRequest operation = notify;
+          if (!opening) {
+            notify.reply(true);
+            operation = await bridge.query(cutoff);
+            await fixture.submission(1, BleWriteSubmission.submitted);
+          }
+          final sessionTimer = bridge.clock.timers[opening ? 0 : 2];
+          expect(sessionTimer.cutoff, cutoff);
+          expect(sessionTimer.isActive, isTrue);
+          fixture.clock.jump(cutoff);
+
+          if (timerFirst) {
+            sessionTimer.fire();
+            await bridge.connecting.done;
+          }
+          // A successful native reply at the originating cutoff cannot give
+          // the proxy an on-time Ready or WriteResult. Leave the root's timer
+          // pending to exercise its dispatch/completion check.
+          operation.reply(opening ? true : null);
+          await bridge.expectConnectFailure(expectedKind);
+          final failure = bridge.session.lastFailure!;
+          if (timerFirst) {
+            expect(failure.cause, isNull);
+          } else {
+            expect(failure.cause, isA<CompanionDeadlineExpired>());
+            expect(sessionTimer.tick, 0);
+          }
+          expect(bridge.writes, opening ? isEmpty : [1]);
+          await bridge.release();
+          expect(
+            bridge.dispositions,
+            opening ? isEmpty : [(1, BlePathWriteDisposition.uncertain)],
+          );
+          expect(bridge.session.lastFailure, same(failure));
+        });
+      }
+    }
+
+    for (final (label, timerFirst, expired, expected) in [
+      (
+        'at cutoff before timer',
+        false,
+        true,
+        MeshCoreSessionFailureKind.requestTimeout,
+      ),
+      ('after timer', true, true, MeshCoreSessionFailureKind.requestTimeout),
+      (
+        'before cutoff',
+        false,
+        false,
+        MeshCoreSessionFailureKind.deviceRejected,
+      ),
+    ]) {
+      test('matched ERR after local WriteResult $label', () async {
+        final bridge = await _SessionBridge.start();
+        final fixture = bridge.fixture;
+        (await fixture.enable()).reply(true);
+        final query = await bridge.query(second * 5);
+        await fixture.submission(1, BleWriteSubmission.submitted);
+        final proxyTimer = bridge.clock.timers[3];
+        query.reply();
+        await proxyTimer.cancelled;
+        expect(bridge.connecting.completed, isFalse);
+        expect(bridge.dispositions, isEmpty);
+
+        fixture.clock.jump(
+          second * 5 - (expired ? Duration.zero : microsecond),
+        );
+        if (timerFirst) {
+          bridge.clock.timers[2].fire();
+          await bridge.connecting.done;
+        }
+        await fixture.notification(Uint8List.fromList([0x01, 4]));
+        await bridge.expectConnectFailure(expected);
+        expect(bridge.writes, [1]);
+        await bridge.release();
+        expect(bridge.dispositions, [
+          (
+            1,
+            expired
+                ? BlePathWriteDisposition.uncertain
+                : BlePathWriteDisposition.response,
+          ),
+        ]);
+      });
+    }
+
+    for (final malformed in [false, true]) {
+      for (final expired in [false, true]) {
+        test('startup delay ${malformed ? 'decoder fault' : 'disconnect'} '
+            '${expired ? 'at' : 'before'} initialization cutoff', () async {
+          final bridge = await _SessionBridge.start(startup: second * 3);
+          final fixture = bridge.fixture;
+          final notify = await fixture.enable();
+          bridge.expectOpenCutoff(second * 15);
+          fixture.clock.jump(second * 13);
+          notify.reply(true);
+          await bridge.initializing.future;
+          fixture.clock.jump(
+            second * 2 - (expired ? Duration.zero : microsecond),
+          );
+          if (malformed) {
+            await fixture.notification(Uint8List.fromList([0x0d]));
+          } else {
+            await fixture.terminal(localRequested: false, release: 'pending');
+          }
+          await bridge.expectConnectFailure(
+            expired
+                ? MeshCoreSessionFailureKind.initializationTimeout
+                : malformed
+                ? MeshCoreSessionFailureKind.protocol
+                : MeshCoreSessionFailureKind.disconnected,
+          );
+          expect(bridge.clock.timers.every((timer) => timer.tick == 0), isTrue);
+          expect(bridge.writes, isEmpty);
+          await bridge.release();
+        });
+      }
+    }
+
+    for (final (label, cutoffAfter) in [
+      ('DEVICE_QUERY continuation crosses cutoff', 1),
+      ('APP_START continuation crosses cutoff', 2),
+      ('both continuation steps finish before cutoff', null),
+    ]) {
+      test(label, () async {
+        final bridge = await _SessionBridge.start(
+          initialization: second * 4,
+          onResponse: (fixture, write) {
+            // After both the reply and WriteResult settle, before the queued
+            // Session continuation can dispatch APP_START or publish ready.
+            if (write == cutoffAfter) fixture.clock.jump(microsecond);
+          },
+        );
+        final fixture = bridge.fixture;
+        (await fixture.enable()).reply(true);
+        final query = await bridge.query(second * 4);
+        fixture.clock.jump(second * 4 - microsecond);
+        await fixture.notification(_deviceInfo());
+        expect(bridge.connecting.completed, isFalse);
+        expect(bridge.dispositions, isEmpty);
+        query.reply();
+        if (cutoffAfter != 1) {
+          final start = await bridge.appStart(second * 4);
+          expect(bridge.dispositions, [(1, BlePathWriteDisposition.response)]);
+          await fixture.notification(_selfInfo());
+          expect(bridge.connecting.completed, isFalse);
+          start.reply();
+        }
+        if (cutoffAfter == null) {
+          await bridge.connecting.done;
+          expect(bridge.connecting.error, isNull);
+          expect(bridge.session.state, MeshCoreSessionState.ready);
+          expect(bridge.session.info, isNotNull);
+        } else {
+          await bridge.expectConnectFailure(
+            MeshCoreSessionFailureKind.initializationTimeout,
+          );
+          expect(bridge.session.lastFailure?.commandOpcode, isNull);
+          expect(bridge.clock.timers.first.tick, 0);
+        }
+        final count = cutoffAfter == 1 ? 1 : 2;
+        expect(bridge.writes, [
+          for (var index = 1; index <= count; index++) index,
+        ]);
+        expect(bridge.dispositions, [
+          for (var index = 1; index <= count; index++)
+            (index, BlePathWriteDisposition.response),
+        ]);
+        await bridge.release(expectedFailures: cutoffAfter == null ? 0 : 1);
+      });
+    }
+
+    test('provisional release preserves Session fault and both leases until matching proof', () async {
+      final bridge = await _SessionBridge.start();
+      final fixture = bridge.fixture;
+      (await fixture.enable()).reply(true);
+      final query = await bridge.query(second * 5);
+      await fixture.submission(1, BleWriteSubmission.submitted);
+      await fixture.terminal(localRequested: false, release: 'pending');
+      await bridge.expectConnectFailure(
+        MeshCoreSessionFailureKind.disconnected,
+      );
+      final originalFailure = bridge.session.lastFailure;
+      final closing = _Outcome(bridge.session.close());
+      await fixture.unconfirmedCancel();
+      fixture.clock.elapse(second * 10);
+      expect(
+        await bridge.proxy.releaseObservation,
+        BleBridgeReleaseFact.unknown,
+      );
+      expect(bridge.releases, [BleBridgeReleaseFact.unknown]);
+      expect(bridge.dispositions, isEmpty);
+      expect(closing.completed, isFalse);
+      expect(bridge.worker.activeAttempt, 1);
+      expect(fixture.discovery.canScan, isFalse);
+      expect(fixture.native.hasConnectionResources, isTrue);
+
+      await fixture.terminal(generation: fixture.generation + 1);
+      query.fail('operationFailed');
+      await _settle();
+      expect(closing.completed, isFalse);
+      expect(fixture.native.hasWaitingRequest, isFalse);
+      expect(bridge.session.lastFailure, same(originalFailure));
+      expect(bridge.releases, [BleBridgeReleaseFact.unknown]);
+
+      await fixture.terminal();
+      (await fixture.request('retire')).reply('released');
+      await closing.done;
+      expect(closing.error, isNull);
+      bridge.expectReleased(
+        observations: [
+          BleBridgeReleaseFact.unknown,
+          BleBridgeReleaseFact.released,
+        ],
+      );
+      expect(bridge.dispositions, [(1, BlePathWriteDisposition.uncertain)]);
+      expect(bridge.session.lastFailure, same(originalFailure));
+      await bridge.dispose();
+    });
+
+    test('observer failure after native release retains quarantine and original Session fault', () async {
+      final observer = Completer<void>();
+      final observerWaiting = Completer<void>();
+      final bridge = await _SessionBridge.start(
+        observerGate: observer.future,
+        onObserverWait: observerWaiting.complete,
+      );
+      final fixture = bridge.fixture;
+      (await fixture.enable()).reply(true);
+      final query = await bridge.query(second * 5);
+      await fixture.submission(1, BleWriteSubmission.submitted);
+      await fixture.terminal(localRequested: false, release: 'pending');
+      await bridge.expectConnectFailure(
+        MeshCoreSessionFailureKind.disconnected,
+      );
+      final originalFailure = bridge.session.lastFailure;
+      final closing = _Outcome(bridge.session.close());
+      await fixture.release(allowDisable: true);
+      await observerWaiting.future;
+      expect(closing.completed, isFalse);
+      expect(fixture.native.hasConnectionResources, isFalse);
+      observer.completeError(StateError('Synthetic observer cleanup failure.'));
+      await closing.done;
+      query.fail('operationFailed');
+      expect(bridge.session.lastFailure, same(originalFailure));
+      expect(bridge.session.cleanupFailures, hasLength(1));
+      expect(bridge.releases.last, BleBridgeReleaseFact.failed);
+      expect(bridge.dispositions, [(1, BlePathWriteDisposition.uncertain)]);
+      expect(fixture.discovery.canScan, isFalse);
+      expect(fixture.native.hasConnectionResources, isFalse);
+      expect(fixture.native.hasWaitingRequest, isFalse);
+      bridge.worker.dispose();
+      bridge.broker.workerExited();
+      await expectLater(
+        bridge.broker.settled,
+        throwsA(_failure(BleGattFailure.cleanup)),
+      );
+      await fixture.native.detach();
+    });
+  });
 }
 
 Map<String, Object?> _characteristic(
@@ -2348,6 +2677,171 @@ final class _Outcome<T> {
   late final Future<void> done;
 }
 
+final class _SessionBridge {
+  _SessionBridge(this.fixture)
+    : broker = BleRootBroker(fixture.discovery),
+      clock = _WorkerClock(fixture.clock);
+
+  final _Fixture fixture;
+  final BleRootBroker broker;
+  final _WorkerClock clock;
+  final writes = <int>[];
+  final dispositions = <(int, BlePathWriteDisposition)>[];
+  final events = <MeshCoreSessionEvent>[];
+  final releases = <BleBridgeReleaseFact>[];
+  final evidenceCutoff = const Duration(minutes: 1);
+  final initializing = Completer<void>();
+  late final BleWorkerBridge worker;
+  late final BleWorkerProxy proxy;
+  late final MeshCoreSession session;
+  late final _Outcome<MeshCoreSessionInfo> connecting;
+  static const appName = 'Synthetic test host';
+
+  static Future<_SessionBridge> start({
+    Duration initialization = const Duration(seconds: 15),
+    Duration request = const Duration(seconds: 5),
+    Duration startup = Duration.zero,
+    Future<void>? observerGate,
+    void Function()? onObserverWait,
+    void Function(_Fixture, int)? onResponse,
+  }) async {
+    final bridge = _SessionBridge(
+      await _Fixture.selected(
+        observerGate: observerGate,
+        onObserverWait: onObserverWait,
+      ),
+    );
+    final endpoint = bridge.broker.endpoint;
+    final worker = bridge.worker = BleWorkerBridge(
+      endpoint: endpoint,
+      clock: bridge.clock,
+      onPeerRetired: () => fail('Unexpected root retirement.'),
+    );
+    addTearDown(worker.dispose);
+    addTearDown(bridge.broker.workerExited);
+    final grant = await worker.preflight(
+      scope: BleBridgeScope(
+        runtime: endpoint.runtime,
+        lease: 1,
+        start: 1,
+        kind: BleBridgeStartKind.check,
+        preflight: 1,
+      ),
+      target: bridge.fixture.selectedTarget,
+      cutoff: const Duration(seconds: 5),
+    );
+    worker.commit(grant);
+    bridge.proxy = worker.createTransport(
+      grant,
+      evidenceCutoff: bridge.evidenceCutoff,
+      onOpened: () {},
+      onWriteDispatched: bridge.writes.add,
+      onWriteSettled: (write, fact) {
+        bridge.dispositions.add((write, fact));
+        if (fact == BlePathWriteDisposition.response) {
+          onResponse?.call(bridge.fixture, write);
+        }
+      },
+      onRelease: bridge.releases.add,
+    );
+    bridge.session = MeshCoreSession(
+      transport: bridge.proxy,
+      appName: appName,
+      initializationTimeout: initialization,
+      requestTimeout: request,
+      startupDelay: startup,
+    );
+    bridge.session.events.listen((event) {
+      bridge.events.add(event);
+      if (event case MeshCoreSessionStateChanged(
+        state: MeshCoreSessionState.initializing,
+      )) {
+        bridge.initializing.complete();
+      }
+    });
+    bridge.connecting = _Outcome(bridge.session.connect());
+    return bridge;
+  }
+
+  void expectOpenCutoff(Duration cutoff) {
+    expect(
+      fixture.createArguments,
+      containsPair('initializationCutoffMicros', cutoff.inMicroseconds),
+    );
+    expect(
+      fixture.createArguments,
+      containsPair('evidenceCutoffMicros', evidenceCutoff.inMicroseconds),
+    );
+  }
+
+  Future<FakeBleRequest> query(Duration cutoff) => fixture.write(
+    1,
+    encodeDeviceQuery(appTargetVersion: meshCoreSessionAppTargetVersion),
+    writeCutoff: cutoff,
+    evidenceCutoff: evidenceCutoff,
+  );
+
+  Future<FakeBleRequest> appStart(Duration cutoff) =>
+      fixture.write(2, encodeAppStart(appName: appName), writeCutoff: cutoff);
+
+  Future<void> expectConnectFailure(MeshCoreSessionFailureKind kind) async {
+    await connecting.done;
+    expect(connecting.error, same(session.lastFailure));
+    expect(session.lastFailure?.kind, kind);
+    expect(session.info, isNull);
+    expect(session.state, MeshCoreSessionState.failed);
+  }
+
+  Future<void> release({int expectedFailures = 1}) async {
+    final closing = _Outcome(session.close());
+    expect(worker.activeAttempt, 1);
+    expect(fixture.discovery.canScan, isFalse);
+    expect(fixture.native.hasConnectionResources, isTrue);
+    final retire = await fixture.release(
+      allowDisable: true,
+      replyToRetire: false,
+    );
+    expect(closing.completed, isFalse);
+    expect(releases, isEmpty);
+    retire.reply('released');
+    await closing.done;
+    expect(closing.error, isNull);
+    expectReleased(expectedFailures: expectedFailures);
+    await dispose();
+  }
+
+  void expectReleased({
+    int expectedFailures = 1,
+    List<BleBridgeReleaseFact> observations = const [
+      BleBridgeReleaseFact.released,
+    ],
+  }) {
+    expect(releases, observations);
+    expect(
+      events.whereType<MeshCoreSessionFailed>(),
+      hasLength(expectedFailures),
+    );
+    expect(
+      events.whereType<MeshCoreSessionStateChanged>().where(
+        (event) => event.state == MeshCoreSessionState.ready,
+      ),
+      hasLength(expectedFailures == 0 ? 1 : 0),
+    );
+    expect(clock.timers.where((timer) => timer.isActive), isEmpty);
+    expect(worker.activeAttempt, isNull);
+    expect(fixture.discovery.canScan, isTrue);
+    expect(fixture.native.hasConnectionResources, isFalse);
+    expect(fixture.native.hasWaitingRequest, isFalse);
+  }
+
+  Future<void> dispose() async {
+    worker.dispose();
+    broker.workerExited();
+    await broker.settled;
+    await fixture.dispose();
+  }
+}
+
 final class _BridgeDriver {
   _BridgeDriver(this.fixture) : broker = BleRootBroker(fixture.discovery);
 
@@ -2466,16 +2960,22 @@ final class _BridgeDriver {
 }
 
 final class _Fixture {
-  _Fixture({Future<void>? observerGate}) {
+  _Fixture({Future<void>? observerGate, void Function()? onObserverWait}) {
     final backend = observerGate == null
         ? native
-        : _GatedObserverBackend(native, observerGate);
+        : _GatedObserverBackend(native, observerGate, onObserverWait);
     root = BleDiscoveryOwner(backend, clock: clock);
     owner = root.bindOwnedHarness(1);
   }
 
-  static Future<_Fixture> selected({Future<void>? observerGate}) async {
-    final fixture = _Fixture(observerGate: observerGate);
+  static Future<_Fixture> selected({
+    Future<void>? observerGate,
+    void Function()? onObserverWait,
+  }) async {
+    final fixture = _Fixture(
+      observerGate: observerGate,
+      onObserverWait: onObserverWait,
+    );
     await fixture.scanAndSelect(1);
     return fixture;
   }
@@ -2486,6 +2986,7 @@ final class _Fixture {
   late BleOwnedConnectionScope owner;
   late BleTarget selectedTarget;
   late int generation;
+  late Map<Object?, Object?> createArguments;
 
   BleDiscoveryBinding get discovery => owner.discovery;
 
@@ -2530,7 +3031,7 @@ final class _Fixture {
     final result = await native.nextRequest();
     expect(result.call.method, method);
     if (method == 'createConnection') {
-      final args = result.call.arguments as Map;
+      final args = createArguments = result.call.arguments as Map;
       generation = args['generation'] as int;
       expect(
         args['scanGeneration'],
@@ -2766,10 +3267,11 @@ final class _Fixture {
 /// Adds a controllable local cleanup boundary around the existing production
 /// backend observer while forwarding native operations and wire events intact.
 final class _GatedObserverBackend implements BleBackend {
-  _GatedObserverBackend(this._native, this._observerGate);
+  _GatedObserverBackend(this._native, this._observerGate, this._onObserverWait);
 
   final BleBackend _native;
   final Future<void> _observerGate;
+  final void Function()? _onObserverWait;
   int _observations = 0;
 
   @override
@@ -2789,7 +3291,10 @@ final class _GatedObserverBackend implements BleBackend {
       },
       onCancel: () async {
         await upstream.cancel();
-        if (gate) await _observerGate;
+        if (gate) {
+          _onObserverWait?.call();
+          await _observerGate;
+        }
       },
     );
     return controller.stream;
@@ -2865,17 +3370,42 @@ final class _ManualTimer implements Timer {
 
   final Duration cutoff;
   final void Function() _wake;
+  final _cancelled = Completer<void>();
+  Future<void> get cancelled => _cancelled.future;
 
   @override
   bool isActive = true;
   @override
   int tick = 0;
   @override
-  void cancel() => isActive = false;
+  void cancel() {
+    if (!isActive) return;
+    isActive = false;
+    _cancelled.complete();
+  }
 
   void fire() {
     cancel();
     tick++;
     _wake();
+  }
+}
+
+/// Shares the root fixture's monotonic clock while leaving timer delivery
+/// under independent control for Session and worker-side observations.
+final class _WorkerClock implements CompanionDeadlineClock {
+  _WorkerClock(this._root);
+
+  final _ManualClock _root;
+  final timers = <_ManualTimer>[];
+
+  @override
+  Duration now() => _root.now;
+
+  @override
+  Timer schedule(Duration delay, void Function() wake) {
+    final timer = _ManualTimer(now() + delay, wake);
+    timers.add(timer);
+    return timer;
   }
 }

@@ -1631,6 +1631,40 @@ Use the [2C.7 validation record](validation/phase-2c7-ble-recorded-diagnostics.m
 for the signed passive App run, the separate no-hardware GUI fixture, and
 the exact source, results, commands, and evidence boundaries.
 
+## BLE cross-module lifecycle (2C.8)
+
+Run the BLE tests and the App shutdown, export, and recorded diagnostics tests
+with the locked workspace resolution. The [2C.8 validation record](validation/phase-2c8-ble-lifecycle.md)
+maps the fault injection and owner evidence to BLE-08 through BLE-12.
+
+```bash
+# From apps/meshchan_app with the developer guide's Flutter PATH.
+flutter test --no-pub --concurrency=1 --reporter expanded \
+  test/ble test/draft_editor_test.dart test/runtime_shutdown_test.dart \
+  test/device_quit_test.dart test/diagnostic_quit_test.dart test/export_test.dart
+```
+
+The recorded process driver in [2C.7](#recorded-ble-diagnostics-2c7) also runs
+the retained failure, save failure, and interrupted-recording cases. It uses
+separate owned directories for each process, observes the original process
+exit, and tests independent SQLite reopen. Keep normal shutdown receipts and
+interrupted recovery receipts with their own fixture. Use system Xcode clang
+for Dart native assets if Homebrew LLVM is selected by the command's `PATH`.
+
+For signed macOS VM acceptance, run the ordinary Debug and Release passive
+scenarios from 2C.7. For active Cancel and Quit, build the separate Debug
+entry point `tool/ble_recorded_gui.dart`. From `apps/meshchan_app`, use bundled
+Dart to run `tool/ble_lifecycle_gui_storage.dart seed DIRECTORY` on an empty
+owned directory. Launch `DebugDevice` with `--fixture-source DIRECTORY`, then
+run `ble_recorded_scenario.py DebugDevice lifecycle` with the same `--config`
+and `--evidence` as `host.py`. The driver applies the final release only after
+the fixture's read-only SQLite checkpoint at first worker shutdown confirms
+the exact committed draft. A second live read checks the draft before native
+release and allows up to two seconds for SQLite lock contention. From a separate
+process, run
+`dart run tool/ble_lifecycle_gui_storage.dart reopen COLLECTED_FIXTURE`
+after `host.py settled` has verified the owners and App exit.
+
 ## Recorded diagnostic checks (1D.7)
 
 Run app tests sequentially with native asset builds, and add the deterministic

@@ -351,14 +351,34 @@ void main() {
       final saving = quit.editor.save();
       quit.editor.body.text = 'B';
       quit.prompt = save;
+      DraftSnapshot? draftAtShutdown;
+      runtime.onShutdown = () => draftAtShutdown = quit.editor.baseline;
       final exiting = quit.requestQuit();
       await Future<void>.value();
       expect(runtime.snapshot.admissionPaused, true);
       expect(runtime.shutdowns, 0);
-      runtime.onSave = null;
+      final finalSaveRequested = Completer<void>();
+      final finalSave = Completer<DraftSnapshot>();
+      runtime.onSave = (_) {
+        finalSaveRequested.complete();
+        return finalSave.future;
+      };
       first.complete(draft('created', body: 'A'));
       await saving;
+      final saved = draft('created', revision: 2, body: 'B');
+      try {
+        await finalSaveRequested.future;
+        expect(runtime.shutdowns, 0, reason: 'Quit Save is still pending');
+      } finally {
+        finalSave.complete(saved);
+      }
       expect(await exiting, true);
+      expect(runtime.shutdowns, 1);
+      expect(
+        (draftAtShutdown?.id, draftAtShutdown?.revision, draftAtShutdown?.body),
+        (saved.id, saved.revision, saved.body),
+        reason: 'The editor must apply the final Save reply before shutdown',
+      );
       expect(runtime.writes.length, 2);
       expect(runtime.writes.last.id, 'created');
       expect(runtime.writes.last.expectedRevision, 1);

@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/ble/ble_backend.dart';
+import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/diagnostics/model.dart';
@@ -23,6 +25,8 @@ import '../../tool/ble_recorded_peer.dart';
 import '../../tool/ble_recorded_storage.dart';
 import '../../tool/device_scenario.dart' show deviceState, require;
 
+part 'ble_recorded_lifecycle_cases.dart';
+
 const _projectionSecrets = [
   '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
   'DISCOVERY_ONLY_FIXTURE',
@@ -36,9 +40,11 @@ const _projectionSecrets = [
   'peerTestId',
   'runNonce',
   'rawFrame',
+  '"pin"',
 ];
 
 void main() {
+  _lifecycleCases();
   test(
     'selected BLE runs both directions, reads exact History and exports',
     () async {
@@ -396,17 +402,40 @@ final class _ProcessExportPlatform implements ExportPlatform {
 }
 
 final class _Fixture {
-  _Fixture(this.directory, List<RecordedPeerMode> modes, bool production)
-    : peer = BleRecordedPeer(modes),
+  _Fixture(
+    this.directory,
+    List<RecordedPeerMode> modes,
+    bool production,
+    _WriteRelay? writeRelay,
+    this.quitBarrier,
+  ) : writeRelay = writeRelay,
       platform = _ProcessExportPlatform('${directory.path}/summary.json') {
+    peer = BleRecordedPeer(
+      modes,
+      report: (fact) {
+        final event = fact['event'] as String;
+        final ordinal = (_peerOccurrences[event] ?? 0) + 1;
+        _peerOccurrences[event] = ordinal;
+        _peerEvents.remove((event, ordinal))?.complete();
+      },
+    );
     backend = recordedBackend(directory, peer);
-    workerControl.listen((_) {});
+    workerControl.listen((event) {
+      if (event is SendPort) workerCommands.complete(event);
+    });
     runtime = RuntimeController(
       resolveDirectory: () async => directory.path,
       bleDiscovery: BleDiscoveryOwner(backend),
       entry: production
           ? runtimeWorkerEntry
-          : companionFixtureWorker(workerControl.sendPort),
+          : writeRelay == null
+          ? companionFixtureWorker(workerControl.sendPort)
+          : _relayWorker(
+              workerControl.sendPort,
+              writeRelay.ordered.sendPort,
+              writeRelay.control.sendPort,
+              quitBarrier?.port.sendPort,
+            ),
     );
     device = DeviceModel(runtime);
     diagnostics = DiagnosticsModel(runtime, device);
@@ -414,9 +443,14 @@ final class _Fixture {
     export = ExportCoordinator(runtime, platform: platform);
   }
   final Directory directory;
-  final BleRecordedPeer peer;
+  final _WriteRelay? writeRelay;
+  final _QuitCompletionBarrier? quitBarrier;
+  late final BleRecordedPeer peer;
   final _ProcessExportPlatform platform;
   final workerControl = ReceivePort();
+  final workerCommands = Completer<SendPort>();
+  final _peerEvents = <(String, int), Completer<void>>{};
+  final _peerOccurrences = <String, int>{};
   final receipts = <String, Object?>{};
   late final CompanionFixtureBackend backend;
   late final RuntimeController runtime;
@@ -432,12 +466,24 @@ final class _Fixture {
     String name,
     List<RecordedPeerMode> modes, {
     bool production = false,
+    bool traceWrites = false,
+    bool holdPingBeforeNative = false,
+    bool failLogicalSave = false,
+    bool holdQuitCompletion = false,
   }) async {
     final evidence = Platform.environment['MESHCHAN_BLE_RECORDED_EVIDENCE'];
     final directory = evidence == null
         ? await Directory.systemTemp.createTemp('ble-recorded-$name-')
         : await Directory(evidence).createTemp('$name-');
-    final fixture = _Fixture(directory, modes, production);
+    final fixture = _Fixture(
+      directory,
+      modes,
+      production,
+      traceWrites || holdPingBeforeNative || holdQuitCompletion
+          ? _WriteRelay(holdPingBeforeNative)
+          : null,
+      holdQuitCompletion ? _QuitCompletionBarrier() : null,
+    );
     addTearDown(() async {
       try {
         await fixture.finish();
@@ -469,6 +515,10 @@ final class _Fixture {
         .selectionId;
     expect(fixture.diagnostics.canStart, isTrue);
     fixture.receipts['scenario'] = name;
+    if (failLogicalSave) {
+      _logicalSaveFault(directory, enabled: true);
+      addTearDown(() => _logicalSaveFault(directory, enabled: false));
+    }
     return fixture;
   }
 
@@ -489,6 +539,22 @@ final class _Fixture {
 
   Future<void> state(bool Function(RuntimeSnapshot) predicate) =>
       deviceState(runtime, predicate);
+
+  Future<void> peerReached(String event, {int ordinal = 1}) async {
+    if ((_peerOccurrences[event] ?? 0) >= ordinal) return;
+    await _peerEvents
+        .putIfAbsent((event, ordinal), Completer<void>.new)
+        .future
+        .timeout(const Duration(seconds: 10));
+  }
+
+  Future<DiagnosticRun> readHistory(String id) async {
+    await history.select(id);
+    expect(history.detailError, isNull);
+    final run = history.detail!;
+    expect(run.runId.value, id);
+    return run;
+  }
 
   Future<OperationSnapshot> settled(int id) async {
     await state(
@@ -512,10 +578,7 @@ final class _Fixture {
     expect(attempt.registration?.state, RecordingSaveState.committed);
     expect(attempt.logicalSave?.state, RecordingSaveState.committed);
     expect(attempt.cleanupSave?.state, RecordingSaveState.committed);
-    await history.select(attempt.runId!);
-    expect(history.detailError, isNull);
-    final run = history.detail!;
-    expect(run.runId.value, attempt.runId);
+    final run = await readHistory(attempt.runId!);
     expect(run.operation, operation);
     expect(run.profileId?.value, profileIds[operation]);
     checkSuccessfulRun(run);
@@ -566,6 +629,7 @@ final class _Fixture {
       }
     }
     try {
+      await quitBarrier?.release();
       export.stop();
       await export.drain();
       final result = await runtime.shutdown();
@@ -585,17 +649,28 @@ final class _Fixture {
         'exited': result.workerExited,
         'ports': runtime.openPortCount,
         'pending': runtime.pendingCount,
-        'peer': peer.receipts,
       });
-      File('${directory.path}/recorded-receipt.json')
-          .writeAsStringSync(jsonEncode(receipts), flush: true);
+      writeReceipt();
     } finally {
-      diagnostics.dispose();
-      device.dispose();
-      history.dispose();
-      export.dispose();
-      workerControl.close();
-      await backend.dispose();
+      await disposeFixture();
     }
+  }
+
+  void writeReceipt() {
+    receipts['fixturePid'] = pid;
+    receipts['peer'] = peer.receipts;
+    File('${directory.path}/recorded-receipt.json')
+        .writeAsStringSync(jsonEncode(receipts), flush: true);
+  }
+
+  Future<void> disposeFixture() async {
+    diagnostics.dispose();
+    device.dispose();
+    history.dispose();
+    export.dispose();
+    workerControl.close();
+    quitBarrier?.port.close();
+    writeRelay?.dispose();
+    await backend.dispose();
   }
 }

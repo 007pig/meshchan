@@ -34,6 +34,7 @@ final class DraftRuntime implements AppRuntime {
   Future<DraftSnapshot> Function(String)? onRead;
   Future<DraftPage> Function(DraftCursor?)? onList;
   Future<String> Function(String, int)? onDelete;
+  void Function()? onShutdown;
   int starts = 0, shutdowns = 0, begins = 0, resumes = 0;
   DraftDecision? decision;
   @override
@@ -143,6 +144,7 @@ final class DraftRuntime implements AppRuntime {
 
   @override
   Future<ShutdownOutcome> shutdown() async {
+    onShutdown?.call();
     shutdowns++;
     return const ShutdownOutcome(true, true);
   }

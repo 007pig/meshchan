@@ -87,6 +87,8 @@ enum RecordedPeerMode {
   truncatedPong,
   emptyResponder,
   truncatedPing,
+  holdPingWrite,
+  holdResponderInbox,
 }
 
 CompanionFixtureBackend recordedBackend(
@@ -207,6 +209,11 @@ final class RecordedPeerAttempt {
   Future<void> _command(Uint8List bytes) async {
     if (bytes[0] == 0x0a) {
       require(bytes.length == 1, 'Expected one complete queue read command');
+      if (mode == RecordedPeerMode.holdResponderInbox) {
+        require(++reads == 1, 'Held Responder waits for one inbox reply');
+        _report({'mode': mode.name, 'event': 'inboxHeld'});
+        return;
+      }
       _next();
       return;
     }
@@ -276,6 +283,7 @@ final class RecordedPeerAttempt {
         RecordedPeerMode.noPong,
         RecordedPeerMode.earlyPong,
         RecordedPeerMode.truncatedPong,
+        RecordedPeerMode.holdPingWrite,
       }.contains(mode),
       'Peer expected a Ping',
     );
@@ -310,6 +318,12 @@ final class RecordedPeerAttempt {
       targetTestId: message.senderTestId,
       content: content ?? message.content,
     );
+    if (mode == RecordedPeerMode.holdPingWrite) {
+      _returnData(pong());
+      // Retain the actual reply at the peer and leave the native call pending.
+      await connection.holdTaskWriteUntilRelease();
+      return;
+    }
     if (mode == RecordedPeerMode.earlyPong) {
       // Unsolicited channel delivery while the native write call is held.
       _emit(_frame(pong()));

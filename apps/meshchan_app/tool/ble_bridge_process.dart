@@ -103,17 +103,23 @@ Future<void> main(List<String> args) async {
       await backend.observersRetired.future;
       final outcome = await runtime.shutdown();
       require(
-        !outcome.canExit && outcome.workerExited,
+        !outcome.canExit && outcome.workerExited && !outcome.resourcesReleased,
         'worker loss is not a storage release report',
+      );
+      require(
+        attempt.retired && attempt.writeCount == 1,
+        'root retired held write',
       );
       // Client observation remains quarantined. The harness has received all
       // independent native facts and ends its own process after writing them.
       control.close();
       await backend.dispose();
       _report({
-        'workerExitObserved': true,
-        'nativeRetired': true,
-        'storageReleaseReported': false,
+        'workerExitObserved': outcome.workerExited,
+        'nativeRetired': attempt.retired,
+        'storageReleaseReported': outcome.resourcesReleased,
+        'canExit': outcome.canExit,
+        'writes': attempt.writeCount,
       });
       await stdout.flush();
       exit(0);
@@ -125,9 +131,26 @@ Future<void> main(List<String> args) async {
       outcome.canExit && !backend.eventsObserved,
       'worker and root retired',
     );
+    final checkResult = runtime.snapshot.deviceCheck!;
+    require(
+      checkResult.id == check.id &&
+          checkResult.settled &&
+          checkResult.info == null &&
+          checkResult.released &&
+          attempt.retired &&
+          attempt.writeCount == 1,
+      'root retirement settles the held Check and prevents further writes',
+    );
     control.close();
     await backend.dispose();
-    _report({'rootRetired': true, 'exited': true, 'released': true});
+    _report({
+      'rootRetired': attempt.retired,
+      'exited': outcome.workerExited,
+      'released': outcome.resourcesReleased,
+      'canExit': outcome.canExit,
+      'checkSettled': checkResult.settled,
+      'writes': attempt.writeCount,
+    });
     return;
   }
 
@@ -295,6 +318,7 @@ enum CompanionFixtureHold { prepare, commit, commitAndCheckSnapshot }
 void Function(WorkerBootstrap) companionFixtureWorker(
   SendPort observer, {
   CompanionFixtureHold? holdFirstReply,
+  void Function(WorkerBootstrap, RequestEnvelope, SendPort)? beforeShutdown,
 }) => (bootstrap) {
   final commands = ReceivePort();
   RequestReply? heldReply;
@@ -303,6 +327,7 @@ void Function(WorkerBootstrap) companionFixtureWorker(
       holdFirstReply == CompanionFixtureHold.commitAndCheckSnapshot;
   int? commitId;
   var intercepted = false;
+  var shutdownObserved = false;
   final dispatcher = WorkerDispatcher(
     bootstrap,
     send: (event) {
@@ -348,6 +373,14 @@ void Function(WorkerBootstrap) companionFixtureWorker(
     }
     if (message case RequestEnvelope(:final id, request: CommitBleStart())) {
       commitId = id;
+    }
+    if (message case RequestEnvelope(:final generation, :final request)
+        when beforeShutdown != null &&
+            !shutdownObserved &&
+            generation == bootstrap.generation &&
+            (request is StopRuntime || request is ShutdownRuntime)) {
+      shutdownObserved = true;
+      beforeShutdown(bootstrap, message, observer);
     }
     dispatcher.receive(message);
   });

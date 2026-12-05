@@ -420,6 +420,27 @@ void main() {
     await fixture.close();
   });
 
+  test(
+    'host rejects Prepared at its cutoff before the timer callback',
+    () async {
+      final fixture = await _HostFixture.start();
+      try {
+        final start = fixture.startCheck();
+        final sent = await fixture.next<PrepareBleStart>();
+        fixture.clock.current = sent.originCutoff;
+        await fixture.lateApproval();
+        await expectLater(
+          start.accepted,
+          throwsA(_hostFault(CoordinationFault.bleAdmissionTimeout)),
+        );
+        expect(await fixture.status(), 0);
+        expect(fixture.runtime.snapshot.phase, RuntimePhase.ready);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
   test('host fault after BLE Diagnostic Commit preserves uncertainty and matching late facts', () async {
     final fixture = await _HostFixture.start(holdDiagnosticCommit: true);
     try {
@@ -454,28 +475,49 @@ void main() {
     }
   });
 
-  test(
-    'host draft freeze ignores a late Prepared, then admits a new Start',
-    () async {
-      final fixture = await _HostFixture.start();
-      final start = fixture.startCheck();
-      await fixture.next<PrepareBleStart>();
-      final decision = await fixture.runtime.beginDraftDecision(1);
-      await expectLater(
-        start.accepted,
-        throwsA(_hostFault(CoordinationFault.stopped)),
-      );
-      await fixture.lateApproval();
-      expect(await fixture.status(), 0);
-      await fixture.runtime.endDraftDecision(decision);
-      final next = fixture.startCheck();
-      await fixture.next<PrepareBleStart>();
-      await fixture.lateApproval();
-      await next.accepted;
-      expect(await fixture.status(), 1);
-      await fixture.close();
-    },
-  );
+  for (final kind in BleBridgeStartKind.values) {
+    test(
+      'host draft freeze ignores late ${kind.name} Prepared until explicit Start',
+      () async {
+        final fixture = await _HostFixture.start();
+        Future<void> start() => switch (kind) {
+          BleBridgeStartKind.check => fixture.startCheck().accepted,
+          BleBridgeStartKind.diagnostic =>
+            fixture.runtime
+                .startRecordedDiagnostic(
+                  BleTarget(selectionId: 'host-prepare-selection'),
+                  diagnosticRequest(),
+                )
+                .accepted,
+        };
+        try {
+          final accepted = start();
+          final first = await fixture.next<PrepareBleStart>();
+          expect(first.start.kind, kind);
+          final decision = await fixture.runtime.beginDraftDecision(1);
+          await expectLater(
+            accepted,
+            throwsA(_hostFault(CoordinationFault.stopped)),
+          );
+          await fixture.lateApproval();
+          expect(await fixture.status(), 0);
+          await fixture.runtime.endDraftDecision(decision);
+          // Resuming host admission alone still cannot send the retired Commit.
+          await fixture.lateApproval();
+          expect(await fixture.status(), 0);
+          final acceptedNext = start();
+          final second = await fixture.next<PrepareBleStart>();
+          expect(second.start.kind, kind);
+          expect(second.start.id, greaterThan(first.start.id));
+          await fixture.lateApproval();
+          await acceptedNext;
+          expect(await fixture.status(), 1);
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+  }
 
   test(
     'the originating deadline wins and a silent root cannot hold the gate',
@@ -537,110 +579,206 @@ void main() {
     },
   );
 
-  test(
-    'Commit at the cutoff retires the original lease before any work',
-    () async {
-      final fixture = await _WorkerFixture.start();
-      final origin = fixture.clock.now() + const Duration(seconds: 1);
-      final id = fixture.send(PrepareBleStart(fixture.check(1), origin));
-      final request = await fixture.next<BleBridgePreflight>();
-      fixture.approve(request);
-      final prepared = (await fixture.reply(id)).value! as BleStartPrepared;
-      fixture.clock.current = origin;
-      final commit = fixture.send(CommitBleStart(prepared));
-      expect(
-        (await fixture.reply(commit)).error?.host,
-        CoordinationFault.bleAdmissionTimeout,
-      );
-      expect(fixture.worker.gate.state, DeviceGateState.free);
-      expect(fixture.worker.snapshot.deviceCheck, isNull);
-      await fixture.next<BleBridgeRetirePreflight>();
-      await fixture.close();
-    },
-  );
+  for (final overrun in [Duration.zero, const Duration(microseconds: 1)]) {
+    test(
+      'Commit ${overrun == Duration.zero ? 'at' : 'after'} the cutoff retires its lease',
+      () async {
+        final fixture = await _WorkerFixture.start();
+        try {
+          final origin = fixture.clock.now() + const Duration(seconds: 1);
+          final id = fixture.send(PrepareBleStart(fixture.check(1), origin));
+          final request = await fixture.next<BleBridgePreflight>();
+          fixture.approve(request);
+          final prepared = (await fixture.reply(id)).value! as BleStartPrepared;
+          fixture.clock.current = origin + overrun;
+          final commit = fixture.send(CommitBleStart(prepared));
+          expect(
+            (await fixture.reply(commit)).error?.host,
+            CoordinationFault.bleAdmissionTimeout,
+          );
+          expect(fixture.worker.gate.state, DeviceGateState.free);
+          expect(fixture.worker.snapshot.deviceCheck, isNull);
+          expect(
+            (await fixture.next<BleBridgeRetirePreflight>()).scope,
+            request.scope,
+          );
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+  }
 
-  test(
-    'freeze wins against prepared Commit and Resume requires a new Start',
-    () async {
-      final fixture = await _WorkerFixture.start();
-      final id = fixture.send(
-        PrepareBleStart(
-          fixture.diagnostic(1),
-          fixture.clock.now() + const Duration(seconds: 8),
-        ),
-      );
-      final prepare = await fixture.next<BleBridgePreflight>();
-      fixture.approve(prepare);
-      final prepared = (await fixture.reply(id)).value! as BleStartPrepared;
-      const decision = DraftDecision(1, 1);
-      expect(
-        (await fixture.reply(fixture.send(BeginDraftDecision(decision)))).error,
-        isNull,
-      );
-      final refused = await fixture.reply(
-        fixture.send(CommitBleStart(prepared)),
-      );
-      expect(refused.error?.host, CoordinationFault.stopped);
-      expect(fixture.worker.snapshot.operation, isNull);
-      expect(fixture.worker.gate.state, DeviceGateState.free);
-      final save = fixture.send(
-        WriteDraft(
-          title: 'Prepared work did not block Save',
-          body: 'Owned test fixture',
-          session: 1,
-          decision: decision,
-        ),
-      );
-      expect((await fixture.reply(save)).value, isA<DraftValue>());
-      expect(
-        (await fixture.reply(fixture.send(EndDraftDecision(decision)))).error,
-        isNull,
-      );
-      expect(
-        (await fixture.reply(fixture.send(CommitBleStart(prepared)))).error,
-        isNotNull,
-      );
-      expect(fixture.worker.snapshot.operation, isNull);
-      await fixture.close();
-    },
-  );
+  for (final kind in BleBridgeStartKind.values) {
+    test(
+      'worker freeze refuses in-flight ${kind.name} Commit and preserves admitted work',
+      () async {
+        final fixture = await _WorkerFixture.start();
+        final start = switch (kind) {
+          BleBridgeStartKind.check => fixture.check,
+          BleBridgeStartKind.diagnostic => fixture.diagnostic,
+        };
+        try {
+          final id = fixture.send(
+            PrepareBleStart(
+              start(1),
+              fixture.clock.now() + const Duration(seconds: 8),
+            ),
+          );
+          final prepare = await fixture.next<BleBridgePreflight>();
+          fixture.approve(prepare);
+          final prepared = (await fixture.reply(id)).value! as BleStartPrepared;
+          const decision = DraftDecision(1, 1);
+          expect(
+            (await fixture.reply(fixture.send(BeginDraftDecision(decision))))
+                .error,
+            isNull,
+          );
+          expect(
+            (await fixture.next<BleBridgeRetirePreflight>()).scope,
+            prepare.scope,
+          );
+          final refused = await fixture.reply(
+            fixture.send(CommitBleStart(prepared)),
+          );
+          expect(refused.error?.host, CoordinationFault.stopped);
+          expect(fixture.worker.snapshot.operation, isNull);
+          expect(fixture.worker.snapshot.deviceCheck, isNull);
+          expect(_readStoredStates(fixture.directory), isEmpty);
+          expect(fixture.worker.gate.state, DeviceGateState.free);
+          final save = fixture.send(
+            WriteDraft(
+              title: 'Prepared work did not block Save',
+              body: 'Owned test fixture',
+              session: 1,
+              decision: decision,
+            ),
+          );
+          expect((await fixture.reply(save)).value, isA<DraftValue>());
+          expect(
+            (await fixture.reply(fixture.send(EndDraftDecision(decision))))
+                .error,
+            isNull,
+          );
+          expect(
+            (await fixture.reply(fixture.send(CommitBleStart(prepared))))
+                .error
+                ?.host,
+            CoordinationFault.stopped,
+          );
+          expect(fixture.worker.snapshot.operation, isNull);
+          expect(fixture.worker.snapshot.deviceCheck, isNull);
 
-  test(
-    'Cancel a pending Check and Stop a pending diagnostic without root',
-    () async {
-      final fixture = await _WorkerFixture.start();
-      final cutoff = fixture.clock.now() + const Duration(seconds: 10);
-      final check = fixture.send(PrepareBleStart(fixture.check(1), cutoff));
-      await fixture.next<BleBridgePreflight>();
-      expect(
-        (await fixture.reply(fixture.send(const CancelDeviceCheck(1)))).error,
-        isNull,
-      );
-      expect(
-        (await fixture.reply(check)).error?.host,
-        CoordinationFault.startCanceled,
-      );
-      expect(fixture.worker.gate.state, DeviceGateState.free);
-      expect(fixture.worker.snapshot.deviceCheck, isNull);
+          // The successor Commit crosses the worker before the second freeze.
+          // Its held Open and its original lease must survive that decision.
+          await fixture.commit(start(2));
+          final open = await fixture.next<BleBridgeOpen>();
+          final lease = open.grant.scope.lease;
+          expect(lease, greaterThan(prepare.scope.lease));
+          var closeCount = 0;
+          fixture.onClose = (message) {
+            closeCount++;
+            fixture.replyToClose(message);
+          };
+          const nextDecision = DraftDecision(2, 1);
+          expect(
+            (await fixture.reply(
+              fixture.send(BeginDraftDecision(nextDecision)),
+            )).error,
+            isNull,
+          );
+          expect(fixture.worker.gate.state, DeviceGateState.occupied);
+          expect(fixture.worker.gate.generation, lease);
+          expect(
+            fixture.worker.snapshot.operation?.cancelRequested,
+            isNot(true),
+          );
+          expect(
+            fixture.worker.snapshot.deviceCheck?.cancelApplied,
+            isNot(true),
+          );
+          expect(closeCount, 0);
+          expect(
+            (await fixture.reply(fixture.send(EndDraftDecision(nextDecision))))
+                .error,
+            isNull,
+          );
+          open.replies.send(
+            BleBridgeOpenFailed(
+              runtime: open.runtime,
+              attempt: open.attempt,
+              sequence: 1,
+              nativeGeneration: null,
+              request: open.request,
+              failure: BleBridgeFailure.unavailable,
+            ),
+          );
+          final settled = await fixture.when(
+            (s) => s.gate == DeviceGateState.free,
+          );
+          if (kind == BleBridgeStartKind.diagnostic) {
+            expect(settled.operation?.attemptId, 2);
+            expect(
+              settled.operation?.logical,
+              LogicalReason.initializationFailed,
+            );
+            expect(await fixture.history(), [settled.operation?.runId]);
+          } else {
+            expect(settled.deviceCheck?.id, 2);
+            expect(settled.deviceCheck?.cancelApplied, isFalse);
+            expect(await fixture.history(), isEmpty);
+          }
+          expect(closeCount, 1);
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+  }
 
-      await fixture.next<BleBridgeRetirePreflight>();
-      final diagnostic = fixture.send(
-        PrepareBleStart(fixture.diagnostic(1), cutoff),
+  for (final kind in BleBridgeStartKind.values) {
+    for (final stop in [false, true]) {
+      test(
+        '${stop ? 'Stop retires' : 'Cancel retires'} ${kind.name} Prepare with root silent',
+        () async {
+          final fixture = await _WorkerFixture.start();
+          try {
+            final cutoff = fixture.clock.now() + const Duration(seconds: 10);
+            final start = kind == BleBridgeStartKind.check
+                ? fixture.check(1)
+                : fixture.diagnostic(1);
+            final id = fixture.send(PrepareBleStart(start, cutoff));
+            final pending = await fixture.next<BleBridgePreflight>();
+            final command = stop
+                ? const StopRuntime()
+                : switch (kind) {
+                    BleBridgeStartKind.check => const CancelDeviceCheck(1),
+                    BleBridgeStartKind.diagnostic =>
+                      const CancelRecordedDiagnostic(7, 1),
+                  };
+            expect((await fixture.reply(fixture.send(command))).error, isNull);
+            expect(
+              (await fixture.reply(id)).error?.host,
+              stop
+                  ? CoordinationFault.stopped
+                  : CoordinationFault.startCanceled,
+            );
+            expect(
+              (await fixture.next<BleBridgeRetirePreflight>()).scope,
+              pending.scope,
+            );
+            fixture.approve(pending);
+            expect(fixture.worker.gate.state, DeviceGateState.free);
+            expect(fixture.worker.snapshot.deviceCheck, isNull);
+            expect(fixture.worker.snapshot.operation, isNull);
+            expect(_readStoredStates(fixture.directory), isEmpty);
+          } finally {
+            await fixture.close();
+          }
+        },
       );
-      await fixture.next<BleBridgePreflight>();
-      expect(
-        (await fixture.reply(fixture.send(const StopRuntime()))).error,
-        isNull,
-      );
-      expect(
-        (await fixture.reply(diagnostic)).error?.host,
-        CoordinationFault.stopped,
-      );
-      expect(fixture.worker.gate.state, DeviceGateState.free);
-      expect(fixture.worker.snapshot.operation, isNull);
-      await fixture.close();
-    },
-  );
+    }
+  }
 
   test(
     'Commit transfers one lease and its old Timer cannot revoke it',
@@ -1078,22 +1216,24 @@ final class _RecordingProbe {
   final events = <String>[];
   final factoryRows = <Map<String, String>>[];
 
-  // The writer's uncommitted transaction is invisible to this connection.
-  Map<String, String> readRows() {
-    final reader = sqlite3.open(
-      '${worker.directory.path}/meshchan.sqlite',
-      mode: OpenMode.readOnly,
-    );
-    try {
-      return {
-        for (final row in reader.select(
-          'SELECT run_id, record_state FROM stored_runs',
-        ))
-          row['run_id'] as String: row['record_state'] as String,
-      };
-    } finally {
-      reader.close();
-    }
+  Map<String, String> readRows() => _readStoredStates(worker.directory);
+}
+
+// The writer's uncommitted transaction is invisible to this connection.
+Map<String, String> _readStoredStates(Directory directory) {
+  final reader = sqlite3.open(
+    '${directory.path}/meshchan.sqlite',
+    mode: OpenMode.readOnly,
+  );
+  try {
+    return {
+      for (final row in reader.select(
+        'SELECT run_id, record_state FROM stored_runs',
+      ))
+        row['run_id'] as String: row['record_state'] as String,
+    };
+  } finally {
+    reader.close();
   }
 }
 

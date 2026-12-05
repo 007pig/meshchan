@@ -405,6 +405,72 @@ void main() {
     },
   );
 
+  test('Quit observation expires with a held BLE release and later verifies the same shutdown', () async {
+    const deadline = Duration(seconds: 37);
+    final f = await _Fixture.open(deadline: deadline);
+    f.backend
+      ..holdQuery = true
+      ..holdDisconnect = true;
+    await f.model.check();
+    final connection = await f.backend.awaitAttempt(1);
+    await connection.query.future;
+
+    final observationTimers = <_ManualTimer>[];
+    var closeReturned = false;
+    final quit =
+        runZoned(
+          f.runtime.shutdown,
+          zoneSpecification: ZoneSpecification(
+            createTimer: (_, parent, zone, delay, callback) {
+              if (delay != deadline) {
+                return parent.createTimer(zone, delay, callback);
+              }
+              final timer = _ManualTimer(callback);
+              observationTimers.add(timer);
+              return timer;
+            },
+          ),
+        ).then((result) {
+          closeReturned = true;
+          return result;
+        });
+    await connection.canceled.future;
+    await f.state((s) => s.deviceCheck?.cancelApplied == true);
+    expect(closeReturned, isFalse);
+    expect(connection.release, BleRelease.pending);
+    expect(f.runtime.snapshot.owner, OwnerFact.held);
+    expect(f.runtime.snapshot.workerExited, isFalse);
+    expect(f.model.checkAttempt?.gateReleased, isFalse);
+    // Stop's acknowledgment and the Quit observation each have a timer.
+    // Advance the observation independently of the worker's Stop reply.
+    expect(observationTimers, hasLength(2));
+    await Future<void>(observationTimers.last.fire);
+
+    final unknown = await quit;
+    expect(unknown.canExit, isFalse);
+    expect(unknown.resourcesReleased, isFalse);
+    expect(unknown.workerExited, isFalse);
+    expect((await f.runtime.shutdown()), same(unknown));
+    expect(connection.retired, isFalse);
+    expect(connection.writeCount, 1);
+    expect(f.model.canCheck, isFalse);
+    expect(f.model.checkAttempt?.info, isNull);
+
+    connection.proveRelease();
+    await f.state((s) => s.workerExited && s.owner == OwnerFact.released);
+    await f.runtime.changes.drain<void>().timeout(const Duration(seconds: 5));
+    final reconciled = await f.runtime.shutdown();
+    expect(reconciled.canExit, isTrue);
+    expect(reconciled.resourcesReleased, isTrue);
+    expect(reconciled.workerExited, isTrue);
+    expect(unknown.canExit, isFalse);
+    expect(connection.retired, isTrue);
+    expect(connection.writeCount, 1);
+    expect(f.backend.attempts, hasLength(1));
+    expect(f.runtime.pendingCount, 0);
+    expect(f.runtime.openPortCount, 0);
+  });
+
   for (final expire in [false, true]) {
     test(
       'held Prepare can be ${expire ? 'expired' : 'canceled'} and retried with a new request',

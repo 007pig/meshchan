@@ -3,9 +3,13 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import 'ble_recorded_peer.dart';
 import 'device_scenario.dart' show require;
+
+const lifecycleDraftTitle = 'BLE lifecycle fixture';
+const lifecycleDraftBody = 'Committed draft survives the owned process';
 
 Future<Map<DiagnosticOperation, String>> seedRecordedPresets(
   Directory directory,
@@ -45,9 +49,7 @@ Future<void> main(List<String> args) async {
         }),
       );
     case 'reopen':
-      final receipt = jsonDecode(
-        File('${directory.path}/recorded-receipt.json').readAsStringSync(),
-      ) as Map<String, dynamic>;
+      final receipt = _readReceipt(directory);
       require(
         receipt['exited'] == true && receipt['released'] == true,
         'Previous normal Quit',
@@ -142,9 +144,292 @@ Future<void> main(List<String> args) async {
       stdout.writeln(
         jsonEncode({'passed': true, 'runs': expected, 'storageClosed': true}),
       );
+    case 'reopen-lifecycle':
+      await _reopenLifecycle(directory);
+    case 'reopen-quit-order':
+      await _reopenQuitOrder(directory);
+    case 'recover-interruption':
+      await _verifyRecovered(directory, interruptedOwner: true);
+    case 'inspect-save-failure':
+      await _verifyRecovered(directory, interruptedOwner: false);
     default:
       exitCode = 64;
   }
+}
+
+Map<String, dynamic> _readReceipt(Directory directory) => jsonDecode(
+  File('${directory.path}/recorded-receipt.json').readAsStringSync(),
+) as Map<String, dynamic>;
+
+Future<void> _verifyDraft(CoreStorage storage, String id) async {
+  final draft = await storage.drafts.read(LocalId(id));
+  require(
+    draft.id.value == id &&
+        draft.title == lifecycleDraftTitle &&
+        draft.body == lifecycleDraftBody &&
+        draft.revision == 1,
+    'Reopened the exact committed lifecycle draft',
+  );
+}
+
+Map<String, Object?> _runFacts(DiagnosticRun row) => {
+  'operation': row.operation.name,
+  'recordState': row.recordState.name,
+  'logical': row.result?.reason?.name,
+  'coreCleanup': row.cleanup.core.state.name,
+  'hostCleanup': row.cleanup.hostSubscriptions.state.name,
+};
+
+Future<void> _reopenQuitOrder(Directory directory) async {
+  final receipt = _readReceipt(directory);
+  require(
+    receipt['exited'] == true &&
+        receipt['released'] == true &&
+        receipt['ports'] == 0 &&
+        receipt['pending'] == 0,
+    'Normal shutdown and worker exit',
+  );
+  final expected = switch (receipt['scenario']) {
+    'quit-before-disconnect' => LogicalReason.canceled,
+    'disconnect-before-quit' => LogicalReason.sendFailed,
+    _ => throw StateError('Expected a Quit ordering fixture'),
+  };
+  final order = receipt['quitOrder'] as Map<String, dynamic>;
+  final id = LocalId(order['runId'] as String);
+  final storage = await CoreStorage.open(dataDirectory: directory);
+  try {
+    final page = await storage.history.query(size: PageSize(2));
+    require(
+      page.items.single.runId == id && page.nextCursor == null,
+      'Exactly one recorded run after Quit',
+    );
+    final row = await storage.history.read(id);
+    require(
+      row.operation == DiagnosticOperation.ping &&
+          row.recordState == DiagnosticRecordState.settled &&
+          row.result?.reason == expected &&
+          row.cleanup.core.state == CleanupState.succeeded &&
+          row.cleanup.hostSubscriptions.state == CleanupState.notRequired &&
+          row.recoveryReason == null &&
+          (expected == LogicalReason.canceled ||
+              row.result?.failure?.session?.kind == FailureKind.disconnected),
+      'Preserve the exact logical outcome and final cleanup after normal Quit',
+    );
+  } finally {
+    await storage.close();
+  }
+  stdout.writeln(
+    jsonEncode({
+      'runId': id.value,
+      'logical': expected.name,
+      'normalOwnerRelease': true,
+      'storageClosed': true,
+    }),
+  );
+}
+
+Future<void> _reopenLifecycle(Directory directory) async {
+  final receipt = _readReceipt(directory);
+  require(
+    receipt['exited'] == true && receipt['released'] == true,
+    'Application shutdown acknowledged before process exit',
+  );
+  final expected = receipt['lifecycleRuns'] as Map<String, dynamic>;
+  final operations = {
+    for (final entry in expected.entries) entry.key: entry.value['operation'],
+  };
+  final draftId = receipt['draftId'] as String;
+  final storage = await CoreStorage.open(dataDirectory: directory);
+  try {
+    await _verifyDraft(storage, draftId);
+    final page = await storage.history.query(size: PageSize(20));
+    require(
+      page.items.length == 5 && expected.length == 5 && page.nextCursor == null,
+      'Exactly five canceled, failed, and successful recordings',
+    );
+    for (final entry in expected.entries) {
+      final row = await storage.history.read(LocalId(entry.key));
+      final actual = _runFacts(row);
+      final recorded = entry.value as Map<String, dynamic>;
+      require(
+        actual.keys.every((key) => actual[key] == recorded[key]) &&
+            row.recordState == DiagnosticRecordState.settled &&
+            row.logicalEndedAt != null &&
+            row.recoveryReason == null &&
+            row.cleanup.aggregate == CleanupState.succeeded,
+        'Exact logical result and final cleanup survive normal owner release',
+      );
+    }
+    final all = await storage.history.exportSummary(size: PageSize(5));
+    final files = receipt['lifecycleExport'] as Map<String, dynamic>;
+    final filter = HistoryQuery(operation: DiagnosticOperation.ping);
+    final successful = await storage.history.query(
+      filter: filter,
+      size: PageSize(2),
+    );
+    final cursor = successful.nextCursor!;
+    require(
+      cursor.runId.value == files['inputCursorRun'] &&
+          successful.items.every(
+            (r) => r.result?.reason == LogicalReason.completed,
+          ),
+      'The persisted bounded export input cursor follows two successful Pings',
+    );
+    final withoutFilter = await storage.history.query(
+      size: PageSize(1),
+      after: cursor,
+    );
+    require(
+      withoutFilter.items.single.runId.value == files['excludedResponder'],
+      'The query filter excludes the intervening canceled Responder',
+    );
+    final failedId = files['boundedRun'] as String;
+    final bounded = await storage.history.exportSummary(
+      filter: filter,
+      size: PageSize(1),
+      after: cursor,
+    );
+    final continuation = await storage.history.query(
+      filter: filter,
+      size: PageSize(1),
+      after: bounded.nextCursor!,
+    );
+    require(
+      bounded.nextCursor?.runId.value == failedId &&
+          continuation.items.single.runId.value == files['nextRun'],
+      'The filtered page contains only the failed Ping and has one continuation',
+    );
+    for (final (name, projection, runs) in [
+      ('summary.json', all, operations),
+      ('bounded-summary.json', bounded, {failedId: 'ping'}),
+    ]) {
+      final published = jsonDecode(
+        File('${directory.path}/$name').readAsStringSync(),
+      ) as Map<String, dynamic>;
+      checkExport(published, runs, successful: false);
+      require(
+        jsonEncode(published['runs']) ==
+            jsonEncode(jsonDecode(projection.json)['runs']),
+        'Published fault export rows match the reopened product projection',
+      );
+    }
+  } finally {
+    await storage.close();
+  }
+  stdout.writeln(
+    jsonEncode({
+      'draftId': draftId,
+      'runs': expected,
+      'normalOwnerRelease': true,
+      'storageClosed': true,
+    }),
+  );
+}
+
+Future<void> _verifyRecovered(
+  Directory directory, {
+  required bool interruptedOwner,
+}) async {
+  final receipt = _readReceipt(directory);
+  final failure = receipt['logicalSaveFailure'] as Map<String, dynamic>?;
+  final stored = interruptedOwner
+      ? receipt['interruptedRun'] as Map<String, dynamic>
+      : failure!['stored'] as Map<String, dynamic>;
+  final id = interruptedOwner
+      ? stored['runId'] as String
+      : failure!['runId'] as String;
+  if (interruptedOwner) {
+    require(
+      receipt['workerExited'] == true &&
+          receipt['storageReleaseReported'] == false &&
+          receipt['nativeReleasedAtShutdown'] == false &&
+          receipt['canExit'] == false &&
+          receipt['fixtureNativeRetired'] == true,
+      'Worker loss and missing owner release refused clean Quit',
+    );
+  } else {
+    require(
+      receipt['exited'] == true &&
+          receipt['released'] == true &&
+          failure!['observedLogical'] == 'completed' &&
+          failure['finalCleanupSaved'] == true &&
+          failure['peerPings'] == 1,
+      'Normal shutdown after one observed Ping whose logical save failed',
+    );
+  }
+  final wasPrepared = stored['recordState'] == 'prepared';
+  final reason = wasPrepared
+      ? RecoveryReason.interrupted
+      : RecoveryReason.cleanupUnconfirmed;
+  final database = sqlite3.open(
+    '${directory.path}/meshchan.sqlite',
+    mode: OpenMode.readOnly,
+  );
+  try {
+    final persisted = database
+        .select(
+          'SELECT run_id, operation, record_state, result_json, cleanup_json, recovery_reason FROM stored_runs',
+        )
+        .single;
+    final cleanup = jsonDecode(persisted['cleanup_json'] as String);
+    final logical = persisted['result_json'] as String?;
+    require(
+      persisted['run_id'] == id &&
+          persisted['operation'] == 'ping' &&
+          persisted['record_state'] == (wasPrepared ? 'prepared' : 'settled') &&
+          (wasPrepared
+              ? logical == null
+              : jsonDecode(logical!)['reason'] == 'canceled') &&
+          persisted['recovery_reason'] == null &&
+          cleanup['core']['state'] ==
+              (interruptedOwner
+                  ? (wasPrepared ? 'unconfirmed' : 'pending')
+                  : 'succeeded') &&
+          cleanup['hostSubscriptions']['state'] == 'not_required',
+      'Raw durable recording phase, logical result, and scopes before recovery',
+    );
+  } finally {
+    database.close();
+  }
+  final storage = await CoreStorage.open(dataDirectory: directory);
+  late final DiagnosticRun row;
+  try {
+    if (interruptedOwner) {
+      await _verifyDraft(storage, receipt['draftId'] as String);
+    }
+    final page = await storage.history.query(size: PageSize(20));
+    require(
+      page.items.single.runId.value == id && page.nextCursor == null,
+      'Exactly one owned recording',
+    );
+    row = await storage.history.read(LocalId(id));
+    require(
+      row.operation == DiagnosticOperation.ping &&
+          row.recordState == DiagnosticRecordState.recoveredArchived &&
+          row.recoveryReason == reason &&
+          row.recoveredAt != null &&
+          row.result?.reason == (wasPrepared ? null : LogicalReason.canceled) &&
+          (row.logicalEndedAt == null) == wasPrepared &&
+          row.cleanup.core.state ==
+              (interruptedOwner
+                  ? CleanupState.unconfirmedAfterExit
+                  : CleanupState.succeeded) &&
+          row.cleanup.hostSubscriptions.state == CleanupState.notRequired,
+      'Recovery preserves committed logical and cleanup facts for the same run',
+    );
+  } finally {
+    await storage.close();
+  }
+  stdout.writeln(
+    jsonEncode({
+      'runId': id,
+      'before': stored,
+      'after': _runFacts(row),
+      'recoveryReason': reason.name,
+      'normalOwnerRelease': !interruptedOwner,
+      'storageClosed': true,
+    }),
+  );
 }
 
 void checkSuccessfulRun(DiagnosticRun run) {
@@ -205,7 +490,11 @@ void checkSuccessfulResult(LogicalSummary summary) {
   }
 }
 
-void checkExport(Map<String, dynamic> root, Map<String, dynamic> expectedRuns) {
+void checkExport(
+  Map<String, dynamic> root,
+  Map<String, dynamic> expectedRuns, {
+  bool successful = true,
+}) {
   void keys(Map<String, dynamic> value, String fields) {
     final expected = fields.split(' ').toSet();
     require(
@@ -213,6 +502,11 @@ void checkExport(Map<String, dynamic> root, Map<String, dynamic> expectedRuns) {
       'Export object matches v1 field whitelist',
     );
   }
+
+  void session(Map<String, dynamic> value) => keys(
+    value,
+    'kind stage commandOpcode expectedResponseOpcode deviceErrorCode deviceErrorName',
+  );
 
   keys(root, 'diagnosticSummaryFormatVersion exportedAt runs');
   require(
@@ -268,19 +562,39 @@ void checkExport(Map<String, dynamic> root, Map<String, dynamic> expectedRuns) {
         ? 'send reception processedEntries matchingPongObserved exactContentValidated roundTripSucceeded firstMatchingPongElapsedUs applicationRttUs matchingPongDuplicates'
         : 'lastSend reception processedEntries listenStopReason responseAttempts localResponsesConfirmed duplicates conflicts cacheCapacityRejections returnCapacityRejections';
     keys(result, 'operation reason stage failure $resultFields');
-    final sent = result[isPing ? 'send' : 'lastSend'] as Map<String, dynamic>;
-    keys(
-      sent,
-      'attempted pendingAtTermination deviceAcceptanceConfirmed dispatched localWriteCompleted localOkObserved commandFailure',
-    );
-    keys(
-      result['reception'] as Map<String, dynamic>,
-      'reason publishedEntries dispatchedReads completedReads',
-    );
-    require(
-      result['failure'] == null && sent['commandFailure'] == null,
-      'Successful export has no unobserved failure facts',
-    );
+    final sent = result[isPing ? 'send' : 'lastSend'] as Map<String, dynamic>?;
+    if (sent != null) {
+      keys(
+        sent,
+        'attempted pendingAtTermination deviceAcceptanceConfirmed dispatched localWriteCompleted localOkObserved commandFailure',
+      );
+      if (sent['commandFailure'] case final Map<String, dynamic> failure) {
+        keys(
+          failure,
+          'commandOpcode dispatched localWriteCompleted matchingResponseObserved sessionFailure',
+        );
+        session(failure['sessionFailure'] as Map<String, dynamic>);
+      }
+    }
+    final reception = result['reception'] as Map<String, dynamic>?;
+    if (reception != null) {
+      keys(reception, 'reason publishedEntries dispatchedReads completedReads');
+    }
+    if (result['failure'] case final Map<String, dynamic> failure) {
+      keys(failure, 'domain kind stage hostCleanupStage session');
+      if (failure['session'] case final Map<String, dynamic> value) {
+        session(value);
+      }
+    }
+    if (successful) {
+      require(
+        result['failure'] == null &&
+            reception != null &&
+            sent != null &&
+            sent['commandFailure'] == null,
+        'Successful export has no unobserved failure facts',
+      );
+    }
   }
 }
 

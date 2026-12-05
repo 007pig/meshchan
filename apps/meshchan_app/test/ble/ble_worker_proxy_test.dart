@@ -198,6 +198,198 @@ void main() {
     },
   );
 
+  test(
+    'retired attempt data and release cannot settle the next attempt',
+    () async {
+      final fixture = _Fixture();
+      final first = await fixture.proxy();
+      first.frames.listen((_) {});
+      final oldOpen = await fixture.open(first);
+      final firstClosing = first.close();
+      final oldClose = await fixture.nextControl<BleBridgeClose>();
+      fixture.replyRelease(oldClose, BleBridgeReleaseFact.released);
+      await firstClosing;
+
+      final second = await fixture.proxy();
+      final frames = <Uint8List>[];
+      final faults = <Object>[];
+      second.frames.listen(frames.add, onError: faults.add);
+      final open = await fixture.open(second);
+      expect(open.attempt, oldOpen.attempt + 1);
+      final sending = second.sendFrameBefore(
+        Uint8List.fromList([7]),
+        deadline: fixture.deadline(CompanionDeadlineKind.request),
+        commandId: 1,
+      );
+      final write = await fixture.nextOrdered<BleBridgeWrite>();
+
+      // Challenge every data variant at the current port. The old attempt ID
+      // must lose even with the current runtime, generation, and next sequence.
+      for (final message in [
+        BleBridgeReady(
+          runtime: open.runtime,
+          attempt: oldOpen.attempt,
+          sequence: 2,
+          nativeGeneration: _native,
+          request: open.request,
+          sendLimit: 176,
+        ),
+        BleBridgeFrame(
+          runtime: open.runtime,
+          attempt: oldOpen.attempt,
+          sequence: 2,
+          nativeGeneration: _native,
+          frame: 1,
+          bytes: Uint8List.fromList([88]),
+        ),
+        BleBridgeWriteResult(
+          runtime: open.runtime,
+          attempt: oldOpen.attempt,
+          sequence: 2,
+          nativeGeneration: _native,
+          write: write.write,
+        ),
+        BleBridgeTerminal(
+          runtime: open.runtime,
+          attempt: oldOpen.attempt,
+          sequence: 2,
+          nativeGeneration: _native,
+          failure: BleBridgeFailure.disconnected,
+        ),
+      ]) {
+        open.replies.send(message);
+      }
+      for (final index in [1, 2]) {
+        open.replies.send(
+          BleBridgeFrame(
+            runtime: open.runtime,
+            attempt: open.attempt,
+            sequence: index + 1,
+            nativeGeneration: _native,
+            frame: index,
+            bytes: Uint8List.fromList([22]),
+          ),
+        );
+        expect(
+          (await fixture.nextOrdered<BleBridgeFrameConsumed>()).frame,
+          index,
+        );
+      }
+      expect(frames, [
+        [22],
+        [22],
+      ]);
+      expect(faults, isEmpty);
+      expect(fixture.settlements, isEmpty);
+      open.replies.send(fixture.writeResult(open, write, sequence: 4));
+      await sending;
+      expect(fixture.settlements, isEmpty);
+
+      final closing = second.close();
+      var closed = false;
+      unawaited(closing.then((_) => closed = true));
+      final close = await fixture.nextControl<BleBridgeClose>();
+      expect(close.write, write.write);
+      close.reply.send(
+        BleBridgeRelease(
+          runtime: open.runtime,
+          attempt: oldClose.attempt,
+          request: close.request,
+          nativeGeneration: _native,
+          release: BleBridgeReleaseFact.released,
+          submission: BleWriteSubmission.notSubmitted,
+          write: close.write,
+        ),
+      );
+      fixture.replyRelease(close, BleBridgeReleaseFact.unknown);
+      expect(await second.releaseObservation, BleBridgeReleaseFact.unknown);
+      expect(closed, isFalse);
+      expect(fixture.bridge.activeAttempt, open.attempt);
+      expect(fixture.settlements, isEmpty);
+      fixture.replyRelease(
+        close,
+        BleBridgeReleaseFact.released,
+        submission: BleWriteSubmission.submitted,
+      );
+      await closing;
+      expect(fixture.settlements, [
+        (write.write, BlePathWriteDisposition.uncertain),
+      ]);
+      expect(fixture.bridge.activeAttempt, isNull);
+    },
+  );
+
+  for (final (label, sequence, frame) in [
+    ('duplicate data sequence', 2, 2),
+    ('skipped frame number', 3, 3),
+  ]) {
+    test('$label closes before a second frame or credit', () async {
+      final fixture = _Fixture();
+      final proxy = await fixture.proxy();
+      final frames = <Uint8List>[];
+      final terminal = Completer<Object>();
+      proxy.frames.listen(frames.add, onError: terminal.complete);
+      final open = await fixture.open(proxy);
+      BleBridgeFrame data(int sequence, int frame) => BleBridgeFrame(
+        runtime: open.runtime,
+        attempt: open.attempt,
+        nativeGeneration: _native,
+        sequence: sequence,
+        frame: frame,
+        bytes: Uint8List.fromList([22]),
+      );
+      open.replies.send(data(2, 1));
+      expect((await fixture.nextOrdered<BleBridgeFrameConsumed>()).frame, 1);
+      open.replies.send(data(sequence, frame));
+      expect(await terminal.future, _bridgeProtocolFault);
+      final close = await fixture.nextControl<BleBridgeClose>();
+      expect(frames, [
+        [22],
+      ]);
+      fixture.ordered.sendPort.send('barrier');
+      expect(await fixture.nextOrdered<String>(), 'barrier');
+      fixture.replyRelease(close, BleBridgeReleaseFact.released);
+      await proxy.close();
+    });
+  }
+
+  test('wrong WriteResult ID cannot finish the current write', () async {
+    final fixture = _Fixture();
+    final proxy = await fixture.proxy();
+    final terminal = Completer<Object>();
+    proxy.frames.listen((_) {}, onError: terminal.complete);
+    final open = await fixture.open(proxy);
+    final failure = expectLater(
+      proxy.sendFrame(Uint8List(1)),
+      throwsA(_bridgeProtocolFault),
+    );
+    final write = await fixture.nextOrdered<BleBridgeWrite>();
+    open.replies.send(
+      BleBridgeWriteResult(
+        runtime: write.runtime,
+        attempt: write.attempt,
+        nativeGeneration: _native,
+        sequence: 2,
+        write: write.write + 1,
+      ),
+    );
+    await failure;
+    expect(await terminal.future, _bridgeProtocolFault);
+    final close = await fixture.nextControl<BleBridgeClose>();
+    expect(close.attempt, open.attempt);
+    expect(close.write, write.write);
+    expect(fixture.settlements, isEmpty);
+    fixture.replyRelease(
+      close,
+      BleBridgeReleaseFact.released,
+      submission: BleWriteSubmission.submitted,
+    );
+    await proxy.close();
+    expect(fixture.settlements, [
+      (write.write, BlePathWriteDisposition.uncertain),
+    ]);
+  });
+
   test('worker refuses Ready delivered at the exact absolute cutoff', () async {
     final fixture = _Fixture();
     final proxy = await fixture.proxy();
@@ -599,6 +791,11 @@ void main() {
 
 const _runtime = 8;
 const _native = 43;
+final _bridgeProtocolFault = isA<BleBridgeTransportException>().having(
+  (error) => error.failure,
+  'failure',
+  BleBridgeFailure.protocol,
+);
 
 final class _Fixture {
   _Fixture() {

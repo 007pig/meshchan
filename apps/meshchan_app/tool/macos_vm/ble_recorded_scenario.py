@@ -3,8 +3,10 @@
 import argparse
 import json
 import re
+import shlex
 import shutil
 import subprocess
+import time
 
 from host import MODES, Product
 from scenario import Scenario
@@ -131,14 +133,7 @@ class RecordedBleScenario(Scenario):
 
     def record(self, operation):
         if operation == 'ping':
-            self.select_preset('BLE fixture Ping')
-            before = self.state('ping-content-mode')
-            label = 'notProvided'
-            if any('text' in (row['description'], row['title']) for row in before):
-                label = 'text'
-            self.act('click', label)
-            self.act('click', 'Hex')
-            self.field(0, '00f9e3a8b7c1fe')
+            self.prepare_ping()
             want = 'Round trip succeeded: true'
         else:
             self.act('click', 'ping')
@@ -171,6 +166,132 @@ class RecordedBleScenario(Scenario):
         self.capture(operation + '-history')
         if operation == 'ping':
             self.act('click', 'Run')
+
+    def prepare_ping(self):
+        self.select_preset('BLE fixture Ping')
+        before = self.state('ping-content-mode')
+        label = 'notProvided'
+        if any('text' in (row['description'], row['title']) for row in before):
+            label = 'text'
+        self.act('click', label)
+        self.act('click', 'Hex')
+        self.field(0, '00f9e3a8b7c1fe')
+
+    def reports(self):
+        path = shlex.quote(self.root + '/app.stdout')
+        result = self.product.vm.remote(
+            f'/bin/cat {path}', capture_output=True, text=True, timeout=10,
+        )
+        return [json.loads(line) for line in result.stdout.splitlines()
+                if line.startswith('{') and line.endswith('}')]
+
+    def wait_report(self, event, **expected):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            for fact in self.reports():
+                if fact.get('event') == event and all(fact.get(k) == v for k, v in expected.items()):
+                    return fact
+        raise ValueError(f'No fixture receipt for {event} {expected}')
+
+    def lifecycle(self):
+        self.select_peer()
+        self.prepare_ping()
+        self.act('pointer', 'Start and record')
+        self.wait_report('subscriptionHeld', connection=1, registeredRuns=1, writes=0)
+        self.find('active-cancel-control', 'Cancel')
+        self.capture('active-cancel-control')
+        self.act('pointer', 'Cancel')
+        first = self.wait_report('recordingSettled', logical='canceled')
+        self.find('active-cancel-settled', 'Observation ended; review independent outcomes.')
+        self.find('active-cancel-final-save', 'Cleanup final cleanup: true', scroll=-6)
+        self.capture('active-cancel-final-save')
+
+        self.find('second-start', 'Start and record', scroll=16)
+        self.act('pointer', 'Start and record')
+        self.wait_report('subscriptionHeld', connection=2, registeredRuns=2, writes=0)
+        self.act('nav', 'Drafts')
+        self.act('click', 'New')
+        draft = ('BLE lifecycle fixture', 'Saved while the BLE release was held')
+        for index, value in enumerate(draft):
+            self.act('field', str(index))
+            self.act('key', 'a', 'command')
+            self.act('paste-owned', value)
+            if self.focus(f'lifecycle-draft-{index}')['value'] != value:
+                raise ValueError('Owned draft input did not reach the focused field')
+        self.act('key', 'q', 'command')
+        self.find('active-quit-choice', 'Leave this draft?')
+        self.capture('active-quit-choice')
+        self.act('click', 'Continue editing')
+        resumed = self.wait_report('admissionResumed', cancelRequested=False, logical=None, gate='occupied')
+        self.expect('active-quit-veto', 'Storage ready')
+        if self.focus('active-quit-veto')['value'] != draft[1]:
+            raise ValueError('Continue editing did not retain the dirty draft')
+        self.capture('active-quit-veto')
+        if resumed['attempt'] == first['attempt'] or not resumed['runId']:
+            raise ValueError('Continue editing did not preserve the second recorded attempt')
+        if any(fact.get('connection') == 2 and fact.get('event') in ('releaseHeld', 'nativeRelease')
+               for fact in self.reports()):
+            raise ValueError('Continue editing initiated BLE teardown')
+
+        self.act('key', 'q', 'command')
+        self.find('active-save-choice', 'Leave this draft?')
+        self.capture('active-save-choice')
+        self.act('click', 'Save')
+        self.wait_report('shutdownCancelApplied', attempt=resumed['attempt'], runId=resumed['runId'],
+                         owner='held', workerExited=False)
+        self.wait_report('releaseHeld', connection=2)
+        self.capture('active-release-held')
+        if (self.out / 'fixture').exists():
+            raise ValueError('Live collection copied an owned database')
+        if any('resourcesReleased' in fact and 'runtime' in fact for fact in self.reports()):
+            raise ValueError('Shutdown was reported before the second native release')
+        self.release_after_saved_draft(draft)
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                self.product.settled(self.mode)
+                break
+            except (ValueError, subprocess.SubprocessError):
+                continue
+        else:
+            raise ValueError('App did not exit after the confirmed BLE release')
+        second = self.wait_report('recordingSettled', attempt=resumed['attempt'], runId=resumed['runId'],
+                                  logical='canceled')
+        all_facts = self.reports()
+        releases = [fact for fact in all_facts if fact.get('event') == 'nativeRelease']
+        if releases != [{'event': 'nativeRelease', 'connection': i, 'writes': 0} for i in (1, 2)]:
+            raise ValueError('Each connection must release once with zero writes')
+        for run in (first, second):
+            if (not run['runId'] or run['finalCleanup'] is not True or run['resourcesReleased'] is not True
+                    or any(run[key] != 'committed' for key in ('registrationSave', 'logicalSave', 'cleanupSave'))):
+                raise ValueError(f'Incomplete recording lifecycle receipt: {run}')
+        shutdown = self.product.state['products'][self.mode]['shutdown']
+        if shutdown['fixture'] != 'meshchan.ble.lifecycle.gui.2c8' or shutdown['releasedConnections'] != 2:
+            raise ValueError('Unexpected fixture release receipt')
+        (self.out / 'fixture' / 'lifecycle-receipt.json').write_text(json.dumps({
+            'workerExited': shutdown['workerExited'],
+            'resourcesReleased': shutdown['resourcesReleased'],
+            'appExited': True,
+            'runs': [first['runId'], second['runId']],
+        }, indent=2) + '\n')
+
+    def release_after_saved_draft(self, draft):
+        product = self.product.state['products'][self.mode]
+        executable = self.root + '/Meshchan.app/Contents/MacOS/Meshchan'
+        fixture = self.root + '/fixture'
+        argv = shlex.quote(executable + ' --data-dir=' + fixture)
+        database = shlex.quote(fixture + '/meshchan.sqlite')
+        marker = shlex.quote(fixture + '/release-connection-2')
+        expected = shlex.quote('|'.join(draft) + '|1')
+        query = shlex.quote('SELECT title, body, revision FROM stored_drafts;')
+        output = self.product.job(f'''test "$(/bin/ps -ww -p {int(product['pid'])} -o command=)" = {argv}
+saved=$(/usr/bin/sqlite3 -readonly {database} {query})
+test "$saved" = {expected}
+test ! -e {marker}
+printf '%s\n' "$saved"
+touch {marker}''')
+        (self.out / 'draft-committed-before-release.txt').write_text(output)
 
     def export(self):
         name = 'ble-recorded-summaries.json'
@@ -225,7 +346,7 @@ def main():
     parser.add_argument('--evidence', required=True)
     parser.add_argument('mode', choices=MODES)
     parser.add_argument('stage', choices=[
-        'passive', 'select', 'ime-preedit', 'ime-commit', 'ping', 'respond', 'export', 'quit',
+        'passive', 'select', 'ime-preedit', 'ime-commit', 'ping', 'respond', 'export', 'quit', 'lifecycle',
     ])
     parser.add_argument('--visual-confirmed', action='store_true')
     args = parser.parse_args()
@@ -247,6 +368,8 @@ def main():
             scenario.export()
         case 'quit':
             scenario.quit_fixture()
+        case 'lifecycle':
+            scenario.lifecycle()
 
 
 if __name__ == '__main__':

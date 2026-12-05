@@ -47,8 +47,17 @@ def main():
             'workerExitObserved': True,
             'nativeRetired': True,
             'storageReleaseReported': False,
+            'canExit': False,
+            'writes': 1,
         },
-        'root-retired': {'rootRetired': True, 'exited': True, 'released': True},
+        'root-retired': {
+            'rootRetired': True,
+            'exited': True,
+            'released': True,
+            'canExit': True,
+            'checkSettled': True,
+            'writes': 1,
+        },
     }
     for mode, expected in variants.items():
         fixture = tempfile.mkdtemp(prefix=f'{mode}-', dir=evidence)

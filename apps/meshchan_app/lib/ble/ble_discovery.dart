@@ -353,6 +353,7 @@ final class BleDiscoveryBinding {
     BleTarget target, {
     required int path,
     required Duration cutoff,
+    required Duration evidenceCutoff,
     required int Function() outstandingWorkerFrames,
   }) {
     final selection = resolve(target);
@@ -368,6 +369,7 @@ final class BleDiscoveryBinding {
       null,
       false,
       workerSelection: selection,
+      evidenceCutoff: evidenceCutoff,
       outstandingWorkerFrames: outstandingWorkerFrames,
     );
   }

@@ -46,16 +46,25 @@ private final class TestMessenger: NSObject, FlutterBinaryMessenger {
     }
 
     func call(_ method: String, _ suppliedFields: [String: Any] = [:]) -> Reply {
+        queue(method, suppliedFields)()
+    }
+
+    func queue(_ method: String, _ suppliedFields: [String: Any],
+               receive: @escaping (@escaping () -> Void) -> Void = { $0() }) -> () -> Reply {
         var fields = ["version": 1] as [String: Any]
         fields.merge(suppliedFields) { _, override in override }
         let message = codec.encode(FlutterMethodCall(methodName: method, arguments: fields))
-        let reply = Reply()
-        handler!(message) { [self] data in
-            reply.count += 1
-            reply.value = data.map(codec.decodeEnvelope) ?? nil
-            timeline.append("reply." + method)
+        return { [self] in
+            let reply = Reply()
+            handler!(message) { [self] data in
+                receive { [self] in
+                    reply.count += 1
+                    reply.value = data.map(codec.decodeEnvelope) ?? nil
+                    timeline.append("reply." + method)
+                }
+            }
+            return reply
         }
-        return reply
     }
 
     func events(of type: String) -> [[String: Any]] {
@@ -79,11 +88,15 @@ private final class TestRadio: MeshchanBleRadio {
     var scanServices: [String] = []
     var callbacksDisabled = false
     var source: MeshchanBleSource?
+    var armCalls = 0
     var connectCalls = 0
     var cancelCalls = 0
+    var discoverServicesCalls = 0
     var pendingServices: [Int64] = []
+    var onDiscoverCharacteristics: (() -> Void)?
     var notifying = false
     var notifyCalls = 0
+    var maximumCalls = 0
     var acceptWrite = true
     var submitted: [Data] = []
 
@@ -115,15 +128,25 @@ private final class TestRadio: MeshchanBleRadio {
     func settleScanObserver() { observerSettlements += 1 }
     func discardPeers() { peerDiscards += 1 }
     func disableCallbacks() { callbacksDisabled = true }
-    func arm(_ source: MeshchanBleSource) -> Bool { self.source = source; return true }
+    func arm(_ source: MeshchanBleSource) -> Bool {
+        armCalls += 1
+        self.source = source
+        return true
+    }
     func connect(_ source: MeshchanBleSource) { connectCalls += 1 }
     func cancel(_ source: MeshchanBleSource) { cancelCalls += 1 }
     func clear(_ source: MeshchanBleSource) { self.source = nil; notifying = false }
-    func discoverServices(_ source: MeshchanBleSource) {}
-    func discoverCharacteristics(_ source: MeshchanBleSource, service: Int64) { pendingServices.append(service) }
+    func discoverServices(_ source: MeshchanBleSource) { discoverServicesCalls += 1 }
+    func discoverCharacteristics(_ source: MeshchanBleSource, service: Int64) {
+        pendingServices.append(service)
+        onDiscoverCharacteristics?()
+    }
     func isNotifying(_ source: MeshchanBleGattSource) -> Bool? { notifying }
     func notify(_ source: MeshchanBleGattSource, enabled: Bool) { notifyCalls += 1 }
-    func maximum(_ source: MeshchanBleSource, withResponse: Bool) -> Int? { withResponse ? 190 : 20 }
+    func maximum(_ source: MeshchanBleSource, withResponse: Bool) -> Int? {
+        maximumCalls += 1
+        return withResponse ? 190 : 20
+    }
 
     func write(_ source: MeshchanBleGattSource, value: Data) -> Bool {
         guard acceptWrite else { return false }
@@ -145,13 +168,17 @@ private final class TestRadio: MeshchanBleRadio {
         owner?.terminal(self, source: source, reason: reason, error: error)
     }
 
-    func discovering(_ source: MeshchanBleSource) {
-        owner?.servicesDiscovered(self, source: source, result: .success([
-            MeshchanBleGattService(instance: 5, uuid: "180F")
-        ]))
-        owner?.characteristicsDiscovered(self, source: source, service: 5, result: .success([
-            MeshchanBleGattCharacteristic(instance: 6, uuid: "2A19", properties: 0x18, notifying: false)
-        ]))
+    func serviceDiscovery(_ source: MeshchanBleSource, _ result: Result<[MeshchanBleGattService], MeshchanBleFailure>
+                          = .success([MeshchanBleGattService(instance: 5, uuid: "180F")])) {
+        owner?.servicesDiscovered(self, source: source, result: result)
+    }
+
+    func characteristicDiscovery(_ source: MeshchanBleSource, service: Int64 = 5,
+                                 result: Result<[MeshchanBleGattCharacteristic], MeshchanBleFailure> = .success([
+                                     MeshchanBleGattCharacteristic(instance: 6, uuid: "2A19", properties: 0x18,
+                                                                   notifying: false)
+                                 ])) {
+        owner?.characteristicsDiscovered(self, source: source, service: service, result: result)
     }
 
     func notifyChanged(_ source: MeshchanBleGattSource, _ actual: Bool, _ error: MeshchanBleFailure? = nil) {
@@ -172,10 +199,31 @@ private final class TestRadio: MeshchanBleRadio {
     }
 }
 
+private struct DispatchReceipt: Equatable {
+    let token: Int64
+    let address: Int
+
+    init(_ reply: Reply, generation: Int64) {
+        guard reply.count == 1, let fields = reply.value as? [String: Any],
+              fields["version"] as? Int64 == 1, fields["generation"] as? Int64 == generation,
+              let token = fields["dispatchToken"] as? Int64, token > 0,
+              let address = fields["fenceDispatchAddress"] as? Int, address > 0 else {
+            fatalError("Missing versioned dispatch fence receipt")
+        }
+        self.token = token
+        self.address = address
+    }
+
+    func stop() {
+        unsafeBitCast(address, to: (@convention(c) (Int64) -> Void).self)(token)
+    }
+}
+
 private final class Fixture {
     let messenger = TestMessenger()
     private(set) var radios: [TestRadio] = []
-    private lazy var channel = MeshchanBleChannel(messenger) { [weak self] owner in
+    var nowMicros = Int64(1) << 40
+    private lazy var channel = MeshchanBleChannel(messenger, nowMicros: { [unowned self] in nowMicros }) { [weak self] owner in
         let radio = TestRadio(owner: owner)
         self!.radios.append(radio)
         return radio
@@ -197,19 +245,41 @@ private final class Fixture {
     }
 
     func prepare(_ generation: Int64) -> MeshchanBleSource {
-        let reply = messenger.call("createConnection",
-                                   ["generation": generation, "scanGeneration": scanGeneration, "peripheral": peer])
-        require(reply.count == 1 && reply.error == nil && reply.value == nil, "Connection was not prepared")
-        return MeshchanBleSource(generation: generation, peripheral: peer)
+        prepareWithStop(generation).source
+    }
+
+    func prepareWithStop(_ generation: Int64) -> (source: MeshchanBleSource, stop: () -> Void) {
+        let reservation = reserve(generation)
+        let prepared = DispatchReceipt(create(generation, token: reservation.token), generation: generation)
+        require(prepared == reservation, "The prepared connection changed its dispatch fence")
+        return (MeshchanBleSource(generation: generation, peripheral: peer), reservation.stop)
+    }
+
+    func reserve(_ generation: Int64) -> DispatchReceipt {
+        DispatchReceipt(messenger.call("reserveDispatchFence", ["generation": generation]), generation: generation)
+    }
+
+    func create(_ generation: Int64, _ fields: [String: Any] = [:], token: Int64? = nil) -> Reply {
+        messenger.call("createConnection", createArguments(generation, token: token ?? reserve(generation).token, fields))
+    }
+
+    func createArguments(_ generation: Int64, token: Int64, _ fields: [String: Any] = [:]) -> [String: Any] {
+        [
+            "generation": generation, "scanGeneration": scanGeneration, "peripheral": peer, "dispatchToken": token,
+        ].merging(fields) { _, override in override }
     }
 
     func open(_ generation: Int64) -> MeshchanBleSource {
         let source = prepare(generation)
+        connect(source)
+        return source
+    }
+
+    func connect(_ source: MeshchanBleSource) {
         let reply = forSource("connect", source)
         require(reply.count == 0, "Connect returned before actual success")
         radio.connected(source)
         require(reply.count == 1 && reply.error == nil, "Connect did not report actual success")
-        return source
     }
 
     func forSource(_ method: String, _ source: MeshchanBleSource,
@@ -220,9 +290,13 @@ private final class Fixture {
     }
 
     func gatt(_ source: MeshchanBleSource) -> MeshchanBleGattSource {
-        let discovery = forSource("discover", source)
-        radio.discovering(source)
-        let services = discovery.value as? [[String: Any]]
+        let servicesReply = forSource("discoverServices", source)
+        radio.serviceDiscovery(source)
+        require(servicesReply.count == 1 && servicesReply.error == nil && servicesReply.value == nil,
+                "Service discovery did not return a null result")
+        let characteristicsReply = forSource("discoverCharacteristics", source)
+        radio.characteristicDiscovery(source)
+        let services = characteristicsReply.value as? [[String: Any]]
         let characteristics = services?.first?["characteristics"] as? [[String: Any]]
         require(characteristics?.first?["properties"] as? Int64 == 0x18, "Discovered properties did not round-trip")
         return MeshchanBleGattSource(connection: source, service: 5, characteristic: 6)
@@ -393,17 +467,17 @@ private func boundedCandidates() {
     require(first.peerReads == 66 && first.peerDiscards == 0,
             "Normal stop admitted another discovery or discarded valid peers")
 
-    let accepted = messenger.call("createConnection",
-                                  ["generation": 1, "scanGeneration": generation, "peripheral": 64])
-    require(accepted.error == nil && accepted.value == nil, "Normal stop lost the candidate mapping")
+    let accepted = fixture.create(1, ["peripheral": 64])
+    require(accepted.error == nil && (accepted.value as? [String: Any])?["dispatchToken"] is Int64,
+            "Normal stop lost the candidate mapping")
     require(messenger.call("cancel", ["generation": 1]).value as? String == "released", "Unopened attempt leaked")
     _ = messenger.call("retire", ["generation": 1])
-    let extra = messenger.call("createConnection", ["generation": 2, "scanGeneration": generation, "peripheral": 65])
+    let extra = fixture.create(2, ["peripheral": 65])
     require((extra.value as? [String: Any])?["rejected"] as? String == "invalidHandle",
             "An overflow observation entered the native candidate set")
     first.adapter(.poweredOff, .allowedAlways)
     first.adapter(.poweredOn, .allowedAlways)
-    let invalid = messenger.call("createConnection", ["generation": 2, "scanGeneration": generation, "peripheral": 64])
+    let invalid = fixture.create(3, ["peripheral": 64])
     require(first.peerDiscards == 1 && (invalid.value as? [String: Any])?["rejected"] as? String == "invalidHandle",
             "Adapter loss or recovery retained stale native peers")
 
@@ -456,9 +530,7 @@ private func scanGenerationFence() {
     let newerFence = stop(generation + 3).value as? [String: Any]
     require(newerFence?["observerSettled"] as? Bool == true,
             "The idle fence did not settle the newer missing start")
-    let obsolete = messenger.call("createConnection", [
-        "generation": Int64(1), "scanGeneration": generation + 2, "peripheral": fixture.peer,
-    ])
+    let obsolete = fixture.create(1, ["scanGeneration": generation + 2])
     require((obsolete.value as? [String: Any])?["rejected"] as? String == "invalidHandle"
             && prior.source == nil, "The newer fence allowed arming a peer from the old scan")
     require(prior.peerDiscards == 1, "The newer fence retained the prior radio's peer mapping")
@@ -520,9 +592,7 @@ private func connectionRaces() {
             "Cancel guessed that an undelivered create could not arrive")
     require(fenced.forSource("retire", absent).value as? String == "released",
             "Retire did not fence an absent create generation")
-    let lateCreate = fenced.forSource("createConnection", absent, [
-        "scanGeneration": fenced.scanGeneration, "peripheral": absent.peripheral,
-    ]).value as? [String: Any]
+    let lateCreate = fenced.create(absent.generation, token: 1).value as? [String: Any]
     require(lateCreate?["version"] as? Int64 == 1 && lateCreate?["generation"] as? Int64 == absent.generation
             && lateCreate?["rejected"] as? String == "invalidHandle" && fenced.radio.source == nil,
             "A fenced create could still arm a peripheral or lacked scoped rejection proof")
@@ -532,6 +602,101 @@ private func connectionRaces() {
     require(fenced.forSource("cancel", prepared).value as? String == "released"
             && fenced.forSource("retire", prepared).value as? String == "released",
             "An armed attempt could not be canceled and retired independently")
+}
+
+private func serviceCallbackBetweenRootStopAndCancel() {
+    let fixture = Fixture()
+    fixture.scan()
+    let (source, stop) = fixture.prepareWithStop(109)
+    fixture.connect(source)
+    let discovery = fixture.forSource("discoverServices", source)
+    require(discovery.count == 0, "Service discovery did not wait for the radio")
+    let queuedCharacteristics = { fixture.forSource("discoverCharacteristics", source) }
+
+    DispatchQueue.global().sync(execute: stop)
+    fixture.radio.serviceDiscovery(source)
+    require(discovery.count == 1 && discovery.value == nil && fixture.radio.pendingServices.isEmpty,
+            "The in-flight service callback did not settle independently of characteristic discovery")
+    let rejected = queuedCharacteristics()
+    require(rejected.count == 1 && rejected.error?.code == "dispatchFenced" && fixture.radio.pendingServices.isEmpty,
+            "Queued characteristic discovery crossed the root Stop fence")
+    require(fixture.radio.cancelCalls == 0 && fixture.messenger.events(of: "terminal").isEmpty,
+            "The Stop fence started teardown before Close")
+
+    require(fixture.forSource("cancel", source).value as? String == "pending" && fixture.radio.cancelCalls == 1,
+            "Cancel did not preserve ownership until the terminal callback")
+    fixture.radio.terminate(source)
+    let terminal = fixture.messenger.events(of: "terminal").last
+    require(terminal?["localRequested"] as? Bool == true && terminal?["release"] as? String == "released"
+            && fixture.forSource("retire", source).value as? String == "released",
+            "The locally canceled connection did not release and retire")
+}
+
+private func discoverySequencing() {
+    let fixture = Fixture()
+    fixture.scan()
+    let source = fixture.open(110)
+    let stale = MeshchanBleSource(generation: source.generation - 1, peripheral: source.peripheral)
+    require(fixture.forSource("discoverCharacteristics", source).error?.code == "invalidState",
+            "Characteristic discovery was accepted without service discovery")
+    let servicesReply = fixture.forSource("discoverServices", source)
+    require(servicesReply.count == 0 && fixture.radio.discoverServicesCalls == 1,
+            "Service discovery did not reach the radio exactly once")
+    require(fixture.forSource("discoverServices", source).error?.code == "busy"
+            && fixture.forSource("discoverCharacteristics", source).error?.code == "busy",
+            "Pending service discovery did not fence the next discovery request")
+    fixture.radio.serviceDiscovery(stale)
+    require(servicesReply.count == 0, "A stale service callback completed discovery")
+    fixture.radio.serviceDiscovery(source)
+    fixture.radio.serviceDiscovery(source, .failure(.authentication))
+    fixture.radio.characteristicDiscovery(source, result: .failure(.operationFailed))
+    require(servicesReply.count == 1 && servicesReply.value == nil && fixture.radio.pendingServices.isEmpty,
+            "Service discovery failed to cache the bindings and settle independently")
+    require(fixture.forSource("discoverServices", source).error?.code == "invalidState",
+            "Service discovery started again with cached bindings")
+
+    let characteristicsReply = fixture.forSource("discoverCharacteristics", source)
+    require(characteristicsReply.count == 0 && fixture.radio.pendingServices == [5],
+            "Characteristic discovery did not submit the cached bindings exactly once")
+    require(fixture.forSource("discoverCharacteristics", source).error?.code == "busy",
+            "Characteristic discovery was accepted while already pending")
+    fixture.radio.characteristicDiscovery(stale)
+    fixture.radio.characteristicDiscovery(source, service: 99)
+    require(characteristicsReply.count == 0, "An unmatched characteristic callback completed discovery")
+    fixture.radio.characteristicDiscovery(source)
+    fixture.radio.characteristicDiscovery(source)
+    let services = characteristicsReply.value as? [[String: Any]]
+    let characteristics = services?.first?["characteristics"] as? [[String: Any]]
+    require(characteristicsReply.count == 1 && services?.first?["instance"] as? Int64 == 5
+            && characteristics?.first?["instance"] as? Int64 == 6,
+            "Characteristic discovery lost the result shape or completed more than once")
+    require(fixture.forSource("discoverCharacteristics", source).error?.code == "invalidState",
+            "Completed characteristic discovery was repeated")
+    fixture.radio.terminate(source)
+    _ = fixture.forSource("retire", source)
+
+    let interrupted = fixture.open(111)
+    require(fixture.forSource("discoverCharacteristics", interrupted).error?.code == "invalidState",
+            "Service bindings crossed the attempt boundary")
+    _ = fixture.forSource("discoverServices", interrupted)
+    fixture.radio.serviceDiscovery(interrupted)
+    let interruptedReply = fixture.forSource("discoverCharacteristics", interrupted)
+    fixture.radio.terminate(interrupted)
+    fixture.radio.characteristicDiscovery(interrupted)
+    require(interruptedReply.count == 1 && interruptedReply.error?.code == "aborted"
+            && fixture.messenger.events(of: "terminal").last?["localRequested"] as? Bool == false,
+            "Remote termination did not settle pending characteristic discovery")
+    _ = fixture.forSource("retire", interrupted)
+
+    let empty = fixture.open(112)
+    let emptyServices = fixture.forSource("discoverServices", empty)
+    fixture.radio.serviceDiscovery(empty, .success([]))
+    let submissions = fixture.radio.pendingServices
+    let emptyCharacteristics = fixture.forSource("discoverCharacteristics", empty)
+    require(emptyServices.count == 1 && emptyServices.value == nil
+            && emptyCharacteristics.count == 1 && (emptyCharacteristics.value as? [[String: Any]])?.isEmpty == true
+            && fixture.radio.pendingServices == submissions,
+            "Successful empty discovery submitted characteristic discovery or failed to settle")
 }
 
 private func notificationsAndRebinding() {
@@ -765,7 +930,7 @@ private func writeAndFaults() {
     require(fixture.radio.submitted == [Data([31, 32, 33])], "Unexpected native write count or bytes")
 
     let next = fixture.open(121)
-    let discovery = fixture.forSource("discover", next)
+    let discovery = fixture.forSource("discoverServices", next)
     fixture.radio.adapter(.unauthorized, .denied)
     require(discovery.error?.code == "aborted", "Adapter loss left discovery pending")
     let terminal = fixture.messenger.events(of: "terminal").last
@@ -797,6 +962,329 @@ private func actualWriteReplies() {
     require(failed.count == 1, "An unmatched native write response settled twice")
 }
 
+private func writeEvidenceCutoff() {
+    let bytes = FlutterStandardTypedData(bytes: Data([0x16, 3]))
+    for lateBy in [-1, 0, 1] {
+        let fixture = Fixture()
+        fixture.scan()
+        let source = fixture.open(140)
+        let gatt = fixture.gatt(source)
+        let cutoff = fixture.nowMicros + 1_000
+        let fields = ["operation": 1, "bytes": bytes, "evidenceCutoffMicros": cutoff] as [String: Any]
+        var malformed = fields
+        malformed["evidenceCutoffMicros"] = true
+        require(fixture.forGatt("write", gatt, malformed).error?.code == "protocol",
+                "A malformed evidence cutoff entered the write gate")
+        fixture.nowMicros = cutoff + Int64(lateBy)
+        let reply = fixture.forGatt("write", gatt, fields)
+        let fact = fixture.messenger.events(of: "writeSubmission").last
+        require(fact?["operation"] as? Int64 == 1, "Native evidence lost the write identity")
+        if lateBy < 0 {
+            require(fact?["submission"] as? String == "submitted" && fixture.radio.submitted.count == 1,
+                    "Evidence before the cutoff did not allow submission")
+            fixture.radio.wrote(gatt)
+            require(reply.count == 1 && reply.error == nil, "The timely write did not settle")
+        } else {
+            require(reply.count == 1 && reply.error?.code == "evidenceExpired",
+                    "The native write at or after expired evidence was accepted")
+            require(fact?["submission"] as? String == "notSubmitted" && fixture.radio.submitted.isEmpty,
+                    "The native rejection did not prove the absence of a CoreBluetooth write")
+        }
+    }
+}
+
+private func writeSessionCutoff() {
+    let bytes = FlutterStandardTypedData(bytes: Data([0x16, 3]))
+    for (lateBy, firstWrite) in [(-1, false), (0, false), (1, false), (0, true)] {
+        let fixture = Fixture()
+        fixture.scan()
+        let gatt = fixture.gatt(fixture.open(141))
+        let cutoff = fixture.nowMicros + 1_000
+        if !firstWrite {
+            let first = fixture.forGatt("write", gatt, ["operation": 1, "bytes": bytes, "writeCutoffMicros": cutoff])
+            fixture.radio.wrote(gatt)
+            require(first.count == 1 && first.error == nil, "The first write did not settle")
+        }
+        let operation: Int64 = firstWrite ? 1 : 2
+        let previousCount = fixture.radio.submitted.count
+        var fields = ["operation": operation, "bytes": bytes, "writeCutoffMicros": cutoff] as [String: Any]
+        if firstWrite { fields["evidenceCutoffMicros"] = cutoff }
+
+        fixture.nowMicros = cutoff + Int64(lateBy)
+        let reply = fixture.forGatt("write", gatt, fields)
+        let fact = fixture.messenger.events(of: "writeSubmission").last
+        require(fact?["operation"] as? Int64 == operation, "The write deadline lost the native operation identity")
+        if lateBy < 0 {
+            require(fact?["submission"] as? String == "submitted" && fixture.radio.submitted.count == previousCount + 1,
+                    "A timely later write did not reach CoreBluetooth")
+            fixture.radio.wrote(gatt)
+            require(reply.count == 1 && reply.error == nil, "The timely later write did not settle")
+        } else {
+            require(reply.count == 1 && reply.error?.code == "writeDeadlineExpired",
+                    "A write at or after the Session cutoff was not rejected with the typed timeout")
+            require(fact?["submission"] as? String == "notSubmitted" && fixture.radio.submitted.count == previousCount,
+                    "The deadline rejection did not prove the absence of a CoreBluetooth write")
+        }
+    }
+}
+
+private func openPreparationCutoffs() {
+    for (field, error) in [("evidenceCutoffMicros", "evidenceExpired"),
+                           ("initializationCutoffMicros", "initializationDeadlineExpired")] {
+        for step in ["connect", "createConnection", "services", "characteristics", "secondCharacteristic", "maximum", "notify"] {
+            let fixture = Fixture()
+            fixture.scan()
+            let cutoff = fixture.nowMicros + 1_000
+            let source = MeshchanBleSource(generation: 142, peripheral: fixture.peer)
+            if step == "createConnection" { fixture.nowMicros = cutoff }
+            let create = fixture.create(source.generation, [field: cutoff])
+            if step == "createConnection" {
+                require((create.value as? [String: Any])?["rejected"] as? String == error
+                        && fixture.radio.source == nil, "Expired create armed a native connection")
+                continue
+            }
+            require(create.count == 1 && (create.value as? [String: Any])?["dispatchToken"] is Int64,
+                    "Timely create was not admitted")
+            if step == "connect" { fixture.nowMicros = cutoff }
+            let connect = fixture.forSource("connect", source)
+            if step == "connect" {
+                require(connect.count == 1 && connect.error?.code == error && fixture.radio.connectCalls == 0,
+                        "Expired connect entered CoreBluetooth")
+                require(fixture.forSource("cancel", source).value as? String == "released"
+                        && fixture.radio.cancelCalls == 0, "Rejected connect did not remain prepared for cleanup")
+                continue
+            }
+            require(connect.count == 0 && fixture.radio.connectCalls == 1, "Timely connect did not reach the radio")
+            fixture.radio.connected(source)
+
+            if step == "services" { fixture.nowMicros = cutoff }
+            let services = fixture.forSource("discoverServices", source)
+            if step == "services" {
+                require(services.count == 1 && services.error?.code == error && fixture.radio.discoverServicesCalls == 0,
+                        "Expired service discovery entered CoreBluetooth")
+                continue
+            }
+            require(services.count == 0 && fixture.radio.discoverServicesCalls == 1,
+                    "Timely service discovery did not wait for the radio")
+            if step == "characteristics" { fixture.nowMicros = cutoff }
+            if step == "secondCharacteristic" {
+                fixture.radio.onDiscoverCharacteristics = { [weak fixture] in fixture?.nowMicros = cutoff }
+                fixture.radio.serviceDiscovery(source, .success([
+                    MeshchanBleGattService(instance: 5, uuid: "180F"),
+                    MeshchanBleGattService(instance: 7, uuid: "180A"),
+                ]))
+            } else {
+                fixture.radio.serviceDiscovery(source)
+            }
+            require(services.count == 1 && services.value == nil && fixture.radio.pendingServices.isEmpty,
+                    "A service callback did not settle independently of characteristic discovery")
+
+            let characteristics = fixture.forSource("discoverCharacteristics", source)
+            if step == "characteristics" {
+                require(characteristics.count == 1 && characteristics.error?.code == error
+                        && fixture.radio.pendingServices.isEmpty, "Expired characteristic discovery entered CoreBluetooth")
+                continue
+            }
+            if step == "secondCharacteristic" {
+                fixture.radio.characteristicDiscovery(source)
+                require(characteristics.count == 1 && characteristics.error?.code == error
+                        && fixture.radio.pendingServices == [5], "Expiry between services did not stop the next submission")
+                continue
+            }
+            fixture.radio.characteristicDiscovery(source)
+            require(characteristics.count == 1 && characteristics.error == nil,
+                    "Timely characteristic discovery did not settle")
+
+            fixture.nowMicros = cutoff
+            if step == "maximum" {
+                let maximum = fixture.forSource("maximum", source, ["writeType": "withResponse"])
+                require(maximum.error?.code == error, "An expired maximum-length query was accepted")
+            } else {
+                let gatt = MeshchanBleGattSource(connection: source, service: 5, characteristic: 6)
+                let enable = fixture.forGatt("notify", gatt, ["enabled": true])
+                require(enable.count == 1 && enable.error?.code == error && fixture.radio.notifyCalls == 0,
+                        "Expired notification enable entered CoreBluetooth")
+                fixture.radio.notifying = true
+                let disable = fixture.forGatt("notify", gatt, ["enabled": false])
+                require(disable.count == 0 && fixture.radio.notifyCalls == 1,
+                        "Expired Open cutoffs prevented notification cleanup")
+                fixture.radio.notifyChanged(gatt, false)
+                require(disable.count == 1 && disable.error == nil, "Notification cleanup did not settle")
+            }
+        }
+    }
+}
+
+private func stopFencesQueuedPlatformCreate() {
+    let fixture = Fixture()
+    fixture.scan()
+    let generation: Int64 = 147
+    let reservation = fixture.reserve(generation)
+    let source = MeshchanBleSource(generation: generation, peripheral: fixture.peer)
+    let queuedCreate = fixture.messenger.queue(
+        "createConnection", fixture.createArguments(generation, token: reservation.token)
+    )
+    require(fixture.radio.armCalls == 0 && fixture.radio.source == nil,
+            "Reserving a dispatch fence armed the radio")
+
+    DispatchQueue.global().sync(execute: reservation.stop)
+    let rejected = queuedCreate()
+    let fields = rejected.value as? [String: Any]
+    require(rejected.count == 1 && fields?["version"] as? Int64 == 1
+            && fields?["generation"] as? Int64 == generation && fields?["rejected"] as? String == "dispatchFenced"
+            && fields?["dispatchToken"] == nil && fields?["fenceDispatchAddress"] == nil,
+            "A fenced create did not return scoped proof of rejection")
+    require(fixture.radio.armCalls == 0 && fixture.radio.source == nil
+            && fixture.radio.connectCalls == 0 && fixture.radio.cancelCalls == 0
+            && fixture.messenger.events(of: "terminal").isEmpty,
+            "Queued create crossed Stop or triggered teardown")
+    let nextReservation = fixture.reserve(generation + 1)
+    require(fixture.forSource("cancel", source).value as? String == "unknown"
+            && fixture.forSource("retire", source).value as? String == "released",
+            "A fenced create appeared to own the radio")
+    require(fixture.reserve(generation + 1) == nextReservation,
+            "Retiring a rejected create discarded the later reservation")
+    let next = fixture.prepare(generation + 1)
+    require(fixture.radio.armCalls == 1 && fixture.radio.source == next,
+            "A rejected create kept the reservation or stopped the next generation")
+}
+
+private func retireUnusedDispatchReservation() {
+    let fixture = Fixture()
+    let messenger = fixture.messenger
+    let generation: Int64 = 148
+    let generationFields: [String: Any] = ["generation": generation]
+    var deliverReply: (() -> Void)?
+    let reserve = messenger.queue("reserveDispatchFence", generationFields) { deliverReply = $0 }()
+    let retry = messenger.queue("reserveDispatchFence", generationFields)
+    require(reserve.count == 0 && deliverReply != nil && fixture.radios.isEmpty,
+            "A reservation allocated a radio or completed the withheld reply")
+    require(messenger.call("reserveDispatchFence", ["generation": generation + 1]).error?.code == "busy",
+            "An unused reservation was replaced by a different generation")
+    require(messenger.call("retire", generationFields).value as? String == "released"
+            && fixture.radios.isEmpty, "A matching retire did not settle the passive reservation")
+    require(retry().error?.code == "invalidHandle", "A delayed reserve reopened a retired generation")
+
+    deliverReply?()
+    let retired = DispatchReceipt(reserve, generation: generation)
+    let nextGeneration = generation + 1
+    let next = fixture.reserve(nextGeneration)
+    require(next.token != retired.token && fixture.reserve(nextGeneration) == next && fixture.radios.isEmpty,
+            "The next generation inherited a retired token or allocated multiple fences")
+    fixture.scan()
+
+    let late = fixture.create(generation, token: retired.token).value as? [String: Any]
+    require(late?["rejected"] as? String == "invalidHandle" && fixture.radio.armCalls == 0,
+            "A retired reservation admitted a late create")
+    require(fixture.create(nextGeneration, token: retired.token).error?.code == "invalidHandle"
+            && fixture.reserve(nextGeneration) == next && fixture.radio.armCalls == 0,
+            "A mismatched token took or erased a different reservation")
+    retired.stop()
+    let accepted = DispatchReceipt(fixture.create(nextGeneration, token: next.token), generation: nextGeneration)
+    let replayed = DispatchReceipt(fixture.create(nextGeneration, token: next.token), generation: nextGeneration)
+    require(accepted == next && replayed == next && fixture.radio.armCalls == 1,
+            "A retired Stop affected the next reservation or a duplicate create rearmed its peer")
+    require(fixture.create(nextGeneration, token: retired.token).error?.code == "invalidHandle"
+            && fixture.radio.armCalls == 1 && fixture.radio.source?.generation == nextGeneration,
+            "A conflicting create disturbed the owner or claimed the generation had no owner")
+}
+
+private func stopFencesQueuedPlatformPreparation() {
+    for method in ["connect", "discoverServices"] {
+        let fixture = Fixture()
+        fixture.scan()
+        let (source, stop) = fixture.prepareWithStop(145)
+        let connected = method == "discoverServices"
+        if connected { fixture.connect(source) }
+        let queuedRequest = { fixture.forSource(method, source) }
+
+        DispatchQueue.global().sync(execute: stop)
+        let rejected = queuedRequest()
+        require(rejected.count == 1 && rejected.error?.code == "dispatchFenced"
+                && fixture.radio.connectCalls == (connected ? 1 : 0) && fixture.radio.discoverServicesCalls == 0,
+                "Queued \(method) crossed the root Stop fence")
+        require(fixture.radio.source == source && fixture.radio.cancelCalls == 0
+                && fixture.messenger.events(of: "terminal").isEmpty,
+                "Fencing \(method) started teardown before Close")
+
+        let cancel = fixture.forSource("cancel", source)
+        if connected {
+            require(cancel.value as? String == "pending" && fixture.radio.cancelCalls == 1,
+                    "Close could not cancel the fenced connection")
+            fixture.radio.terminate(source)
+        } else {
+            require(cancel.value as? String == "released" && fixture.radio.cancelCalls == 0,
+                    "Close could not release the fenced prepared attempt")
+        }
+        require(fixture.forSource("retire", source).value as? String == "released",
+                "Close could not retire the fenced attempt")
+    }
+
+    let fixture = Fixture()
+    fixture.scan()
+    let (source, stop) = fixture.prepareWithStop(146)
+    fixture.connect(source)
+    let gatt = fixture.gatt(source)
+    let queuedMaximum = { fixture.forSource("maximum", source, ["writeType": "withResponse"]) }
+    let queuedEnable = { fixture.forGatt("notify", gatt, ["enabled": true]) }
+
+    DispatchQueue.global().sync(execute: stop)
+    let maximum = queuedMaximum()
+    require(maximum.count == 1 && maximum.error?.code == "dispatchFenced" && fixture.radio.maximumCalls == 0,
+            "A queued maximum-length query crossed the root Stop fence")
+    let enable = queuedEnable()
+    require(enable.count == 1 && enable.error?.code == "dispatchFenced" && fixture.radio.notifyCalls == 0,
+            "Queued notification enable crossed the root Stop fence")
+    fixture.radio.notifying = true
+    let duplicateEnable = queuedEnable()
+    require(duplicateEnable.count == 1 && duplicateEnable.error?.code == "dispatchFenced",
+            "A queued idempotent enable could bind notifications after Stop")
+    require(fixture.radio.cancelCalls == 0 && fixture.messenger.events(of: "terminal").isEmpty,
+            "Fencing GATT preparation started teardown before Close")
+
+    let disable = fixture.forGatt("notify", gatt, ["enabled": false])
+    require(disable.count == 0 && fixture.radio.notifyCalls == 1,
+            "Fencing notification enable prevented notification disable")
+    fixture.radio.notifyChanged(gatt, false)
+    require(disable.count == 1 && disable.value as? Bool == false, "Notification disable did not settle")
+    require(fixture.forSource("cancel", source).value as? String == "pending" && fixture.radio.cancelCalls == 1,
+            "Close could not cancel the fenced GATT attempt")
+    fixture.radio.terminate(source)
+    require(fixture.forSource("retire", source).value as? String == "released",
+            "Close could not retire the fenced GATT attempt")
+}
+
+private func stopFencesQueuedPlatformWrite() {
+    let fixture = Fixture()
+    fixture.scan()
+    let (source, stop) = fixture.prepareWithStop(143)
+    fixture.connect(source)
+    let gatt = fixture.gatt(source)
+    let bytes = FlutterStandardTypedData(bytes: Data([0x16, 3]))
+    let queuedWrite = { fixture.forGatt("write", gatt, ["operation": 1, "bytes": bytes]) }
+
+    // The write is ready for platform delivery. The root applies Stop before
+    // that delivery and the worker has yet to send Close.
+    DispatchQueue.global().sync(execute: stop)
+    let rejected = queuedWrite()
+    let submission = fixture.messenger.events(of: "writeSubmission").last
+    require(rejected.error?.code == "dispatchFenced" && fixture.radio.submitted.isEmpty && fixture.radio.maximumCalls == 0
+            && submission?["operation"] as? Int64 == 1 && submission?["submission"] as? String == "notSubmitted",
+            "A queued platform write crossed the root Stop fence")
+    require(fixture.radio.cancelCalls == 0 && fixture.messenger.events(of: "terminal").isEmpty,
+            "The Stop fence started teardown before Close")
+    _ = fixture.forSource("cancel", source)
+    fixture.radio.terminate(source)
+    require(fixture.forSource("retire", source).value as? String == "released", "Close did not release the fenced attempt")
+
+    let next = fixture.gatt(fixture.open(144))
+    stop()
+    let writing = fixture.forGatt("write", next, ["operation": 1, "bytes": bytes])
+    fixture.radio.wrote(next)
+    require(writing.count == 1 && writing.error == nil && fixture.radio.submitted.count == 1,
+            "A retired Stop token fenced the next connection")
+}
+
 private func safeNativeError() {
     let privateDetails = "fixture-hidden-name fixture-pin 5FFC5798-5FEA-47F0-A9F6-E1B0555D4685 [87, 19]"
     let error = NSError(domain: CBATTErrorDomain, code: CBATTError.Code.insufficientAuthentication.rawValue,
@@ -813,12 +1301,21 @@ private enum Main {
         boundedCandidates()
         scanGenerationFence()
         connectionRaces()
+        serviceCallbackBetweenRootStopAndCancel()
+        discoverySequencing()
         notificationsAndRebinding()
         notificationCutoff()
         localUnsubscribe()
         writeAndFaults()
         actualWriteReplies()
+        writeEvidenceCutoff()
+        writeSessionCutoff()
+        openPreparationCutoffs()
+        stopFencesQueuedPlatformCreate()
+        retireUnusedDispatchReservation()
+        stopFencesQueuedPlatformPreparation()
+        stopFencesQueuedPlatformWrite()
         safeNativeError()
-        print("PASS: 10 Darwin BLE state and StandardMethodCodec groups")
+        print("PASS: 19 Darwin BLE state and StandardMethodCodec groups")
     }
 }

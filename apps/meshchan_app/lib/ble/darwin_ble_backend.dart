@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 
 import 'package:flutter/services.dart';
 
@@ -9,11 +10,13 @@ part 'darwin_ble_wire.dart';
 /// App-root owner of the production Darwin channel.
 final class DarwinBleBackend implements BleBackend {
   DarwinBleBackend({MethodChannel? channel})
-    : _channel = channel ?? const MethodChannel('meshchan/ble_backend') {
+    : _requiresDispatchFence = channel == null,
+      _channel = channel ?? const MethodChannel('meshchan/ble_backend') {
     _channel.setMethodCallHandler(_handleEvent);
   }
 
   final MethodChannel _channel;
+  final bool _requiresDispatchFence;
   final _events = StreamController<BleEvent>.broadcast(sync: true);
   final _connections = <int, _DarwinBleConnection>{};
   _DarwinBleConnection? _lastRetired;
@@ -171,6 +174,8 @@ final class DarwinBleBackend implements BleBackend {
     required int generation,
     required int scanGeneration,
     required int peripheral,
+    Duration? initializationCutoff,
+    Duration? evidenceCutoff,
   }) async {
     if (_detached || generation <= _lastGeneration) {
       throw const BleBackendException(BleFailure.invalidState);
@@ -184,14 +189,39 @@ final class DarwinBleBackend implements BleBackend {
     _connections[generation] = connection;
     final BleFailure? rejected;
     try {
-      rejected = _decodeCreateRejection(
+      final fence = _requiresDispatchFence
+          ? await _reserveDispatchFence(generation)
+          : null;
+      if (connection._retired || connection._cleanupRequested) {
+        throw const BleBackendException(BleFailure.aborted);
+      }
+      connection._installDispatchFence(fence);
+      if (connection._dispatchFenced) {
+        throw const BleBackendException(BleFailure.dispatchFenced);
+      }
+
+      final receipt = _decodeConnectionReceipt(
         await _call('createConnection', {
           'generation': generation,
           'scanGeneration': scanGeneration,
           'peripheral': peripheral,
+          if (fence != null) 'dispatchToken': fence.$1,
+          if (initializationCutoff != null)
+            'initializationCutoffMicros': initializationCutoff.inMicroseconds,
+          if (evidenceCutoff != null)
+            'evidenceCutoffMicros': evidenceCutoff.inMicroseconds,
         }),
         generation,
+        requireFence: _requiresDispatchFence,
       );
+      rejected = receipt.rejected;
+      if (rejected == null) {
+        if (fence == null) {
+          connection._installDispatchFence(receipt.fence);
+        } else if (receipt.fence != fence) {
+          throw _protocolFailure;
+        }
+      }
     } catch (_) {
       connection._observeRelease(BleRelease.unknown);
       rethrow;
@@ -207,6 +237,15 @@ final class DarwinBleBackend implements BleBackend {
       throw const BleBackendException(BleFailure.aborted);
     }
     return connection;
+  }
+
+  Future<(int, int)> _reserveDispatchFence(int generation) async {
+    final receipt = _decodeConnectionReceipt(
+      await _call('reserveDispatchFence', {'generation': generation}),
+      generation,
+      requireFence: true,
+    );
+    return receipt.fence ?? (throw _protocolFailure);
   }
 }
 
@@ -229,6 +268,25 @@ final class _DarwinBleConnection implements BleConnection {
   bool _cleanupRequested = false;
   bool _notificationSequenceFaulted = false;
   bool _retired = false;
+  bool _dispatchFenced = false;
+  void Function()? _fenceNativeDispatch;
+
+  void _installDispatchFence((int, int)? fence) {
+    if (fence case (final token, final address)) {
+      final stop = Pointer<NativeFunction<Void Function(Int64)>>.fromAddress(
+        address,
+      ).asFunction<void Function(int)>();
+      _fenceNativeDispatch = () => stop(token);
+      if (_dispatchFenced) _fenceNativeDispatch!();
+    }
+  }
+
+  @override
+  void fenceDispatch() {
+    if (_dispatchFenced) return;
+    _dispatchFenced = true;
+    _fenceNativeDispatch?.call();
+  }
 
   @override
   BleRelease get release => _release;
@@ -293,9 +351,13 @@ final class _DarwinBleConnection implements BleConnection {
   Future<void> connect() => _run(BleOperation.connect, 'connect', _decodeVoid);
 
   @override
-  Future<List<BleGattService>> discover() => _run(
+  Future<void> discoverServices() =>
+      _run(BleOperation.discover, 'discoverServices', _decodeVoid);
+
+  @override
+  Future<List<BleGattService>> discoverCharacteristics() => _run(
     BleOperation.discover,
-    'discover',
+    'discoverCharacteristics',
     (value) => _decodeServices(value, generation),
   );
 
@@ -332,8 +394,10 @@ final class _DarwinBleConnection implements BleConnection {
   Future<void> write(
     int operation,
     BleGattCharacteristic characteristic,
-    Uint8List bytes,
-  ) async {
+    Uint8List bytes, {
+    Duration? writeCutoff,
+    Duration? evidenceCutoff,
+  }) async {
     final fields = _characteristicFields(characteristic);
     if (operation <= _lastWrite) {
       throw const BleBackendException(BleFailure.invalidState);
@@ -346,7 +410,22 @@ final class _DarwinBleConnection implements BleConnection {
         ...fields,
         'operation': operation,
         'bytes': Uint8List.fromList(bytes),
+        if (writeCutoff != null)
+          'writeCutoffMicros': writeCutoff.inMicroseconds,
+        if (evidenceCutoff != null)
+          'evidenceCutoffMicros': evidenceCutoff.inMicroseconds,
       });
+    } on BleBackendException catch (error) {
+      // The scoped method rejection is affirmative even if its corresponding
+      // submission event has not arrived yet.
+      if ((writeCutoff != null &&
+              error.failure == BleFailure.writeDeadlineExpired) ||
+          (evidenceCutoff != null &&
+              error.failure == BleFailure.evidenceExpired) ||
+          (_dispatchFenced && error.failure == BleFailure.dispatchFenced)) {
+        _observeSubmission(operation, BleWriteSubmission.notSubmitted);
+      }
+      rethrow;
     } finally {
       _pendingWrites.remove(operation);
     }

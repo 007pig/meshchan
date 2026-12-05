@@ -5,6 +5,7 @@ enum BleGattFailure {
   selectionLost,
   busy,
   deadline,
+  evidenceExpired,
   incompatibleGatt,
   frameLength,
   receiveOverflow,
@@ -78,6 +79,7 @@ final class BleGattTransport implements CompanionTransport {
     this._qualifiedSendLimit,
     this._observeWithoutResponseMaximum, {
     this._workerSelection,
+    this._evidenceCutoff,
     this._outstandingWorkerFrames,
   }) {
     _frames.onPause = _stop;
@@ -100,6 +102,7 @@ final class BleGattTransport implements CompanionTransport {
   final int? _qualifiedSendLimit;
   final bool _observeWithoutResponseMaximum;
   final BleSelectionScope? _workerSelection;
+  final Duration? _evidenceCutoff;
   final int Function()? _outstandingWorkerFrames;
   BleBackend get _backend => _binding._backend;
 
@@ -115,6 +118,7 @@ final class BleGattTransport implements CompanionTransport {
   bool _used = false;
   bool _ready = false;
   bool _closing = false;
+  bool _preparationFenced = false;
   bool _draining = false;
   bool _createIssued = false;
   bool _createRejected = false;
@@ -206,13 +210,22 @@ final class BleGattTransport implements CompanionTransport {
 
   void _watchInitialization(Duration cutoff) {
     _initializationTimer = _binding.scheduleCutoff(cutoff, () {
-      if (_closing || _ready) return;
+      if (_closing || _ready || _preparationFenced) return;
       if (_binding.beforeCutoff(cutoff)) {
         _watchInitialization(cutoff);
       } else {
         _stop(const BleGattException(BleGattFailure.deadline));
       }
     });
+  }
+
+  /// Stops GATT dispatch and defers root deadlines while the worker applies
+  /// cancellation. Independent native failures and release remain observable.
+  void _fencePreparation() {
+    _preparationFenced = true;
+    _initializationTimer?.cancel();
+    _write?.timer?.cancel();
+    _cleanup?.fenceDispatch();
   }
 
   Future<void> _prepare(BleSelectionScope scope, Duration cutoff) async {
@@ -226,6 +239,8 @@ final class BleGattTransport implements CompanionTransport {
               generation: _generation,
               scanGeneration: scope.scanGeneration,
               peripheral: scope.peripheral,
+              initializationCutoff: cutoff,
+              evidenceCutoff: _evidenceCutoff,
             );
           } finally {
             // Darwin records the generation before sending create.
@@ -235,6 +250,8 @@ final class BleGattTransport implements CompanionTransport {
       } on BleBackendException catch (error) {
         _createRejected = _backend.cleanupForConnection(_generation) == null;
         if (!_closing &&
+            !_preparationFenced &&
+            _binding.beforeCutoff(cutoff) &&
             error.failure == BleFailure.invalidHandle &&
             identical(_binding.resolve(_target), scope) &&
             _createRejected) {
@@ -252,9 +269,17 @@ final class BleGattTransport implements CompanionTransport {
       }
       _cleanup ??= connection;
       _connection = connection;
-      _connectRequested = true;
-      await _openStep(connection.connect, cutoff);
-      final services = await _openStep(connection.discover, cutoff);
+      await _openStep(() {
+        _connectRequested = true;
+        return connection.connect();
+      }, cutoff);
+      // Service discovery returns here so Stop can fence characteristic
+      // discovery before the root dispatches it.
+      await _openStep(connection.discoverServices, cutoff);
+      final services = await _openStep(
+        connection.discoverCharacteristics,
+        cutoff,
+      );
       _requireCurrent(cutoff);
       _bindGatt(services);
 
@@ -273,12 +298,11 @@ final class BleGattTransport implements CompanionTransport {
           cutoff,
         );
       }
-      _notifyRequested = true;
-      final notifying = await _openStep(
-        () => connection.setNotify(_tx!, true),
-        cutoff,
-      );
-      _requireCurrent(cutoff);
+      final notifying = await _openStep(() {
+        _notifyRequested = true;
+        return connection.setNotify(_tx!, true);
+      }, cutoff);
+      _requirePreparation(cutoff);
       if (!notifying) {
         throw const BleGattException(BleGattFailure.incompatibleGatt);
       }
@@ -290,7 +314,12 @@ final class BleGattTransport implements CompanionTransport {
       opening.complete();
       _scheduleDelivery();
     } catch (error) {
-      if (!_closing) _stop(_safeError(error));
+      if (_closing) return;
+      _stopUnlessFenced(
+        _preparationFenced || _binding.beforeCutoff(cutoff)
+            ? _safeError(error)
+            : const BleGattException(BleGattFailure.deadline),
+      );
     }
   }
 
@@ -313,16 +342,31 @@ final class BleGattTransport implements CompanionTransport {
   }
 
   Future<T> _openStep<T>(Future<T> Function() native, Duration cutoff) async {
-    _requireCurrent(cutoff);
+    _requirePreparation(cutoff);
     final reply = _GattReply(Future.sync(native));
     _interruptOpenStep = reply.abort;
     try {
       if (_closing) reply.abort();
       final result = await reply.future;
-      _requireCurrent(cutoff);
+      _requirePreparation(cutoff);
       return result;
     } finally {
       _interruptOpenStep = null;
+    }
+  }
+
+  void _requirePreparation(Duration cutoff) {
+    if (_preparationFenced) {
+      throw const BleGattException(BleGattFailure.stopped);
+    }
+    _requireCurrent(cutoff);
+    _requireEvidence();
+  }
+
+  void _requireEvidence() {
+    if (_evidenceCutoff case final evidenceCutoff?
+        when !_binding.beforeCutoff(evidenceCutoff)) {
+      throw const BleGattException(BleGattFailure.evidenceExpired);
     }
   }
 
@@ -392,10 +436,25 @@ final class BleGattTransport implements CompanionTransport {
       return Future.error(error);
     }
 
-    final write = _write = _GattWrite(++_lastWrite);
+    final write = _write = _GattWrite(_lastWrite + 1);
     _watchWrite(write, cutoff);
     final reply = _GattReply(
-      Future.sync(() => _connection!.write(write.operation, _rx!, bytes)),
+      Future.sync(() {
+        _requireCurrent(cutoff);
+        // The Ready message can precede evidence expiry while the first
+        // command waits through startup or in the worker-to-root queue.
+        final firstWrite = _lastWrite == 0;
+        if (firstWrite) _requireEvidence();
+        // The broker maps a native operation only once dispatch is attempted.
+        _lastWrite = write.operation;
+        return _connection!.write(
+          write.operation,
+          _rx!,
+          bytes,
+          writeCutoff: cutoff,
+          evidenceCutoff: firstWrite ? _evidenceCutoff : null,
+        );
+      }),
     );
     write.abort = reply.abort;
     unawaited(
@@ -411,7 +470,7 @@ final class BleGattTransport implements CompanionTransport {
 
   void _watchWrite(_GattWrite write, Duration cutoff) {
     write.timer = _binding.scheduleCutoff(cutoff, () {
-      if (_closing || !identical(_write, write)) return;
+      if (_closing || _preparationFenced || !identical(_write, write)) return;
       if (_binding.beforeCutoff(cutoff)) {
         _watchWrite(write, cutoff);
       } else {
@@ -426,10 +485,14 @@ final class BleGattTransport implements CompanionTransport {
     BleGattException? error,
   ]) {
     if (_closing || !identical(_write, write)) return;
+    if (_preparationFenced && error != null) {
+      _stopUnlessFenced(error);
+      return;
+    }
     try {
       _requireCurrent(cutoff);
     } on BleGattException catch (error) {
-      _stop(error);
+      _stopUnlessFenced(error);
       return;
     }
     if (error != null) {
@@ -439,6 +502,19 @@ final class BleGattTransport implements CompanionTransport {
     _write = null;
     write.timer?.cancel();
     write.completed.complete();
+  }
+
+  void _stopUnlessFenced(BleGattException error) {
+    // Keep an unresolved operation available to Close when it is fenced or
+    // expires after Stop. Independent failures still end the attempt.
+    if (_preparationFenced &&
+        (error.failure == BleGattFailure.stopped ||
+            error.failure == BleGattFailure.deadline ||
+            error.failure == BleGattFailure.evidenceExpired ||
+            error.backendFailure == BleFailure.aborted)) {
+      return;
+    }
+    _stop(error);
   }
 
   void _onEvent(BleEvent event) {
@@ -712,6 +788,15 @@ final class BleGattTransport implements CompanionTransport {
 
   static BleGattException _safeError(Object error) => switch (error) {
     BleGattException() => error,
+    BleBackendException(failure: BleFailure.dispatchFenced) =>
+      const BleGattException(BleGattFailure.stopped),
+    BleBackendException(failure: BleFailure.evidenceExpired) =>
+      const BleGattException(BleGattFailure.evidenceExpired),
+    BleBackendException(
+      failure: BleFailure.initializationDeadlineExpired ||
+          BleFailure.writeDeadlineExpired,
+    ) =>
+      const BleGattException(BleGattFailure.deadline),
     BleBackendException() => _backendError(error.failure),
     _ => _backendError(BleFailure.protocol),
   };

@@ -61,6 +61,43 @@ void main() {
     });
   });
 
+  for (final streamDone in [false, true]) {
+    for (final expired in [false, true]) {
+      test(
+        'startup delay terminal with streamDone=$streamDone, expired=$expired',
+        () {
+          fakeAsync((microtasks) {
+            final h = _Harness(
+              microtasks,
+              initialization: second * 4,
+              startup: second * 3,
+            );
+            h.clock.nowAt += second;
+            h.open();
+            h.clock.nowAt =
+                h.transport.openDeadline!.cutoff -
+                (expired ? Duration.zero : const Duration(microseconds: 1));
+            if (streamDone) {
+              h.transport.input.close().ignore();
+            } else {
+              h.transport.input.addError(
+                const CompanionTransportDisconnected(),
+              );
+            }
+            microtasks.flushMicrotasks();
+            h.expectConnectFailure(
+              expired
+                  ? MeshCoreSessionFailureKind.initializationTimeout
+                  : MeshCoreSessionFailureKind.disconnected,
+            );
+            expect(h.transport.writes, isEmpty);
+            h.release();
+          });
+        },
+      );
+    }
+  }
+
   test('a maximum explicit budget cannot wrap into a past cutoff', () {
     fakeAsync((microtasks) {
       const maximum = Duration(microseconds: 0x7fffffffffffffff);
@@ -144,6 +181,54 @@ void main() {
       });
     }
   }
+
+  for (final (offset, timerFirst, expected) in [
+    (-1, false, MeshCoreSessionFailureKind.protocol),
+    (0, false, MeshCoreSessionFailureKind.requestTimeout),
+    (0, true, MeshCoreSessionFailureKind.requestTimeout),
+    (1, false, MeshCoreSessionFailureKind.requestTimeout),
+  ]) {
+    test(
+      'malformed DEVICE_INFO $offset µs from cutoff with timerFirst=$timerFirst',
+      () {
+        fakeAsync((microtasks) {
+          final h = _Harness(microtasks)..open();
+          final write = h.transport.writes.single;
+          h.completeWrite();
+          final timer = h.clock.timers.last;
+          h.clock.nowAt =
+              write.deadline.cutoff + Duration(microseconds: offset);
+          if (timerFirst) timer.fire();
+          h.transport.input.add(Uint8List.fromList([0x0d]));
+          microtasks.flushMicrotasks();
+          h.expectConnectFailure(expected);
+          if (!timerFirst) timer.fire();
+          microtasks.flushMicrotasks();
+          expect(h.failures, hasLength(1));
+          expect(h.transport.dispositions, [(write.id, _unresolved)]);
+          h.release();
+        });
+      },
+    );
+  }
+
+  test('malformed frame at the startup delay deadline reports expiry', () {
+    fakeAsync((microtasks) {
+      final h = _Harness(
+        microtasks,
+        initialization: second * 4,
+        startup: second * 3,
+      );
+      h.clock.nowAt += second;
+      h.open();
+      h.clock.nowAt = h.transport.openDeadline!.cutoff;
+      h.transport.input.add(Uint8List.fromList([0x0d]));
+      microtasks.flushMicrotasks();
+      h.expectConnectFailure(MeshCoreSessionFailureKind.initializationTimeout);
+      expect(h.transport.writes, isEmpty);
+      h.release();
+    });
+  });
 
   test('an early response cannot commit after a late WriteResult', () {
     fakeAsync((microtasks) {

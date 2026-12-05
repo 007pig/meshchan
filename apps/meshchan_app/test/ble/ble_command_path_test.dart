@@ -6,6 +6,56 @@ import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
 void main() {
+  for (final starting in [false, true]) {
+    test(
+      'wired evidence expiring during a later lookup blocks ${starting ? 'factory dispatch' : 'admission'}',
+      () {
+        final fixture = _Ledger();
+        final first = fixture.grant();
+        fixture.quiet(first.target, first.path);
+        expect(fixture.ledger.admitBle(first), isTrue);
+        fixture.ledger.bleWriteDispatched(first, 1);
+        fixture.ledger.bleWriteSettled(
+          first,
+          1,
+          BlePathWriteDisposition.response,
+        );
+        fixture.advance();
+        final second = fixture.grant(selection: 'another-path', path: 42);
+        fixture.quiet(second.target, second.path);
+        expect(fixture.ledger.admitBle(second), isTrue);
+        if (!starting) {
+          fixture.ledger.bleWriteDispatched(second, 2);
+          fixture.ledger.bleWriteSettled(
+            second,
+            2,
+            BlePathWriteDisposition.response,
+          );
+        }
+
+        fixture.advance();
+        final target = TcpTarget(host: 'mesh.local', port: 5000);
+        final cutoff = fixture.clock.current + const Duration(seconds: 10);
+        fixture.quiet(target, first.path);
+        fixture.isolate(
+          target,
+          second.path,
+          lifetime: const Duration(seconds: 20),
+        );
+        expect(fixture.ledger.admitOther(target), isTrue);
+        fixture.evidence.beforeLookup = (request) {
+          if (request.target == target && request.path == second.path) {
+            fixture.clock.current = cutoff;
+          }
+        };
+        final accepted = starting
+            ? fixture.ledger.otherStarting(target)
+            : fixture.ledger.admitOther(target);
+        expect(accepted, isFalse);
+      },
+    );
+  }
+
   test('a fresh runtime rejects BLE without qualified captured evidence', () {
     final fixture = _Ledger();
     final selected = fixture.grant();
@@ -82,7 +132,8 @@ void main() {
       final isolatedUsb = UsbSerialTarget(portPath: '/private/independent');
       fixture.isolate(isolatedUsb, selected.path);
       expect(fixture.ledger.admitOther(isolatedUsb), isTrue);
-      fixture.ledger.otherStarting(isolatedUsb);
+      expect(fixture.ledger.otherStarting(isolatedUsb), isTrue);
+      fixture.ledger.otherSettled();
       expect(fixture.ledger.admitBle(reselected), isFalse);
 
       fixture.quiet(reselected.target, selected.path);
@@ -113,7 +164,8 @@ void main() {
         fixture.advance();
         fixture.quiet(target, selected.path);
         expect(fixture.ledger.admitOther(target), isTrue);
-        fixture.ledger.otherStarting(target);
+        expect(fixture.ledger.otherStarting(target), isTrue);
+        fixture.ledger.otherSettled();
         expect(fixture.ledger.admitBle(selected), isFalse);
 
         fixture.advance();
@@ -139,7 +191,8 @@ void main() {
       final legacy = TcpTarget(host: 'mesh.local', port: 5000);
       fixture.quiet(selected.target, selected.path);
       expect(fixture.ledger.admitOther(legacy), isTrue);
-      fixture.ledger.otherStarting(legacy);
+      expect(fixture.ledger.otherStarting(legacy), isTrue);
+      fixture.ledger.otherSettled();
       expect(fixture.ledger.admitBle(selected), isFalse);
       fixture.advance();
       fixture.quiet(selected.target, selected.path);
@@ -161,12 +214,131 @@ void main() {
     final fixture = _Ledger();
     final selected = fixture.grant();
     fixture.quiet(selected.target, selected.path);
+    final evidenceCutoff = fixture.clock.current + const Duration(seconds: 10);
     expect(fixture.ledger.admitBle(selected), isTrue);
     fixture.advance(const Duration(seconds: 4));
     expect(fixture.ledger.admitBle(selected), isFalse);
-    expect(fixture.ledger.bleStarting(selected), isTrue);
+    expect(
+      fixture.ledger.bleOpenEvidence(selected)?.validUntil,
+      evidenceCutoff,
+    );
     fixture.advance(const Duration(seconds: 6));
-    expect(fixture.ledger.bleStarting(selected), isFalse);
+    expect(fixture.ledger.bleOpenEvidence(selected), isNull);
+  });
+
+  test('Ready cannot restore pre-command verification when clearance expires before the first write', () {
+    final fixture = _Ledger();
+    final original = fixture.grant();
+    fixture.quiet(original.target, original.path, clearHold: false);
+    expect(fixture.ledger.admitBle(original), isTrue);
+    fixture.ledger.bleWriteDispatched(original, 1);
+    fixture.advance();
+    fixture.ledger.bleWriteSettled(
+      original,
+      1,
+      BlePathWriteDisposition.uncertain,
+    );
+
+    fixture.advance();
+    final recovery = fixture.grant(selection: 'recovery-selection');
+    fixture.quiet(recovery.target, recovery.path, clearHold: false);
+    const clearanceLifetime = Duration(seconds: 1);
+    final clearanceCutoff = fixture.clock.current + clearanceLifetime;
+    fixture.evidence.results[(
+      recovery.target,
+      recovery.path,
+      BleEvidencePurpose.clearHold,
+    )] = BlePathQuiescence(
+      runtime: fixture.runtime,
+      target: recovery.target,
+      path: recovery.path,
+      observedAt: fixture.clock.current,
+      validUntil: clearanceCutoff,
+    );
+    final proof = fixture.ledger.bleOpenEvidence(recovery)!;
+    expect(proof.validUntil, clearanceCutoff);
+    fixture.ledger.bleOpened(proof);
+    fixture.advance(clearanceLifetime);
+    // The first write is blocked at the cutoff before the proxy dispatches it.
+    expect(fixture.ledger.admitBle(fixture.grant()), isFalse);
+    expect(fixture.ledger.admitBle(recovery), isTrue);
+  });
+
+  test('BLE Open validity includes the shorter isolation evidence for another held path', () {
+    final fixture = _Ledger();
+    final original = fixture.grant();
+    fixture.quiet(original.target, original.path);
+    expect(fixture.ledger.admitBle(original), isTrue);
+    fixture.ledger.bleWriteDispatched(original, 1);
+    fixture.ledger.bleWriteSettled(
+      original,
+      1,
+      BlePathWriteDisposition.uncertain,
+    );
+    fixture.advance();
+    final other = fixture.grant(selection: 'independent-ble', path: 42);
+    fixture.quiet(other.target, other.path);
+    const lifetime = Duration(seconds: 1);
+    fixture.isolate(other.target, original.path, lifetime: lifetime);
+    expect(
+      fixture.ledger.bleOpenEvidence(other)?.validUntil,
+      fixture.clock.current + lifetime,
+    );
+    fixture.advance(lifetime);
+    expect(fixture.ledger.bleOpenEvidence(other), isNull);
+  });
+
+  test('Prepare and repeated BLE checks retain expiring quiescence for another held path', () {
+    final fixture = _Ledger();
+    final original = fixture.grant();
+    fixture.quiet(original.target, original.path);
+    expect(fixture.ledger.admitBle(original), isTrue);
+    fixture.ledger.bleWriteDispatched(original, 1);
+    fixture.ledger.bleWriteSettled(
+      original,
+      1,
+      BlePathWriteDisposition.uncertain,
+    );
+    fixture.advance();
+    final other = fixture.grant(selection: 'another-path', path: 42);
+    fixture.quiet(other.target, other.path);
+    const lifetime = Duration(seconds: 1);
+    fixture.quiet(other.target, original.path, lifetime: lifetime);
+    expect(fixture.ledger.admitBle(other), isTrue);
+    expect(fixture.ledger.admitBle(other), isTrue);
+    final proof = fixture.ledger.bleOpenEvidence(other)!;
+    expect(proof.validUntil, fixture.clock.current + lifetime);
+    fixture.advance(lifetime);
+    fixture.ledger.bleOpened(proof);
+    expect(fixture.ledger.bleOpenEvidence(other), isNull);
+
+    fixture.quiet(other.target, original.path, lifetime: lifetime);
+    fixture.ledger.bleOpened(fixture.ledger.bleOpenEvidence(other)!);
+    fixture.advance(lifetime);
+    expect(fixture.ledger.bleOpenEvidence(other), isNotNull);
+  });
+
+  test('a wired operation invalidates observations made before settlement', () {
+    final fixture = _Ledger();
+    final known = fixture.grant();
+    final unmapped = fixture.grant(selection: 'another-path', path: 42);
+    final legacy = TcpTarget(host: 'mesh.local', port: 5000);
+    fixture.quiet(known.target, known.path);
+    expect(fixture.ledger.admitBle(known), isTrue);
+    expect(fixture.ledger.otherStarting(legacy), isTrue);
+    fixture.advance();
+    fixture.quiet(known.target, known.path);
+    fixture.quiet(unmapped.target, unmapped.path);
+    expect(fixture.ledger.admitBle(known), isFalse);
+    fixture.advance();
+    fixture.ledger.otherSettled();
+    expect(fixture.ledger.admitBle(known), isFalse);
+    expect(fixture.ledger.admitBle(unmapped), isFalse);
+    fixture.advance();
+    fixture.quiet(known.target, known.path);
+    fixture.quiet(unmapped.target, unmapped.path);
+    expect(fixture.ledger.admitBle(known), isTrue);
+    expect(fixture.ledger.admitBle(unmapped), isTrue);
   });
 }
 
@@ -204,13 +376,18 @@ final class _Ledger {
     cutoff: clock.current + const Duration(seconds: 4),
   );
 
-  void quiet(ConnectionTarget target, int path, {bool clearHold = true}) {
+  void quiet(
+    ConnectionTarget target,
+    int path, {
+    bool clearHold = true,
+    Duration lifetime = const Duration(seconds: 10),
+  }) {
     final result = BlePathQuiescence(
       runtime: runtime,
       target: target,
       path: path,
       observedAt: clock.current,
-      validUntil: clock.current + const Duration(seconds: 10),
+      validUntil: clock.current + lifetime,
     );
     evidence.results[(target, path, BleEvidencePurpose.verifyBle)] = result;
     evidence.results[(target, path, BleEvidencePurpose.verifyDestination)] =
@@ -220,13 +397,17 @@ final class _Ledger {
     }
   }
 
-  void isolate(ConnectionTarget target, int path) {
+  void isolate(
+    ConnectionTarget target,
+    int path, {
+    Duration lifetime = const Duration(seconds: 10),
+  }) {
     final result = BleIsolatedEndpoint(
       runtime: runtime,
       target: target,
       path: path,
       observedAt: clock.current,
-      validUntil: clock.current + const Duration(seconds: 10),
+      validUntil: clock.current + lifetime,
     );
     evidence.results[(target, path, BleEvidencePurpose.verifyDestination)] =
         result;
@@ -235,12 +416,15 @@ final class _Ledger {
 }
 
 final class _Evidence implements BlePathEvidenceProvider {
+  void Function(BlePathEvidenceRequest)? beforeLookup;
   final results =
       <(ConnectionTarget, int, BleEvidencePurpose), BlePathEvidence>{};
 
   @override
-  BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) =>
-      results[(request.target, request.path, request.purpose)];
+  BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) {
+    beforeLookup?.call(request);
+    return results[(request.target, request.path, request.purpose)];
+  }
 }
 
 final class _Clock implements CompanionDeadlineClock {

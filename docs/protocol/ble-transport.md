@@ -256,11 +256,11 @@ must correlate even if native connect was never submitted or Ready never arrived
 | --- | --- | --- |
 | Worker ↔ root Start preflight | Selection token, absolute preflight deadline, opaque command-path key or safe rejection | Resolve against the existing discovery map without native I/O or resource acquisition. Discard expired replies and replies for retired runtimes, leases, or preflight IDs. The worker checks the command-path admission rules before creating a Session. |
 | Worker → root preflight Commit | Matching preflight scope and worker acceptance instant | Record Commit in the ordered stream before Open. The acceptance instant must precede the Prepare cutoff. Later registration and Open use their own budgets. |
-| Worker → root Open | Gate lease, request ID, preflight ID, selection token, preflight path key, absolute initialization deadline | Revalidate the matching preflight, token, path key, and lease. Consume the preflight when claiming the native attempt. |
-| Root → worker Ready / OpenFailed | Open request ID, native generation if allocated, safe failure, typed initialization expiry, or effective write ceiling | Ready precedes frames on the data path. OpenFailed begins release or reports failure while an independent close remains possible. |
+| Worker → root Open | Gate lease, request ID, preflight ID, selection token, preflight path key, absolute initialization deadline, evidence validity cutoff | Revalidate the matching preflight, token, path key, and lease. Consume the preflight when claiming the native attempt. Darwin binds both absolute cutoffs to the native attempt at create and checks them before native connection and GATT preparation. Cleanup is independent of these cutoffs. |
+| Root → worker Ready / OpenFailed | Open request ID, native generation if allocated, safe failure, typed initialization expiry, or effective write ceiling | The root checks evidence before sending Ready, and the worker checks again before accepting it. Ready precedes frames on the data path. OpenFailed begins release or reports failure while an independent close remains possible. |
 | Root → worker Frame | Native generation, frame sequence, owned bytes | One complete TX notification. It can arrive before a write result or without a write. |
 | Worker → root FrameConsumed | Acknowledged sequence | Return credit after subscriber delivery or idempotent retirement. Queueing in a worker stream does not return credit. Credit is separate from Companion disposition. |
-| Worker → root Write | Write ID, deadline and its Session timeout kind, owned bytes | At most one outstanding logical write. Check generation, time, length and capacity before native dispatch. |
+| Worker → root Write | Write ID, deadline and its Session timeout kind, owned bytes | At most one outstanding logical write. Check generation, time, length and capacity before native dispatch. Check command-path evidence before queuing the first write and again before native dispatch. Every Darwin method-channel write carries the same Session deadline in monotonic microseconds. The first also carries its evidence cutoff. Swift checks both before calling CoreBluetooth and records `notSubmitted` on expiry. |
 | Root → worker WriteResult | Write ID, native generation, success, safe failure, or typed deadline expiry | Resolve only the matching outstanding write. |
 | Root → worker Terminal | Native generation if allocated, safe reason, intentional shutdown identity when applicable | Stop ordinary I/O. On an unexpected remote disconnect, deliver the terminal stream signal ahead of related write-abort errors. Route intentional Quit teardown through the cancellation path below. |
 | Worker → root Close | Close request ID, unresolved write ID and intentional shutdown identity when applicable | Idempotent attempt close, dispatchable independently of pending open/write or data credit. |
@@ -400,10 +400,12 @@ before accepting any associated reply, including a Companion `ERR`, as the
 pending command's disposition, and again before committing command success
 if it had to wait for the local write. An associated reply processed at or
 after the cutoff produces the applicable timeout even if the native write
-already completed and the timer callback has yet to run. Session settles a
-still-current operation with the corresponding timeout whether the typed
-expiry or the Session timer is observed first. Deliver that outcome ahead
-of stream termination or aborted-I/O errors caused by the same expiry.
+already completed and the timer callback has yet to run. A terminal event,
+including a frame decode failure, also produces that timeout when observed
+at or after the applicable cutoff, including during startup delay. Session
+settles a still-current operation with the corresponding timeout whether
+the typed expiry or the Session timer is observed first. Deliver that
+outcome ahead of stream termination or aborted-I/O errors caused by the same expiry.
 Treat later signals for the settled operation as stale while continuing to
 observe cleanup. An earlier independent failure or explicit Cancel that
 already settled the operation retains its outcome.
@@ -444,8 +446,15 @@ Cancel Quit preserves a running scan or already admitted attempt and
 restores admission according to the normal coordinator policy. Prepare
 retired by the freeze stays retired.
 
-After shutdown intent, send worker Stop/Close and stop scanning. For a live
-device operation, the worker records attempt-scoped cancellation before
+After shutdown intent, send worker Stop/Close, stop scanning, and fence queued
+Opens, pending GATT preparation steps, and writes before native dispatch.
+Darwin reserves the attempt's synchronous fence token before queuing connection
+creation. The reservation does not acquire the peripheral. Stop uses that token
+to block creation, preparation and writes queued on the Flutter platform thread.
+Root deadline handling defers to the worker's Close once Stop sets the fence.
+A native service discovery callback reports its result to Dart. The root must
+check the preparation fence before requesting characteristic discovery.
+For a live device operation, the worker records attempt-scoped cancellation before
 asking root to tear down the connection. A direct host request for root
 teardown can start after acknowledgment of that same cancellation intent.
 Root and worker cleanup can then proceed in parallel. The root labels events
@@ -496,7 +505,13 @@ check for idle command processing and an empty reply queue, or a reset
 verified to clear pending commands and queued replies, are candidates.
 If no procedure or isolated endpoint can be qualified for the target, keep
 Start blocked. Retain the verified condition for that path only while
-exclusive ownership continues in the current runtime.
+exclusive ownership continues in the current runtime. A preliminary
+admission check keeps any hold covered by time-limited evidence in place
+so the native Open can carry the earliest required cutoff. The evidence
+must remain valid through the first native write, including any startup
+delay and bridge dwell after Ready. An unresolved BLE write advances its
+own path's verification boundary at settlement. Clearing the hold cannot
+make an observation from before that write valid for a later retry.
 
 While holding the shared device gate, the worker invalidates BLE
 verification before invoking a USB or TCP transport factory for Check or a
@@ -507,7 +522,9 @@ deployment evidence. USB metadata-only Refresh and offline operations
 leave verification intact. The shared gate serializes local attempts but
 remote work can continue after release. Returning to an invalidated BLE
 path requires fresh evidence of quiescence or reply isolation before
-Session creation or native connection. Keep any existing unresolved-command
+Session creation or native connection. For quiescence, require an
+observation after the potentially shared wired operation has settled.
+Keep any existing unresolved-command
 hold until the evidence requirement is met.
 
 Before queuing a BLE command for native submission, the worker marks
@@ -524,7 +541,9 @@ destination verification for USB and TCP Starts. If the target may share
 the affected command path, including when its independence is unknown,
 require independent evidence that the earlier work and queued replies
 cannot reach the selected endpoint. This check precedes recording
-registration, either factory, and native connection. A qualified independent
+registration, either factory, and native connection. When admission depends
+on time-limited evidence, recheck its earliest cutoff after wired Open and
+before the first command is handed to the adapter. A qualified independent
 target can proceed with its existing behavior and leaves the original
 restrictions in place. Path-wide proof of quiescence can clear the hold
 and destination restrictions it covers. Proof for one isolated endpoint

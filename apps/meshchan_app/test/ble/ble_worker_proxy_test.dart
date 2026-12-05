@@ -30,6 +30,28 @@ void main() {
     await next.close();
   });
 
+  test('expired evidence blocks worker Open with its own failure', () async {
+    final fixture = _Fixture();
+    final evidenceCutoff = fixture.clock.now() + const Duration(seconds: 1);
+    final proxy = await fixture.proxy(evidenceCutoff: evidenceCutoff);
+    proxy.frames.listen((_) {});
+    fixture.clock.current = evidenceCutoff;
+    await expectLater(
+      proxy.open(),
+      throwsA(
+        isA<BleBridgeTransportException>().having(
+          (error) => error.failure,
+          'failure',
+          BleBridgeFailure.evidenceExpired,
+        ),
+      ),
+    );
+    fixture.ordered.sendPort.send('barrier');
+    expect(await fixture.nextOrdered<String>(), 'barrier');
+    expect(await proxy.releaseObservation, BleBridgeReleaseFact.released);
+    await proxy.close();
+  });
+
   test(
     'early and identical frames retain separate credit and wire bytes',
     () async {
@@ -201,6 +223,237 @@ void main() {
     await proxy.close();
   });
 
+  test('Ready delivered at evidence expiry cannot start DEVICE_QUERY', () async {
+    final fixture = _Fixture();
+    final evidenceCutoff = fixture.clock.now() + const Duration(seconds: 1);
+    final proxy = await fixture.proxy(evidenceCutoff: evidenceCutoff);
+    final session = MeshCoreSession(transport: proxy, appName: 'Fixture');
+    final connecting = session.connect().then<Object>(
+      (info) => info,
+      onError: (Object error) => error,
+    );
+    unawaited(connecting.then((_) => fixture.ordered.sendPort.send('settled')));
+    final open = await fixture.nextOrdered<BleBridgeOpen>();
+    expect(open.evidenceCutoff, evidenceCutoff);
+    fixture.clock.current = evidenceCutoff;
+    fixture.ready(open);
+    // An incorrectly accepted Ready sends DEVICE_QUERY before Session settles.
+    expect(await fixture.nextOrdered<Object>(), 'settled');
+    expect(fixture.dispatches, isEmpty);
+    expect(fixture.opens, 0);
+    expect(
+      await connecting,
+      isA<MeshCoreSessionFailure>().having(
+        (error) => error.cause,
+        'cause',
+        isA<BleBridgeTransportException>().having(
+          (error) => error.failure,
+          'failure',
+          BleBridgeFailure.evidenceExpired,
+        ),
+      ),
+    );
+    final close = await fixture.nextControl<BleBridgeClose>();
+    expect(close.write, isNull);
+    fixture.replyRelease(close, BleBridgeReleaseFact.released);
+    await session.close();
+  });
+
+  test('expired evidence fences the first worker Write after Ready', () async {
+    final fixture = _Fixture();
+    final evidenceCutoff = fixture.clock.now() + const Duration(seconds: 1);
+    final proxy = await fixture.proxy(evidenceCutoff: evidenceCutoff);
+    proxy.frames.listen((_) {});
+    await fixture.open(proxy);
+    fixture.clock.current = evidenceCutoff;
+
+    final sending = proxy
+        .sendFrame(
+          encodeDeviceQuery(appTargetVersion: meshCoreSessionAppTargetVersion),
+        )
+        .then<Object?>((_) => null, onError: (Object error) => error);
+    fixture.ordered.sendPort.send('barrier');
+    expect(await fixture.nextOrdered<Object>(), 'barrier');
+    expect(fixture.dispatches, isEmpty);
+    expect(
+      await sending,
+      isA<BleBridgeTransportException>().having(
+        (error) => error.failure,
+        'failure',
+        BleBridgeFailure.evidenceExpired,
+      ),
+    );
+    final close = await fixture.nextControl<BleBridgeClose>();
+    expect(close.write, isNull);
+    fixture.replyRelease(close, BleBridgeReleaseFact.released);
+    await proxy.close();
+  });
+
+  for (final expired in [false, true]) {
+    test(
+      'worker classifies OpenFailed ${expired ? 'at' : 'before'} the cutoff',
+      () async {
+        final fixture = _Fixture();
+        final proxy = await fixture.proxy();
+        proxy.frames.listen((_) {});
+        final deadline = fixture.deadline(CompanionDeadlineKind.initialization);
+        final opening = expectLater(
+          proxy.openBefore(deadline),
+          throwsA(
+            expired
+                ? isA<CompanionDeadlineExpired>().having(
+                    (error) => error.kind,
+                    'kind',
+                    CompanionDeadlineKind.initialization,
+                  )
+                : isA<BleBridgeTransportException>().having(
+                    (error) => error.failure,
+                    'failure',
+                    BleBridgeFailure.io,
+                  ),
+          ),
+        );
+        final open = await fixture.nextOrdered<BleBridgeOpen>();
+        fixture.clock.current = expired
+            ? deadline.cutoff
+            : deadline.cutoff - const Duration(microseconds: 1);
+        open.replies.send(
+          BleBridgeOpenFailed(
+            runtime: open.runtime,
+            attempt: open.attempt,
+            sequence: 1,
+            nativeGeneration: _native,
+            request: open.request,
+            failure: BleBridgeFailure.io,
+          ),
+        );
+        await opening;
+        fixture.replyRelease(
+          await fixture.nextControl<BleBridgeClose>(),
+          BleBridgeReleaseFact.released,
+        );
+        await proxy.close();
+      },
+    );
+  }
+
+  for (final expired in [false, true]) {
+    for (final terminal in [false, true]) {
+      test(
+        'a ${terminal ? 'terminal' : 'failed write result'} ${expired ? 'at' : 'before'} the write cutoff',
+        () async {
+          final fixture = _Fixture();
+          final proxy = await fixture.proxy();
+          proxy.frames.listen((_) {}, onError: (Object _) {});
+          final open = await fixture.open(proxy);
+          final deadline = fixture.deadline(CompanionDeadlineKind.request);
+          final writing = expectLater(
+            proxy.sendFrameBefore(
+              Uint8List(1),
+              deadline: deadline,
+              commandId: 2,
+            ),
+            throwsA(
+              expired
+                  ? isA<CompanionDeadlineExpired>().having(
+                      (error) => error.kind,
+                      'kind',
+                      CompanionDeadlineKind.request,
+                    )
+                  : terminal
+                  ? isA<CompanionTransportDisconnected>()
+                  : isA<BleBridgeTransportException>().having(
+                      (error) => error.failure,
+                      'failure',
+                      BleBridgeFailure.io,
+                    ),
+            ),
+          );
+          final write = await fixture.nextOrdered<BleBridgeWrite>();
+          fixture.clock.current = expired
+              ? deadline.cutoff
+              : deadline.cutoff - const Duration(microseconds: 1);
+          open.replies.send(
+            terminal
+                ? BleBridgeTerminal(
+                    runtime: open.runtime,
+                    attempt: open.attempt,
+                    sequence: 2,
+                    nativeGeneration: _native,
+                    failure: BleBridgeFailure.disconnected,
+                  )
+                : BleBridgeWriteResult(
+                    runtime: open.runtime,
+                    attempt: open.attempt,
+                    sequence: 2,
+                    nativeGeneration: _native,
+                    write: write.write,
+                    failure: BleBridgeFailure.io,
+                  ),
+          );
+          await writing;
+          final close = await fixture.nextControl<BleBridgeClose>();
+          expect(close.write, write.write);
+          fixture.replyRelease(
+            close,
+            BleBridgeReleaseFact.released,
+            submission: BleWriteSubmission.submitted,
+          );
+          await proxy.close();
+          expect(fixture.settlements, [
+            (write.write, BlePathWriteDisposition.uncertain),
+          ]);
+        },
+      );
+    }
+  }
+
+  test(
+    'late disconnect reports a response timeout after native write success',
+    () async {
+      final fixture = _Fixture();
+      final proxy = await fixture.proxy();
+      final streamError = Completer<Object>();
+      proxy.frames.listen((_) {}, onError: streamError.complete);
+      final open = await fixture.open(proxy);
+      final deadline = fixture.deadline(CompanionDeadlineKind.initialization);
+      final writing = proxy.sendFrameBefore(
+        Uint8List(1),
+        deadline: deadline,
+        commandId: 2,
+      );
+      final write = await fixture.nextOrdered<BleBridgeWrite>();
+      open.replies.send(fixture.writeResult(open, write));
+      await writing;
+      fixture.clock.current = deadline.cutoff;
+      open.replies.send(
+        BleBridgeTerminal(
+          runtime: open.runtime,
+          attempt: open.attempt,
+          sequence: 3,
+          nativeGeneration: _native,
+          failure: BleBridgeFailure.disconnected,
+        ),
+      );
+      expect(
+        await streamError.future,
+        isA<CompanionDeadlineExpired>().having(
+          (error) => error.kind,
+          'kind',
+          CompanionDeadlineKind.initialization,
+        ),
+      );
+      final close = await fixture.nextControl<BleBridgeClose>();
+      expect(close.write, write.write);
+      fixture.replyRelease(
+        close,
+        BleBridgeReleaseFact.released,
+        submission: BleWriteSubmission.submitted,
+      );
+      await proxy.close();
+    },
+  );
+
   test(
     'late WriteResult keeps the submitted command until close facts',
     () async {
@@ -369,6 +622,7 @@ final class _Fixture {
   late final BleWorkerBridge bridge;
   late BleBridgeAttach attachment;
   final dispatches = <int>[];
+  int opens = 0;
   final settlements = <(int, BlePathWriteDisposition)>[];
   final retiredEvent = Completer<void>();
   bool retired = false;
@@ -386,7 +640,7 @@ final class _Fixture {
     return _control.current as T;
   }
 
-  Future<BleWorkerProxy> proxy() async {
+  Future<BleWorkerProxy> proxy({Duration? evidenceCutoff}) async {
     if (_lease == 0) attachment = await nextOrdered<BleBridgeAttach>();
     final lease = ++_lease;
     final target = BleTarget(selectionId: 'private-test-selection');
@@ -420,6 +674,9 @@ final class _Fixture {
     expect((await nextOrdered<BleBridgeCommit>()).scope, scope);
     return bridge.createTransport(
       grant,
+      evidenceCutoff:
+          evidenceCutoff ?? clock.now() + const Duration(minutes: 1),
+      onOpened: () => opens++,
       onWriteDispatched: dispatches.add,
       onWriteSettled: (write, fact) => settlements.add((write, fact)),
     );

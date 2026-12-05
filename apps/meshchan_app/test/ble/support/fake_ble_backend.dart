@@ -61,10 +61,14 @@ final class FakeBleBackend implements BleBackend {
     required int generation,
     required int scanGeneration,
     required int peripheral,
+    Duration? initializationCutoff,
+    Duration? evidenceCutoff,
   }) => _adapter.createConnection(
     generation: generation,
     scanGeneration: scanGeneration,
     peripheral: peripheral,
+    initializationCutoff: initializationCutoff,
+    evidenceCutoff: evidenceCutoff,
   );
 }
 

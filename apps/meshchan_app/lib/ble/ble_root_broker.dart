@@ -45,6 +45,7 @@ final class BleRootBroker {
   Future<void> retire({required bool peerLost}) {
     _retiring = true;
     _preflight = null;
+    _active?._transport?._fencePreparation();
     _binding.stop();
     if (peerLost && !_forceClose) {
       _forceClose = true;
@@ -149,6 +150,9 @@ final class BleRootBroker {
 
   void _open(BleBridgeOpen open) {
     if (open.runtime != _endpoint.runtime) return;
+    // On normal Stop or Quit, Close owns the outcome for queued Opens.
+    // Leaving the attempt unclaimed lets Close prove no native submission.
+    if (_retiring && !_forceClose) return;
     final active = _active;
     if (open.attempt <= _highestAttempt) {
       if (active?.attempt == open.attempt) {
@@ -182,11 +186,14 @@ final class BleRootBroker {
       attempt.fault(BleBridgeFailure.stale);
     } else if (!_binding.beforeCutoff(open.cutoff)) {
       attempt.fault(BleBridgeFailure.expired);
+    } else if (!_binding.beforeCutoff(open.evidenceCutoff)) {
+      attempt.fault(BleBridgeFailure.evidenceExpired);
     } else {
       final transport = _binding._claimWorkerConnection(
         grant.target,
         path: grant.path,
         cutoff: open.cutoff,
+        evidenceCutoff: open.evidenceCutoff,
         outstandingWorkerFrames: () => attempt.outstandingFrames,
       );
       if (transport == null) {
@@ -323,9 +330,13 @@ final class _RootAttempt {
   Future<void> _openNative(BleGattTransport transport) async {
     try {
       await transport.open();
-      if (_closing) return;
+      if (_closing || _owner._retiring) return;
       if (!_owner._binding.beforeCutoff(_open.cutoff)) {
         fault(BleBridgeFailure.expired);
+        return;
+      }
+      if (!_owner._binding.beforeCutoff(_open.evidenceCutoff)) {
+        fault(BleBridgeFailure.evidenceExpired);
         return;
       }
       _ready = true;
@@ -346,7 +357,7 @@ final class _RootAttempt {
   }
 
   void _sendFrame(Uint8List frame) {
-    if (_closing) return;
+    if (_closing || (_owner._retiring && !_ready)) return;
     if (!_ready || outstandingFrames >= BleGattTransport.receiveLimit) {
       fault(BleBridgeFailure.protocol);
       return;
@@ -401,6 +412,9 @@ final class _RootAttempt {
     }
     final record = _write = _RootWrite(request.write, request.timeout);
     _highestWrite = request.write;
+    // Keep the write and its sequence correlated, with no native operation.
+    // During retirement the worker's Close determines the cancellation outcome.
+    if (_owner._retiring) return;
     if (!_owner._binding.beforeCutoff(request.cutoff)) {
       fault(BleBridgeFailure.expired);
       return;
@@ -430,7 +444,7 @@ final class _RootAttempt {
       await sending;
       if (_closing) return;
       if (!_owner._binding.beforeCutoff(request.cutoff)) {
-        fault(BleBridgeFailure.expired);
+        if (!_owner._retiring) fault(BleBridgeFailure.expired);
         return;
       }
       _reportWrite(record);
@@ -584,6 +598,8 @@ final class _RootAttempt {
   static BleBridgeFailure _project(Object error) => switch (error) {
     BleGattException(failure: BleGattFailure.deadline) =>
       BleBridgeFailure.expired,
+    BleGattException(failure: BleGattFailure.evidenceExpired) =>
+      BleBridgeFailure.evidenceExpired,
     BleGattException(failure: BleGattFailure.disconnected) =>
       BleBridgeFailure.disconnected,
     BleGattException(

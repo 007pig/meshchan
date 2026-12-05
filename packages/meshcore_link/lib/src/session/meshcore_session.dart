@@ -397,7 +397,7 @@ final class MeshCoreSession {
       _subscription = _transport.frames.listen(
         _receive,
         onError: _transportError,
-        onDone: () => _fail(_failure(MeshCoreSessionFailureKind.disconnected)),
+        onDone: () => _transportError(null, StackTrace.current),
       );
       if (_initializationDeadline case final deadline?) {
         if (_state == MeshCoreSessionState.opening) {
@@ -557,11 +557,20 @@ final class MeshCoreSession {
     return true;
   }
 
-  void _transportError(Object error, StackTrace stack) {
+  CompanionDeadline? get _activeDeadline =>
+      _pending?.deadline ??
+      switch (_state) {
+        MeshCoreSessionState.opening ||
+        MeshCoreSessionState.initializing => _initializationDeadline,
+        _ => null,
+      };
+
+  void _transportError(Object? error, StackTrace stack) {
+    if (error is! CompanionDeadlineExpired && _expire(_activeDeadline)) return;
     final kind = switch (error) {
       CompanionDeadlineExpired(:final kind) when _deadlineTransport != null =>
         _timeoutKind(kind),
-      CompanionTransportDisconnected() =>
+      null || CompanionTransportDisconnected() =>
         MeshCoreSessionFailureKind.disconnected,
       _ => MeshCoreSessionFailureKind.transport,
     };
@@ -594,7 +603,9 @@ final class MeshCoreSession {
     try {
       response = decodeCompanionResponse(content);
     } on CompanionProtocolException catch (error, stack) {
-      _fail(_failure(MeshCoreSessionFailureKind.protocol, error, stack));
+      if (!_expire(_activeDeadline)) {
+        _fail(_failure(MeshCoreSessionFailureKind.protocol, error, stack));
+      }
       return;
     }
     // One observation per decoded input, independent of command matching and

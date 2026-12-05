@@ -120,6 +120,8 @@ final class BleWorkerBridge {
 
   BleWorkerProxy createTransport(
     BleBridgeGrant grant, {
+    required Duration evidenceCutoff,
+    required void Function() onOpened,
     required void Function(int write) onWriteDispatched,
     required void Function(int write, BlePathWriteDisposition disposition)
     onWriteSettled,
@@ -137,6 +139,8 @@ final class BleWorkerBridge {
       this,
       grant,
       ++_lastAttempt,
+      evidenceCutoff,
+      onOpened,
       onWriteDispatched,
       onWriteSettled,
     );
@@ -232,6 +236,8 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     this._peer,
     this._grant,
     this._attempt,
+    this._evidenceCutoff,
+    this._onOpened,
     this._onWriteDispatched,
     this._onWriteSettled,
   ) {
@@ -255,6 +261,8 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
   final BleWorkerBridge _peer;
   final BleBridgeGrant _grant;
   final int _attempt;
+  final Duration _evidenceCutoff;
+  final void Function() _onOpened;
   final void Function(int write) _onWriteDispatched;
   final void Function(int write, BlePathWriteDisposition disposition)
   _onWriteSettled;
@@ -307,9 +315,16 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
         const BleBridgeTransportException(BleBridgeFailure.protocol),
       );
     }
-    if (deadlineClock.now() >= deadline.cutoff) {
+    final now = deadlineClock.now();
+    if (now >= deadline.cutoff) {
       close().ignore();
       return Future.error(CompanionDeadlineExpired(deadline.kind));
+    }
+    if (now >= _evidenceCutoff) {
+      close().ignore();
+      return Future.error(
+        const BleBridgeTransportException(BleBridgeFailure.evidenceExpired),
+      );
     }
     final pending = _opening = _OpenWaiter(deadline);
     final replies = _dataReplies = ReceivePort('BLE attempt data');
@@ -322,6 +337,7 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
         request: _openRequest,
         sequence: ++_lastOutgoing,
         cutoff: deadline.cutoff,
+        evidenceCutoff: _evidenceCutoff,
         replies: replies.sendPort,
       ),
     );
@@ -362,9 +378,14 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
         const BleBridgeTransportException(BleBridgeFailure.capacity),
       );
     }
-    if (deadlineClock.now() >= deadline.cutoff) {
+    final now = deadlineClock.now();
+    if (now >= deadline.cutoff) {
       close().ignore();
       return Future.error(CompanionDeadlineExpired(deadline.kind));
+    }
+    if (_lastWrite == 0 && now >= _evidenceCutoff) {
+      close().ignore();
+      return Future.error(_transportError(BleBridgeFailure.evidenceExpired));
     }
     _lastCommand = commandId;
     final pending = _command = _ProxyWrite(deadline, commandId, ++_lastWrite);
@@ -452,6 +473,11 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
         final shutdown = message.shutdown;
         if (shutdown != null && shutdown != _closeIdentity) {
           _protocolFailure();
+        } else if (_command case final pending?
+            when shutdown == null &&
+                !pending.semanticResponse &&
+                deadlineClock.now() >= pending.deadline.cutoff) {
+          _expire(pending);
         } else {
           _fail(
             _transportError(message.failure),
@@ -472,13 +498,22 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
       return;
     }
     _nativeGeneration = message.nativeGeneration;
-    if (deadlineClock.now() >= pending.deadline.cutoff) {
+    final now = deadlineClock.now();
+    if (now >= pending.deadline.cutoff) {
       _expire(pending);
+      return;
+    }
+    if (now >= _evidenceCutoff) {
+      _fail(
+        _transportError(BleBridgeFailure.evidenceExpired),
+        notifySubscriber: false,
+      );
       return;
     }
     _opening = null;
     _sendLimit = message.sendLimit;
     pending.timer?.cancel();
+    _onOpened();
     pending.result.complete();
   }
 
@@ -489,7 +524,8 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
       return;
     }
     _nativeGeneration = message.nativeGeneration;
-    if (message.failure == BleBridgeFailure.expired) {
+    if (message.failure == BleBridgeFailure.expired ||
+        deadlineClock.now() >= pending.deadline.cutoff) {
       _expire(pending);
     } else {
       _fail(_transportError(message.failure), notifySubscriber: false);
@@ -541,10 +577,10 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
       }
     } else if (message.failure == BleBridgeFailure.expired) {
       _protocolFailure();
-    } else if (message.failure case final failure?) {
-      _fail(_transportError(failure), notifySubscriber: false);
     } else if (deadlineClock.now() >= pending.deadline.cutoff) {
       _expire(pending);
+    } else if (message.failure case final failure?) {
+      _fail(_transportError(failure), notifySubscriber: false);
     } else {
       pending.timer?.cancel();
       pending.result.complete();
@@ -554,7 +590,9 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
 
   void _expire(_DeadlineWaiter pending) => _fail(
     CompanionDeadlineExpired(pending.deadline.kind),
-    notifySubscriber: false,
+    // A native write may have succeeded while the Session still awaits its
+    // response. Deliver the timeout on the stream if the waiter is settled.
+    notifySubscriber: pending.result.isCompleted,
   );
 
   Object _transportError(BleBridgeFailure reason) =>

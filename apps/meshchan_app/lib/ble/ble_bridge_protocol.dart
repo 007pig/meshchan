@@ -30,6 +30,7 @@ enum BleBridgeFailure {
   io,
   closed,
   expired,
+  evidenceExpired,
 }
 
 enum BleBridgeTimeout { initialization, request }
@@ -150,12 +151,14 @@ final class BleBridgeOpen extends BleBridgeOperation {
     required this.request,
     required super.sequence,
     required this.cutoff,
+    required this.evidenceCutoff,
     required this.replies,
   }) : super(runtime: grant.scope.runtime, nativeGeneration: null);
 
   final BleBridgeGrant grant;
   final int request;
   final Duration cutoff;
+  final Duration evidenceCutoff;
   final SendPort replies;
 }
 

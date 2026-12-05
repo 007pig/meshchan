@@ -64,25 +64,30 @@ extension _WorkerBleAdmission on WorkerDispatcher {
         cutoff: work.cutoff,
       );
       if (!identical(_blePreparation, work)) return;
-      if (bleClock.now() >= work.cutoff) {
-        _retirePreparation(CoordinationFault.bleAdmissionTimeout);
-      } else if (!_commandPaths.admitBle(grant)) {
-        _retirePreparation(CoordinationFault.commandPathUnverified);
-      } else {
-        work.grant = grant;
-        _reply(
-          work.requestId,
-          value: BleStartPrepared(work.scope, work.cutoff),
-        );
-      }
-    } catch (_) {
+      _requireBleEvidence(grant);
+      work.grant = grant;
+      _reply(work.requestId, value: BleStartPrepared(work.scope, work.cutoff));
+    } catch (error) {
       if (identical(_blePreparation, work)) {
         _retirePreparation(
           bleClock.now() >= work.cutoff
               ? CoordinationFault.bleAdmissionTimeout
+              : error is RuntimeFault
+              ? error.host ?? CoordinationFault.bleSelectionUnavailable
               : CoordinationFault.bleSelectionUnavailable,
         );
       }
+    }
+  }
+
+  void _requireBleEvidence(BleBridgeGrant grant) {
+    final admitted = _commandPaths.admitBle(grant);
+    // Provider evaluation may span the cutoff before the timer can run.
+    if (bleClock.now() >= grant.cutoff) {
+      throw const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout);
+    }
+    if (!admitted) {
+      throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
     }
   }
 
@@ -109,25 +114,24 @@ extension _WorkerBleAdmission on WorkerDispatcher {
     }
     try {
       _validateStart(work.start, ble: true);
-      if (bleClock.now() >= work.cutoff) {
-        throw const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout);
-      }
-      if (!_commandPaths.admitBle(grant)) {
-        throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
-      }
+      _requireBleEvidence(grant);
       _ble!.commit(grant);
       work.timer.cancel();
       _blePreparation = null;
       _startDevice(work.start, work.scope.lease, prepared: work);
       _reply(requestId, value: const Accepted());
     } catch (error) {
+      final fault =
+          error is BleBridgeTransportException &&
+              error.failure == BleBridgeFailure.expired
+          ? const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout)
+          : RuntimeFault.from(error);
       if (identical(_blePreparation, work)) {
         _retirePreparation(
-          RuntimeFault.from(error).host ??
-              CoordinationFault.bleSelectionUnavailable,
+          fault.host ?? CoordinationFault.bleSelectionUnavailable,
         );
       }
-      _reply(requestId, error: error);
+      _reply(requestId, error: fault);
     }
   }
 
@@ -175,7 +179,7 @@ final class _BlePreparation {
   final BleBridgeScope scope;
   final Duration cutoff;
   final completion = Completer<void>();
-  late final Timer timer;
+  late Timer timer;
   BleBridgeGrant? grant;
   CoordinationFault? retirement;
 }

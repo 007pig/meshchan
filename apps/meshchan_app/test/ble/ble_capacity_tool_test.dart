@@ -672,7 +672,8 @@ final class _NativeRun {
       'generation': generation,
       'peripheral': 12,
     });
-    (await request('discover')).reply([
+    (await request('discoverServices')).reply();
+    (await request('discoverCharacteristics')).reply([
       {
         'instance': 20,
         'uuid': BleDiscoveryOwner.companionService,

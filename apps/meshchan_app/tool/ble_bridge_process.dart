@@ -388,7 +388,13 @@ final class _CompanionBackend implements BleBackend {
     required int generation,
     required int scanGeneration,
     required int peripheral,
+    Duration? initializationCutoff,
+    Duration? evidenceCutoff,
   }) async {
+    require(
+      initializationCutoff != null && evidenceCutoff != null,
+      'bridged Open supplies native initialization and evidence cutoffs',
+    );
     nativeCalls++;
     final recorded = Process.runSync('/usr/bin/sqlite3', [
       '-readonly',
@@ -416,6 +422,9 @@ final class _CompanionBackend implements BleBackend {
 }
 
 final class _CompanionConnection implements BleConnection {
+  @override
+  void fenceDispatch() {}
+
   _CompanionConnection(
     this.backend,
     this.generation,
@@ -457,7 +466,10 @@ final class _CompanionConnection implements BleConnection {
   );
 
   @override
-  Future<List<BleGattService>> discover() async => [
+  Future<void> discoverServices() async {}
+
+  @override
+  Future<List<BleGattService>> discoverCharacteristics() async => [
     BleGattService(
       instance: 1,
       uuid: BleDiscoveryOwner.companionService,
@@ -517,8 +529,14 @@ final class _CompanionConnection implements BleConnection {
   Future<void> write(
     int operation,
     BleGattCharacteristic characteristic,
-    Uint8List bytes,
-  ) async {
+    Uint8List bytes, {
+    Duration? writeCutoff,
+    Duration? evidenceCutoff,
+  }) async {
+    require(
+      writeCutoff != null,
+      'every bridged write carries its Session cutoff',
+    );
     _submitted.add(operation);
     require(bytes.length <= 176, 'one complete inner frame');
     switch (bytes.first) {

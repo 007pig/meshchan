@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
@@ -122,7 +123,7 @@ final class WorkerDispatcher {
   final _maintenanceWork = <Future<void>>{};
   OperationSnapshot? _operation;
   bool _stop = false, _stopApplied = false, _paused = false, _closing = false;
-  bool _releaseReported = false;
+  bool _shutdownSettled = false, _releaseReported = false;
   bool _bootstrapSettled = false;
   int _sequence = 0, _lastId = 0;
   DraftDecision? _decision;
@@ -675,11 +676,11 @@ final class WorkerDispatcher {
         _ble?.markShutdown(id);
         _stopNow();
         if (_shutdown != null) {
-          if (_rootRetired) {
+          if (_rootRetired && _shutdownRequest == null) {
             // Root retirement can start local cleanup before the controller
             // sends its formal shutdown request.
             _shutdownRequest = id;
-            if (_releaseReported) _reportShutdown(id);
+            if (_shutdownSettled) _reportShutdown(id);
             return;
           }
           _reply(
@@ -753,14 +754,28 @@ final class WorkerDispatcher {
     CompanionTransportFactory wired,
     _BlePreparation? prepared,
   ) {
-    _revalidatePath(target, prepared);
     if (prepared == null) {
-      _commandPaths.otherStarting(target);
-      return wired(target);
+      if (!_commandPaths.otherStarting(target)) {
+        throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
+      }
+      final cutoff = _commandPaths.wiredEvidenceCutoff;
+      final transport = wired(target);
+      if (cutoff == null) return transport;
+      return switch (transport) {
+        DeadlineCompanionTransport() => _WiredEvidenceDeadlineTransport(
+          transport,
+          bleClock,
+          cutoff,
+        ),
+        _ => _WiredEvidenceTransport(transport, bleClock, cutoff),
+      };
     }
     final grant = prepared.grant!;
+    final evidence = _verifyBlePath(grant);
     final proxy = _ble!.createTransport(
       grant,
+      evidenceCutoff: evidence.validUntil,
+      onOpened: () => _commandPaths.bleOpened(evidence),
       onWriteDispatched: (id) => _commandPaths.bleWriteDispatched(grant, id),
       onWriteSettled: (id, disposition) =>
           _commandPaths.bleWriteSettled(grant, id, disposition),
@@ -778,14 +793,15 @@ final class WorkerDispatcher {
     return proxy;
   }
 
-  void _revalidatePath(ConnectionTarget target, _BlePreparation? prepared) {
-    final allowed = prepared == null
-        ? _commandPaths.admitOther(target)
-        : _commandPaths.bleStarting(prepared.grant!);
-    if (!allowed) {
+  void _verifyWiredPath(ConnectionTarget target) {
+    if (!_commandPaths.admitOther(target)) {
       throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
     }
   }
+
+  BleOpenEvidence _verifyBlePath(BleBridgeGrant grant) =>
+      _commandPaths.bleOpenEvidence(grant) ??
+      (throw const RuntimeFault(host: CoordinationFault.commandPathUnverified));
 
   void _startDevice(
     DeviceStartRequest request,
@@ -805,7 +821,13 @@ final class WorkerDispatcher {
           ),
           lease: lease,
           prepared: prepared,
-          beforeRecording: () => _revalidatePath(request.target, prepared),
+          beforeRecording: () {
+            if (prepared == null) {
+              _verifyWiredPath(request.target);
+            } else {
+              _verifyBlePath(prepared.grant!);
+            }
+          },
         );
       case StartDeviceCheck():
         _lastCheckId = request.id;
@@ -850,7 +872,7 @@ final class WorkerDispatcher {
           completion.complete();
         },
         onError: (Object _, StackTrace _) {
-          gate.settle(lease, released: false);
+          _settleDeviceLease(lease, released: false);
           _phase = RuntimePhase.fault;
           _error = const RuntimeFault(
             host: CoordinationFault.observationFailed,
@@ -861,6 +883,15 @@ final class WorkerDispatcher {
         },
       ),
     );
+  }
+
+  void _settleDeviceLease(
+    int lease, {
+    required bool released,
+    bool lateEvidence = false,
+  }) {
+    if (lease == gate.generation) _commandPaths.otherSettled();
+    gate.settle(lease, released: released, lateEvidence: lateEvidence);
   }
 
   bool get _offlineOwnerReady =>
@@ -950,7 +981,7 @@ final class WorkerDispatcher {
   ) async {
     await check.run();
     if (prepared != null) _ble!.retirePreflight(prepared.scope);
-    gate.settle(
+    _settleDeviceLease(
       lease,
       released: check.snapshot.released,
       lateEvidence: prepared != null,
@@ -1162,7 +1193,7 @@ final class WorkerDispatcher {
       if (attempt.prepared case final prepared?) {
         _ble!.retirePreflight(prepared.scope);
       }
-      gate.settle(
+      _settleDeviceLease(
         attempt.lease,
         released: released,
         lateEvidence: attempt.prepared != null,
@@ -1277,6 +1308,11 @@ final class WorkerDispatcher {
   void _reportShutdown(int id) =>
       send(ReleaseReport(bootstrap.generation, id, snapshot, _releaseReported));
 
+  void _settleShutdown() {
+    _shutdownSettled = true;
+    if (_shutdownRequest case final id?) _reportShutdown(id);
+  }
+
   Future<void> _close() async {
     _closing = true;
     await _opening;
@@ -1286,15 +1322,14 @@ final class WorkerDispatcher {
     while (_maintenanceWork.isNotEmpty) {
       await Future.wait(_maintenanceWork.toList());
     }
-    if ((!_rootRetired && gate.state != DeviceGateState.free) ||
-        _owner == OwnerFact.unknown) {
+    if (gate.state != DeviceGateState.free || _owner == OwnerFact.unknown) {
       _phase = RuntimePhase.fault;
       _error ??= const RuntimeFault(
         host: CoordinationFault.releaseUnconfirmed,
         cleanupUnconfirmed: true,
       );
       _emit();
-      if (_shutdownRequest case final id?) _reportShutdown(id);
+      _settleShutdown();
       return; // Preserve owner and control port in quarantine.
     }
     _phase = RuntimePhase.closing;
@@ -1327,7 +1362,7 @@ final class WorkerDispatcher {
     if (_releaseReported) _ble?.dispose();
     _phase = _releaseReported ? RuntimePhase.closed : RuntimePhase.fault;
     _emit();
-    if (_shutdownRequest case final id?) _reportShutdown(id);
+    _settleShutdown();
     // Only an explicit main acknowledgement closes the receive port. onExit on
     // another port can therefore never outrun the trusted release report.
   }
@@ -1344,4 +1379,86 @@ final class _RecordingAttempt {
   final int id, lease;
   final _BlePreparation? prepared;
   bool canceled = false;
+}
+
+/// Keeps the proof used for wired admission through asynchronous Open and the
+/// first handoff to the adapter, including a configured Session startup delay.
+base class _WiredEvidenceTransport<T extends CompanionTransport>
+    implements CompanionTransport {
+  _WiredEvidenceTransport(this._transport, this._clock, this._cutoff);
+
+  final T _transport;
+  final CompanionDeadlineClock _clock;
+  final Duration _cutoff;
+  bool _sentFirstCommand = false;
+
+  @override
+  Stream<Uint8List> get frames => _transport.frames;
+
+  @override
+  Future<void> open() => _open(_transport.open);
+
+  Future<void> _open(Future<void> Function() open) async {
+    _requireEvidence();
+    await open();
+    _requireEvidence();
+  }
+
+  @override
+  Future<void> sendFrame(Uint8List content) {
+    _beforeSend();
+    return _transport.sendFrame(content);
+  }
+
+  void _beforeSend() {
+    if (_sentFirstCommand) return;
+    _requireEvidence();
+    _sentFirstCommand = true;
+  }
+
+  void _requireEvidence() {
+    if (_clock.now() >= _cutoff) {
+      throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
+    }
+  }
+
+  @override
+  Future<void> close() => _transport.close();
+}
+
+final class _WiredEvidenceDeadlineTransport
+    extends _WiredEvidenceTransport<DeadlineCompanionTransport>
+    implements DeadlineCompanionTransport {
+  _WiredEvidenceDeadlineTransport(super.transport, super.clock, super.cutoff);
+
+  int? _dispatchedCommand;
+
+  @override
+  CompanionDeadlineClock get deadlineClock => _transport.deadlineClock;
+
+  @override
+  Future<void> openBefore(CompanionDeadline deadline) =>
+      _open(() => _transport.openBefore(deadline));
+
+  @override
+  Future<void> sendFrameBefore(
+    Uint8List content, {
+    required CompanionDeadline deadline,
+    required int commandId,
+  }) {
+    _beforeSend();
+    _dispatchedCommand = commandId;
+    return _transport.sendFrameBefore(
+      content,
+      deadline: deadline,
+      commandId: commandId,
+    );
+  }
+
+  @override
+  void commandSettled(int commandId, CompanionCommandDisposition disposition) {
+    if (_dispatchedCommand != commandId) return;
+    _dispatchedCommand = null;
+    _transport.commandSettled(commandId, disposition);
+  }
 }

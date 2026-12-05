@@ -81,12 +81,28 @@ void _decodeVoid(Object? value) {
   if (value != null) throw _protocolFailure;
 }
 
-BleFailure? _decodeCreateRejection(Object? value, int generation) {
-  if (value == null) return null;
+({BleFailure? rejected, (int, int)? fence}) _decodeConnectionReceipt(
+  Object? value,
+  int generation, {
+  required bool requireFence,
+}) {
+  if (value == null && !requireFence) return (rejected: null, fence: null);
   final fields = _fields(value);
   _checkVersion(fields);
   if (_positive(fields['generation']) != generation) throw _protocolFailure;
-  return _decodeEnum(BleFailure.values, fields['rejected']);
+  if (fields.containsKey('rejected')) {
+    return (
+      rejected: _decodeEnum(BleFailure.values, fields['rejected']),
+      fence: null,
+    );
+  }
+  return (
+    rejected: null,
+    fence: (
+      _positive(fields['dispatchToken']),
+      _positive(fields['fenceDispatchAddress']),
+    ),
+  );
 }
 
 void _checkVersion(Map<Object?, Object?> fields) {

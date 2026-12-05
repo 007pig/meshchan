@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/ble/ble_backend.dart';
@@ -10,12 +11,319 @@ import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
+import 'package:meshchan_core/meshchan_core.dart'
+    show
+        CoreErrorCode,
+        CoreException,
+        CoreStorage,
+        DiagnosticHistory,
+        StorageState;
 import 'package:meshcore_link/meshcore_link.dart';
 
 import '../../tool/diagnostic_fixture.dart' show diagnosticRequest;
+import '../../tool/device_fixture.dart' show DeviceFixtureTransport;
 import 'support/fake_ble_backend.dart';
 
 void main() {
+  for (final expired in [false, true]) {
+    test(
+      'wired Check rechecks evidence after connecting, expired=$expired',
+      () async {
+        final openBarrier = Completer<void>();
+        final transport = DeviceFixtureTransport(openBarrier: openBarrier);
+        final fixture = await _WorkerFixture.start(
+          createCheckTransport: (_) => transport,
+        );
+        try {
+          await fixture.leaveUnresolvedBleWrite();
+          final cutoff = fixture.clock.now() + const Duration(seconds: 30);
+          final settled = fixture.events.stream
+              .where(
+                (event) =>
+                    event is SnapshotEvent &&
+                    event.snapshot.deviceCheck?.id == 2 &&
+                    event.snapshot.deviceCheck!.settled,
+              )
+              .cast<SnapshotEvent>()
+              .first;
+          final check = fixture.send(
+            StartDeviceCheck(
+              2,
+              TcpTarget(host: 'mesh.local', port: 5000),
+              const DeviceCheckOptions(),
+            ),
+          );
+          expect((await fixture.reply(check)).value, isA<Accepted>());
+          await transport.opened.future;
+          fixture.clock.current =
+              cutoff -
+              (expired ? Duration.zero : const Duration(microseconds: 1));
+          openBarrier.complete();
+          final outcome = (await settled).snapshot.deviceCheck!;
+          expect(
+            transport.sent.map((frame) => frame.first),
+            expired ? isEmpty : [0x16, 0x01],
+          );
+          expect(outcome.failure?.kind, expired ? 'transport' : isNull);
+          expect(outcome.sessionCleanup, DeviceCleanup.succeeded);
+          expect(transport.closes, 1);
+        } finally {
+          if (!openBarrier.isCompleted) openBarrier.complete();
+          await fixture.close();
+        }
+      },
+    );
+  }
+
+  test('wired startup delay cannot outlive required evidence', () async {
+    late final _DeadlineCheckTransport transport;
+    final fixture = await _WorkerFixture.start(
+      createCheckTransport: (_) => transport,
+    );
+    transport = _DeadlineCheckTransport(fixture.clock);
+    try {
+      await fixture.leaveUnresolvedBleWrite();
+      final cutoff = fixture.clock.now() + const Duration(seconds: 30);
+      final snapshots = fixture.events.stream
+          .where(
+            (event) =>
+                event is SnapshotEvent && event.snapshot.deviceCheck?.id == 2,
+          )
+          .cast<SnapshotEvent>()
+          .map((event) => event.snapshot.deviceCheck!);
+      final initializing = snapshots.firstWhere(
+        (check) => check.state == MeshCoreSessionState.initializing,
+      );
+      final settled = snapshots.firstWhere((check) => check.settled);
+      final id = fixture.send(
+        StartDeviceCheck(
+          2,
+          TcpTarget(host: 'mesh.local', port: 5000),
+          const DeviceCheckOptions(
+            initializationSeconds: 60,
+            startupMilliseconds: 30000,
+          ),
+        ),
+      );
+      expect((await fixture.reply(id)).value, isA<Accepted>());
+      await initializing;
+      expect(
+        transport.openDeadline?.cutoff,
+        cutoff + const Duration(seconds: 30),
+      );
+      fixture.clock.current = cutoff;
+      fixture.clock.fireDue();
+      final outcome = await settled;
+      expect(transport.sent, isEmpty);
+      expect(transport.dispositions, isEmpty);
+      expect(outcome.failure?.kind, 'transport');
+      expect(outcome.sessionCleanup, DeviceCleanup.succeeded);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test(
+    'worker invalidates BLE evidence observed before its wired Check settled',
+    () async {
+      final openBarrier = Completer<void>();
+      final transport = DeviceFixtureTransport(openBarrier: openBarrier);
+      Duration? observedAt;
+      final fixture = await _WorkerFixture.start(
+        createCheckTransport: (_) => transport,
+        evidenceObservedAt: () => observedAt,
+      );
+      final check = fixture.send(
+        StartDeviceCheck(
+          1,
+          TcpTarget(host: 'mesh.local', port: 5000),
+          const DeviceCheckOptions(),
+        ),
+      );
+      expect((await fixture.reply(check)).value, isA<Accepted>());
+      await transport.opened.future;
+      fixture.clock.current += const Duration(seconds: 1);
+      observedAt = fixture.clock.now();
+      fixture.clock.current += const Duration(seconds: 1);
+      final settled = fixture.events.stream.firstWhere(
+        (event) =>
+            event is SnapshotEvent &&
+            event.snapshot.gate == DeviceGateState.free,
+      );
+      openBarrier.complete();
+      await settled;
+      expect(transport.sent, hasLength(2));
+
+      final cutoff = fixture.clock.now() + const Duration(seconds: 2);
+      final next = fixture.send(PrepareBleStart(fixture.check(2), cutoff));
+      fixture.approve(await fixture.next<BleBridgePreflight>());
+      expect(
+        (await fixture.reply(next)).error?.host,
+        CoordinationFault.commandPathUnverified,
+      );
+      await fixture.next<BleBridgeRetirePreflight>();
+      await fixture.close();
+    },
+  );
+
+  test(
+    'BLE retirement preserves SQLite ownership during failed wired cleanup',
+    () async {
+      final closeBarrier = Completer<void>();
+      final transport = DeviceFixtureTransport(
+        closeBarrier: closeBarrier,
+        failClose: true,
+      );
+      late final CoreStorage storage;
+      final fixture = await _WorkerFixture.start(
+        createCheckTransport: (_) => transport,
+        openStorage: (directory) async {
+          storage = await CoreStorage.open(dataDirectory: directory);
+          return storage;
+        },
+      );
+      try {
+        final check = fixture.send(
+          StartDeviceCheck(
+            1,
+            UsbSerialTarget(portPath: '/private/wired-fixture'),
+            const DeviceCheckOptions(),
+          ),
+        );
+        expect((await fixture.reply(check)).value, isA<Accepted>());
+        await transport.closing.future;
+        final stopping = fixture.events.stream.firstWhere(
+          (event) => event is SnapshotEvent && event.snapshot.stopReceived,
+        );
+        fixture.attachment.controlReplies.send(
+          const BleBridgePeerRetired(runtime: 7),
+        );
+        await stopping;
+        closeBarrier.complete();
+        await fixture.close(expectReleased: false);
+        expect(fixture.worker.gate.state, DeviceGateState.quarantined);
+        expect(fixture.worker.snapshot.owner, OwnerFact.held);
+        try {
+          final contender = await CoreStorage.open(
+            dataDirectory: fixture.directory,
+          );
+          await contender.close();
+          fail(
+            'A quarantined wired attempt must retain the data-directory lock',
+          );
+        } on CoreException catch (error) {
+          expect(error.code, CoreErrorCode.dataDirectoryBusy);
+        }
+      } finally {
+        await storage.close();
+      }
+    },
+  );
+
+  test('worker Open carries the evidence cutoff separately from Prepare and Session', () async {
+    final fixture = await _WorkerFixture.start();
+    final now = fixture.clock.now();
+    final cutoff = now + const Duration(seconds: 2);
+    final id = fixture.send(PrepareBleStart(fixture.check(1), cutoff));
+    fixture.approve(await fixture.next<BleBridgePreflight>());
+    final prepared = (await fixture.reply(id)).value! as BleStartPrepared;
+    final commit = fixture.send(CommitBleStart(prepared));
+    expect((await fixture.reply(commit)).value, isA<Accepted>());
+    await fixture.next<BleBridgeCommit>();
+    final open = await fixture.next<BleBridgeOpen>();
+    expect(open.evidenceCutoff, now + const Duration(seconds: 30));
+    expect(open.cutoff, now + const Duration(seconds: 15));
+    expect(open.grant.cutoff, cutoff);
+    open.replies.send(
+      BleBridgeOpenFailed(
+        runtime: open.runtime,
+        attempt: open.attempt,
+        sequence: 1,
+        nativeGeneration: null,
+        request: open.request,
+        failure: BleBridgeFailure.evidenceExpired,
+      ),
+    );
+    await fixture.close();
+  });
+
+  test('an early Prepare wake rearms while the root is silent', () async {
+    final fixture = await _WorkerFixture.start();
+    final cutoff = fixture.clock.now() + const Duration(seconds: 2);
+    final id = fixture.send(PrepareBleStart(fixture.check(1), cutoff));
+    await fixture.next<BleBridgePreflight>();
+    fixture.clock.current += const Duration(seconds: 1);
+    fixture.clock.fireFirst();
+    expect(fixture.worker.gate.state, DeviceGateState.occupied);
+    fixture.clock.current = cutoff;
+    fixture.clock.fireDue();
+    expect(
+      (await fixture.reply(id)).error?.host,
+      CoordinationFault.bleAdmissionTimeout,
+    );
+    expect(fixture.worker.gate.state, DeviceGateState.free);
+    await fixture.next<BleBridgeRetirePreflight>();
+    await fixture.close();
+  });
+
+  for (final duringCommit in [false, true]) {
+    test(
+      'evidence crossing the cutoff during ${duringCommit ? 'Commit' : 'Prepare'} reports timeout',
+      () async {
+        final fixture = await _WorkerFixture.start();
+        final cutoff = fixture.clock.now() + const Duration(seconds: 1);
+        void expireDuringEvidence() => fixture.onEvidence = () {
+          fixture.clock.current = cutoff;
+        };
+
+        final id = fixture.send(PrepareBleStart(fixture.check(1), cutoff));
+        final preflight = await fixture.next<BleBridgePreflight>();
+        if (!duringCommit) expireDuringEvidence();
+        fixture.approve(preflight);
+        final preparation = await fixture.reply(id);
+        if (duringCommit) {
+          final prepared = preparation.value! as BleStartPrepared;
+          expireDuringEvidence();
+          final commit = fixture.send(CommitBleStart(prepared));
+          expect(
+            (await fixture.reply(commit)).error?.host,
+            CoordinationFault.bleAdmissionTimeout,
+          );
+        } else {
+          expect(
+            preparation.error?.host,
+            CoordinationFault.bleAdmissionTimeout,
+          );
+        }
+        expect(fixture.worker.gate.state, DeviceGateState.free);
+        expect(fixture.worker.snapshot.deviceCheck, isNull);
+        await fixture.next<BleBridgeRetirePreflight>();
+        await fixture.close();
+      },
+    );
+  }
+
+  test(
+    'formal shutdown receives an already-settled root-retirement failure',
+    () async {
+      final fixture = await _WorkerFixture.start(
+        openStorage: (directory) async => _CloseFailingStorage(
+          await CoreStorage.open(dataDirectory: directory),
+        ),
+      );
+      final fault = fixture.events.stream.firstWhere(
+        (event) =>
+            event is SnapshotEvent &&
+            event.snapshot.phase == RuntimePhase.fault,
+      );
+      fixture.attachment.controlReplies.send(
+        const BleBridgePeerRetired(runtime: 7),
+      );
+      await fault;
+      await fixture.close(expectReleased: false);
+    },
+  );
+
   test('host Prepare timeout keeps the runtime available', () async {
     final fixture = await _HostFixture.start();
     final start = fixture.startCheck();
@@ -257,22 +565,36 @@ void main() {
 }
 
 final class _WorkerFixture {
-  static Future<_WorkerFixture> start() async {
+  static Future<_WorkerFixture> start({
+    Future<CoreStorage> Function(Directory)? openStorage,
+    CompanionTransportFactory? createCheckTransport,
+    Duration? Function()? evidenceObservedAt,
+  }) async {
     final directory = await Directory.systemTemp.createTemp(
       'ble-start-admission-',
     );
-    final fixture = _WorkerFixture(directory);
+    final fixture = _WorkerFixture(
+      directory,
+      openStorage,
+      createCheckTransport,
+      evidenceObservedAt,
+    );
     fixture.worker.start();
     await fixture.events.stream.firstWhere(
       (event) =>
           event is SnapshotEvent && event.snapshot.phase == RuntimePhase.ready,
     );
-    await fixture.next<BleBridgeAttach>();
+    fixture.attachment = await fixture.next<BleBridgeAttach>();
     addTearDown(() => directory.delete(recursive: true));
     return fixture;
   }
 
-  _WorkerFixture(this.directory) {
+  _WorkerFixture(
+    this.directory,
+    Future<CoreStorage> Function(Directory)? openStorage,
+    CompanionTransportFactory? createCheckTransport,
+    Duration? Function()? evidenceObservedAt,
+  ) {
     messages = StreamIterator(ordered);
     control.listen((message) {
       if (message is BleBridgeClose) {
@@ -281,10 +603,12 @@ final class _WorkerFixture {
             runtime: message.runtime,
             attempt: message.attempt,
             request: message.request,
-            nativeGeneration: null,
+            nativeGeneration: releaseGeneration,
             write: message.write,
             release: BleBridgeReleaseFact.released,
-            submission: BleWriteSubmission.notSubmitted,
+            submission: releaseGeneration == null
+                ? BleWriteSubmission.notSubmitted
+                : BleWriteSubmission.unknown,
           ),
         );
       }
@@ -301,7 +625,9 @@ final class _WorkerFixture {
         ),
       ),
       bleClock: clock,
-      bleEvidence: const _Evidence(),
+      bleEvidence: _Evidence(() => onEvidence?.call(), evidenceObservedAt),
+      openStorage: openStorage,
+      createCheckTransport: createCheckTransport,
       send: (event) {
         if (event is RequestReply) {
           replies
@@ -324,6 +650,9 @@ final class _WorkerFixture {
   final target = BleTarget(selectionId: 'transient-selection');
   late final StreamIterator<Object?> messages;
   late final WorkerDispatcher worker;
+  late final BleBridgeAttach attachment;
+  int? releaseGeneration;
+  void Function()? onEvidence;
   int _id = 0;
 
   DeviceStartRequest check(int id) =>
@@ -338,6 +667,48 @@ final class _WorkerFixture {
 
   Future<RequestReply> reply(int id) =>
       replies.putIfAbsent(id, Completer<RequestReply>.new).future;
+
+  Future<void> leaveUnresolvedBleWrite() async {
+    final prepare = send(
+      PrepareBleStart(check(1), clock.now() + const Duration(seconds: 2)),
+    );
+    approve(await next<BleBridgePreflight>());
+    final prepared = (await reply(prepare)).value! as BleStartPrepared;
+    final commit = send(CommitBleStart(prepared));
+    expect((await reply(commit)).value, isA<Accepted>());
+    await next<BleBridgeCommit>();
+    final open = await next<BleBridgeOpen>();
+    const native = 1;
+    releaseGeneration = native;
+    open.replies.send(
+      BleBridgeReady(
+        runtime: open.runtime,
+        attempt: open.attempt,
+        sequence: 1,
+        nativeGeneration: native,
+        request: open.request,
+        sendLimit: 176,
+      ),
+    );
+    final write = await next<BleBridgeWrite>();
+    expect(write.bytes.first, 0x16);
+    final settled = events.stream.firstWhere(
+      (event) =>
+          event is SnapshotEvent && event.snapshot.gate == DeviceGateState.free,
+    );
+    open.replies.send(
+      BleBridgeTerminal(
+        runtime: open.runtime,
+        attempt: open.attempt,
+        sequence: 2,
+        nativeGeneration: native,
+        failure: BleBridgeFailure.disconnected,
+      ),
+    );
+    await settled;
+    releaseGeneration = null;
+    clock.current += const Duration(microseconds: 1);
+  }
 
   Future<T> next<T>() async {
     expect(await messages.moveNext(), isTrue);
@@ -357,35 +728,94 @@ final class _WorkerFixture {
     ),
   );
 
-  Future<void> close() async {
+  Future<void> close({bool expectReleased = true}) async {
     final report = events.stream
         .where((event) => event is ReleaseReport)
         .cast<ReleaseReport>()
         .first;
-    send(const ShutdownRuntime());
-    final released = await report;
-    expect(released.resourcesReleased, isTrue);
-    worker.receive(const ReleaseAcknowledged(7));
-    await messages.cancel();
-    ordered.close();
-    control.close();
-    controller.close();
-    await events.close();
+    final id = send(const ShutdownRuntime());
+    try {
+      final result = await report.timeout(const Duration(seconds: 2));
+      expect(result.requestId, id);
+      expect(result.resourcesReleased, expectReleased);
+      if (expectReleased) worker.receive(const ReleaseAcknowledged(7));
+    } finally {
+      await messages.cancel();
+      ordered.close();
+      control.close();
+      controller.close();
+      await events.close();
+    }
   }
 }
 
-final class _Evidence implements BlePathEvidenceProvider {
-  const _Evidence();
+final class _DeadlineCheckTransport extends DeviceFixtureTransport
+    implements DeadlineCompanionTransport {
+  _DeadlineCheckTransport(this.deadlineClock);
 
   @override
-  BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) =>
-      BlePathQuiescence(
-        runtime: request.runtime,
-        target: request.target,
-        path: request.path,
-        observedAt: request.now,
-        validUntil: request.now + const Duration(seconds: 30),
-      );
+  final CompanionDeadlineClock deadlineClock;
+  CompanionDeadline? openDeadline;
+  final dispositions = <int>[];
+
+  @override
+  Future<void> openBefore(CompanionDeadline deadline) {
+    openDeadline = deadline;
+    return open();
+  }
+
+  @override
+  Future<void> sendFrameBefore(
+    Uint8List content, {
+    required CompanionDeadline deadline,
+    required int commandId,
+  }) => sendFrame(content);
+
+  @override
+  void commandSettled(int commandId, CompanionCommandDisposition disposition) {
+    dispositions.add(commandId);
+  }
+}
+
+final class _CloseFailingStorage implements CoreStorage {
+  _CloseFailingStorage(this.inner);
+  final CoreStorage inner;
+
+  @override
+  DiagnosticHistory get history => inner.history;
+
+  @override
+  StorageState get state => inner.state;
+
+  @override
+  Future<void> close() async {
+    await inner.close(); // Reclaim the fixture even when the outcome is lost.
+    throw const RuntimeFault(
+      host: CoordinationFault.releaseUnconfirmed,
+      cleanupUnconfirmed: true,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _Evidence implements BlePathEvidenceProvider {
+  const _Evidence(this.onRead, this.observedAt);
+  final void Function() onRead;
+  final Duration? Function()? observedAt;
+
+  @override
+  BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) {
+    onRead();
+    return BlePathQuiescence(
+      runtime: request.runtime,
+      target: request.target,
+      path: request.path,
+      observedAt: observedAt?.call() ?? request.now,
+      validUntil: request.now + const Duration(seconds: 30),
+    );
+  }
 }
 
 final class _ManualClock implements CompanionDeadlineClock {
@@ -407,6 +837,8 @@ final class _ManualClock implements CompanionDeadlineClock {
       if (timer.isActive && current >= timer.cutoff) timer.fire();
     }
   }
+
+  void fireFirst() => _timers.firstWhere((timer) => timer.isActive).fire();
 }
 
 final class _ManualTimer implements Timer {

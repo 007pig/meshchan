@@ -643,16 +643,9 @@ final class RuntimeController implements AppRuntime {
       return Future.error(const RuntimeFault(host: CoordinationFault.stopped));
     }
     if (request is StopRuntime || request is ShutdownRuntime) {
-      _stopIntent = true;
-      stopBleScan();
-    }
-    if (request is BeginDraftDecision || request is PauseAdmission) {
+      _beginStop();
+    } else if (request is BeginDraftDecision || request is PauseAdmission) {
       _cancelPendingBle(CoordinationFault.stopped);
-    }
-    if (request is StopRuntime ||
-        request is ShutdownRuntime ||
-        request is BeginDraftDecision ||
-        request is PauseAdmission) {
       _retirePreparingStart(CoordinationFault.stopped);
     }
     if (request is ResumeAdmission && _stopIntent) {
@@ -1016,10 +1009,16 @@ final class RuntimeController implements AppRuntime {
   ) async =>
       (await request(ResolveParameters(value)) as ParametersValue).parameters;
 
-  Future<void> stop() async {
+  void _beginStop() {
     _stopIntent = true;
-    stopBleScan();
+    // Fence queued Opens synchronously. An already-active connection still
+    // waits for the worker's attempt-scoped cancellation and Close.
+    _retireBle(peerLost: false);
     _retirePreparingStart(CoordinationFault.stopped);
+  }
+
+  Future<void> stop() async {
+    _beginStop();
     if (_workerExited || _terminalFault) return;
     await request(const StopRuntime());
   }
@@ -1156,11 +1155,7 @@ final class RuntimeController implements AppRuntime {
   }
 
   Future<ShutdownOutcome> _close() async {
-    _stopIntent = true;
-    // The worker's close waits for the scan barrier. Issue root Stop before
-    // waiting for worker release or exit so neither side waits for the other.
-    stopBleScan();
-    _retirePreparingStart(CoordinationFault.stopped);
+    _beginStop();
     // Attach observation immediately; it may be queued before the handshake.
     if (_starting != null && !_workerExited && !_terminalFault) {
       unawaited(

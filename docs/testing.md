@@ -1602,6 +1602,35 @@ In the configured macOS guest use the product runner's `ble-passive` and
 verification enabled. Use the [2C.6 validation record](validation/phase-2c6-ble-device-check.md)
 for the exact checks, observations, and remaining hardware qualification.
 
+## Recorded BLE diagnostics (2C.7)
+
+The focused admission tests hold the SQLite registration transaction, verify
+the committed row from a second reader before constructing the transport,
+and observe Open separately. They exercise refusal, expiry, cancellation,
+failed registration, and independent logical, release, and save outcomes.
+The owned process gate runs the production Device and Diagnostics models,
+controller, worker, broker, and Session against a byte-level Companion/peer
+fixture. A second process reopens the closed database and verifies the
+published summary alongside the recorded run IDs.
+
+```bash
+# From apps/meshchan_app with the developer guide's Flutter PATH.
+flutter test --no-pub --concurrency=1 --reporter expanded \
+  test/diagnostics_test.dart test/diagnostic_admission_test.dart \
+  test/diagnostic_worker_test.dart test/diagnostic_quit_test.dart \
+  test/recording_adapter_test.dart test/ble
+
+# From the repository root with a distinct owned evidence directory.
+/opt/homebrew/bin/python3 apps/meshchan_app/tool/check_ble_recorded_process.py \
+  --flutter /opt/homebrew/share/flutter/bin/flutter \
+  --dart /opt/homebrew/share/flutter/bin/cache/dart-sdk/bin/dart \
+  --evidence-root /absolute/path/to/recorded-ble-evidence
+```
+
+Use the [2C.7 validation record](validation/phase-2c7-ble-recorded-diagnostics.md)
+for the signed passive App run, the separate no-hardware GUI fixture, and
+the exact source, results, commands, and evidence boundaries.
+
 ## Recorded diagnostic checks (1D.7)
 
 Run app tests sequentially with native asset builds, and add the deterministic

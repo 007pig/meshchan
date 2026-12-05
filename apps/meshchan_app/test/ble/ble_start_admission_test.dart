@@ -11,20 +11,21 @@ import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
-import 'package:meshchan_core/meshchan_core.dart'
-    show
-        CoreErrorCode,
-        CoreException,
-        CoreStorage,
-        DiagnosticHistory,
-        StorageState;
+import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
+import 'package:sqlite3/sqlite3.dart';
 
-import '../../tool/diagnostic_fixture.dart' show diagnosticRequest;
+import '../../../../packages/meshchan_core/test/history/support.dart'
+    show Fixture, HistoryControl, sample;
+import '../../tool/diagnostic_fixture.dart'
+    show diagnosticRequest, DiagnosticFixtureTransport;
 import '../../tool/device_fixture.dart' show DeviceFixtureTransport;
+import '../diagnostic_admission_test.dart' show ControlledStorage;
 import 'support/fake_ble_backend.dart';
 
 void main() {
+  _recordedBleAdmissionTests();
+
   for (final expired in [false, true]) {
     test(
       'wired Check rechecks evidence after connecting, expired=$expired',
@@ -419,6 +420,40 @@ void main() {
     await fixture.close();
   });
 
+  test('host fault after BLE Diagnostic Commit preserves uncertainty and matching late facts', () async {
+    final fixture = await _HostFixture.start(holdDiagnosticCommit: true);
+    try {
+      final start = fixture.runtime.startRecordedDiagnostic(
+        BleTarget(selectionId: 'host-prepare-selection'),
+        diagnosticRequest(),
+      );
+      await fixture.next<PrepareBleStart>();
+      await fixture.lateApproval();
+      final commit = await fixture.next<CommitBleStart>();
+      expect(commit.prepared.scope.start, start.id);
+      fixture.runtime.reportHostFailure();
+      await expectLater(
+        start.accepted,
+        throwsA(_hostFault(CoordinationFault.requestUnknown)),
+      );
+      expect(
+        fixture.runtime.snapshot.error?.host,
+        CoordinationFault.observationFailed,
+      );
+      final observed = fixture.runtime.changes.firstWhere(
+        (snapshot) => snapshot.operation?.attemptId == start.id,
+      );
+      fixture.worker.send(_HostCommand.sendLateDiagnosticCommitFacts);
+      final snapshot = await observed;
+      expect(snapshot.phase, RuntimePhase.fault);
+      expect(snapshot.operation?.runId, 'late-durable-run');
+      expect(snapshot.operation?.resourcesReleased, isTrue);
+      expect(await fixture.status(), 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test(
     'host draft freeze ignores a late Prepared, then admits a new Start',
     () async {
@@ -643,11 +678,433 @@ void main() {
   );
 }
 
+enum _RecordingCase {
+  invalidParameters,
+  registrationRollback,
+  cancelAfterCommit,
+  expiredFactoryEvidence,
+  openFailure,
+}
+
+void _recordedBleAdmissionTests() {
+  test(
+    'a released BLE Check with an unresolved reply still blocks recorded Start',
+    () async {
+      final probe = await _RecordingProbe.start(clearCommandHold: false);
+      final fixture = probe.worker;
+      try {
+        await fixture.leaveUnresolvedBleWrite();
+        await fixture.next<BleBridgeRetirePreflight>();
+        expect(fixture.worker.snapshot.deviceCheck!.gateReleased, isTrue);
+        expect(fixture.worker.snapshot.deviceCheck!.released, isTrue);
+        final prepare = fixture.send(
+          PrepareBleStart(
+            fixture.diagnostic(1),
+            fixture.clock.now() + const Duration(seconds: 2),
+          ),
+        );
+        fixture.approve(await fixture.next<BleBridgePreflight>());
+        expect(
+          (await fixture.reply(prepare)).error?.host,
+          CoordinationFault.commandPathUnverified,
+        );
+        await fixture.next<BleBridgeRetirePreflight>();
+        expect(fixture.worker.gate.state, DeviceGateState.free);
+        expect(fixture.worker.snapshot.operation, isNull);
+        expect(probe.storage.records, 0);
+        expect(probe.factoryRows, isEmpty);
+        expect(await fixture.history(), [probe.oldRun.runId.value]);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
+  for (final reason in [
+    CoordinationFault.commandPathUnverified,
+    CoordinationFault.bleAdmissionTimeout,
+    CoordinationFault.startCanceled,
+    CoordinationFault.stopped,
+  ]) {
+    test(
+      'recorded BLE ${reason.name} preserves history and skips I/O',
+      () async {
+        final probe = await _RecordingProbe.start(
+          provideEvidence: reason != CoordinationFault.commandPathUnverified,
+        );
+        final fixture = probe.worker;
+        try {
+          final cutoff = fixture.clock.now() + const Duration(seconds: 1);
+          final prepare = fixture.send(
+            PrepareBleStart(fixture.diagnostic(1), cutoff),
+          );
+          final pending = await fixture.next<BleBridgePreflight>();
+          if (reason == CoordinationFault.bleAdmissionTimeout) {
+            fixture.clock.current = cutoff;
+            fixture.clock.fireDue();
+          } else if (reason == CoordinationFault.startCanceled) {
+            final canceled = await fixture.reply(
+              fixture.send(const CancelRecordedDiagnostic(7, 1)),
+            );
+            expect(canceled.value, isA<Accepted>());
+          }
+          fixture.approve(pending);
+          if (reason == CoordinationFault.stopped) {
+            final prepared =
+                (await fixture.reply(prepare)).value! as BleStartPrepared;
+            const decision = DraftDecision(1, 1);
+            await fixture.reply(fixture.send(BeginDraftDecision(decision)));
+            final refused = await fixture.reply(
+              fixture.send(CommitBleStart(prepared)),
+            );
+            expect(refused.error?.host, reason);
+            await fixture.reply(fixture.send(EndDraftDecision(decision)));
+            final replay = await fixture.reply(
+              fixture.send(CommitBleStart(prepared)),
+            );
+            expect(replay.error?.host, reason);
+          } else {
+            expect((await fixture.reply(prepare)).error?.host, reason);
+          }
+          // A spurious Commit or Open ahead of retirement fails this read.
+          await fixture.next<BleBridgeRetirePreflight>();
+          expect(fixture.worker.snapshot.operation, isNull);
+          expect(fixture.worker.gate.state, DeviceGateState.free);
+          expect(probe.storage.resolves, 0);
+          expect(probe.storage.records, 0);
+          expect(probe.factoryRows, isEmpty);
+          expect(await fixture.history(), [probe.oldRun.runId.value]);
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+  }
+
+  for (final mode in _RecordingCase.values) {
+    test(
+      'recorded BLE ${mode.name} keeps record and transport facts separate',
+      () async {
+        final probe = await _RecordingProbe.start();
+        final fixture = probe.worker;
+        final registrationEntered = Completer<void>();
+        final allowRegistration = Completer<void>();
+        Map<String, String>? committedRows;
+        int? cancellation;
+        try {
+          probe.storage.beforeRecord = () {
+            probe.control.beforeCommit = () async {
+              registrationEntered.complete();
+              await allowRegistration.future;
+              if (mode == _RecordingCase.registrationRollback) {
+                probe.control.afterCommit = null;
+                throw StateError('PRIVATE REGISTRATION ERROR');
+              }
+            };
+            probe.control.afterCommit = () {
+              probe.events.add('registration commit');
+              committedRows = probe.readRows();
+              if (mode == _RecordingCase.cancelAfterCommit) {
+                cancellation = fixture.send(
+                  const CancelRecordedDiagnostic(7, 1),
+                );
+              } else if (mode == _RecordingCase.expiredFactoryEvidence) {
+                probe.expireEvidence();
+              }
+            };
+          };
+          final start = StartRecordedDiagnostic(
+            1,
+            fixture.target,
+            mode == _RecordingCase.invalidParameters
+                ? PingParameterRequest(content: const [0, 255])
+                : diagnosticRequest(),
+          );
+          await fixture.commit(start);
+          if (mode != _RecordingCase.invalidParameters) {
+            await registrationEntered.future;
+            expect(probe.readRows().keys, [probe.oldRun.runId.value]);
+            expect(probe.factoryRows, isEmpty);
+            expect(fixture.worker.snapshot.operation?.runId, isNull);
+          }
+          allowRegistration.complete();
+          if (mode == _RecordingCase.openFailure) {
+            final open = await fixture.next<BleBridgeOpen>();
+            probe.events.add('Open');
+            expect(probe.events, ['registration commit', 'factory', 'Open']);
+            open.replies.send(
+              BleBridgeOpenFailed(
+                runtime: open.runtime,
+                attempt: open.attempt,
+                sequence: 1,
+                nativeGeneration: null,
+                request: open.request,
+                failure: BleBridgeFailure.unavailable,
+              ),
+            );
+          }
+          final settled = await fixture.when(
+            (s) =>
+                s.operation?.attemptId == 1 &&
+                s.operation!.done &&
+                s.gate == DeviceGateState.free,
+          );
+          await fixture.next<BleBridgeRetirePreflight>();
+          final status = settled.operation!;
+          expect(status.resourcesReleased, isTrue);
+          switch (mode) {
+            case _RecordingCase.invalidParameters:
+              expect(status.error?.core, CoreErrorCode.invalidInput);
+              expect(status.registration, isNull);
+              expect(status.summary, isNull);
+              expect(probe.storage.records, 0);
+            case _RecordingCase.registrationRollback:
+              expect(status.registration!.state, RecordingSaveState.failed);
+              expect(status.runId, isNull);
+              expect(status.summary, isNull);
+              expect(
+                status.logicalSave!.state,
+                RecordingSaveState.notAttempted,
+              );
+              expect(
+                status.cleanupSave!.state,
+                RecordingSaveState.notAttempted,
+              );
+              expect(status.coreCleanup, CleanupState.notRequired);
+              expect(status.hostCleanup, CleanupState.notRequired);
+            case _RecordingCase.cancelAfterCommit:
+            case _RecordingCase.expiredFactoryEvidence:
+            case _RecordingCase.openFailure:
+              final runId = status.runId!;
+              expect(committedRows, {
+                probe.oldRun.runId.value: 'settled',
+                runId: 'prepared',
+              });
+              expect(status.registration!.state, RecordingSaveState.committed);
+              expect(status.logicalSave!.state, RecordingSaveState.committed);
+              expect(status.cleanupSave!.finalCleanup, isTrue);
+              final row = await fixture.read(runId);
+              expect(row.result!.reason, status.logical);
+              expect(row.cleanup.aggregate, status.aggregate);
+              if (mode == _RecordingCase.cancelAfterCommit) {
+                expect(
+                  (await fixture.reply(cancellation!)).value,
+                  isA<Accepted>(),
+                );
+                expect(status.logical, LogicalReason.canceled);
+                expect(status.coreCleanup, CleanupState.notRequired);
+              } else {
+                expect(
+                  status.logical,
+                  mode == _RecordingCase.expiredFactoryEvidence
+                      ? LogicalReason.unexpectedFailure
+                      : LogicalReason.initializationFailed,
+                );
+                expect(probe.factoryRows.single, committedRows);
+              }
+          }
+          if (mode == _RecordingCase.openFailure ||
+              mode == _RecordingCase.expiredFactoryEvidence) {
+            expect(probe.factoryRows, hasLength(1));
+          } else {
+            expect(probe.factoryRows, isEmpty);
+          }
+          expect(await fixture.history(), [
+            ?status.runId,
+            probe.oldRun.runId.value,
+          ]);
+        } finally {
+          if (!allowRegistration.isCompleted) allowRegistration.complete();
+          await fixture.close();
+        }
+      },
+    );
+  }
+  for (final failLogicalSave in [false, true]) {
+    test(
+      'BLE Ping keeps protocol and release evidence when logical save fails=$failLogicalSave',
+      () async {
+        final probe = await _RecordingProbe.start();
+        final fixture = probe.worker;
+        final closeHeld = Completer<BleBridgeClose>();
+        fixture.onClose = closeHeld.complete;
+        const nativeGeneration = 1;
+        fixture.releaseGeneration = nativeGeneration;
+        try {
+          probe.storage.beforeRecord = () => probe.control.afterCommit = () {
+            probe.events.add('registration commit');
+          };
+          await fixture.commit(fixture.diagnostic(1));
+          final open = await fixture.next<BleBridgeOpen>();
+          probe.events.add('Open');
+          expect(probe.events, ['registration commit', 'factory', 'Open']);
+          expect(probe.factoryRows.single.values, contains('prepared'));
+          if (failLogicalSave) {
+            probe.control.beforeCommit = () async {
+              throw StateError('PRIVATE LOGICAL SAVE');
+            };
+          }
+          await fixture.completePing(open, nativeGeneration);
+          final close = await closeHeld.future;
+          final pending = await fixture.when(
+            (s) =>
+                s.operation?.logicalSave != null &&
+                s.operation?.cleanupSave?.state == RecordingSaveState.committed,
+          );
+          final status = pending.operation!;
+          final runId = status.runId!;
+          final summary = status.summary! as PingSummary;
+          expect(summary.reason, LogicalReason.completed);
+          expect(summary.roundTripSucceeded, isTrue);
+          expect(summary.applicationRttUs, isNotNull);
+          expect(status.done, isFalse);
+          expect(status.resourcesReleased, isFalse);
+          expect(status.coreCleanup, CleanupState.pending);
+          expect(status.hostCleanup, CleanupState.notRequired);
+          expect(status.observerCleanup, CleanupState.pending);
+          expect(status.cleanupSave!.finalCleanup, isFalse);
+          expect(
+            status.logicalSave!.state,
+            failLogicalSave
+                ? RecordingSaveState.failed
+                : RecordingSaveState.committed,
+          );
+          expect(pending.gate, DeviceGateState.occupied);
+          final pendingRow = await fixture.read(runId);
+          expect(pendingRow.cleanup.core.state, CleanupState.pending);
+          if (failLogicalSave) {
+            expect(status.logicalSave!.error, CoreErrorCode.storageWriteFailed);
+            expect(pendingRow.recordState, DiagnosticRecordState.prepared);
+            expect(pendingRow.result, isNull);
+          } else {
+            expect(pendingRow.recordState, DiagnosticRecordState.settled);
+            expect(
+              (pendingRow.result! as PingSummary).roundTripSucceeded,
+              isTrue,
+            );
+          }
+          Future<CoordinationFault?> tryNextCheck() async {
+            final next = fixture.send(
+              PrepareBleStart(
+                fixture.check(1),
+                fixture.clock.now() + const Duration(seconds: 2),
+              ),
+            );
+            return (await fixture.reply(next)).error?.host;
+          }
+
+          expect(await tryNextCheck(), CoordinationFault.deviceBusy);
+          fixture.clock.current += const Duration(seconds: 10);
+          fixture.clock.fireDue();
+          final uncertain = await fixture.when(
+            (s) => s.gate == DeviceGateState.quarantined,
+          );
+          expect(uncertain.operation!.resourcesReleased, isFalse);
+          expect(await tryNextCheck(), CoordinationFault.stopped);
+          fixture.replyToClose(close);
+          final settled = await fixture.when(
+            (s) => s.operation?.done == true && s.gate == DeviceGateState.free,
+          );
+          final done = settled.operation!;
+          expect(done.resourcesReleased, isTrue);
+          expect(done.observerCleanup, CleanupState.succeeded);
+          expect(done.summary, same(summary));
+          expect(done.cleanupSave!.state, RecordingSaveState.committed);
+          expect(done.cleanupSave!.finalCleanup, isTrue);
+          expect(done.fullySuccessful, !failLogicalSave);
+          final finalRow = await fixture.read(runId);
+          expect(finalRow.cleanup.core.state, CleanupState.succeeded);
+          expect(
+            finalRow.result?.reason,
+            failLogicalSave ? null : LogicalReason.completed,
+          );
+          expect(await fixture.history(), [runId, probe.oldRun.runId.value]);
+          expect(probe.factoryRows, hasLength(1));
+        } finally {
+          fixture.onClose = null;
+          if (closeHeld.isCompleted) {
+            fixture.replyToClose(await closeHeld.future);
+          }
+          await fixture.close();
+        }
+      },
+    );
+  }
+}
+
+final class _RecordingProbe {
+  static Future<_RecordingProbe> start({
+    bool provideEvidence = true,
+    bool clearCommandHold = true,
+  }) async {
+    final control = HistoryControl();
+    final oldRun = sample(47);
+    late final ControlledStorage storage;
+    Duration? evidenceCutoff;
+    final worker = await _WorkerFixture.start(
+      provideEvidence: provideEvidence,
+      clearCommandHold: clearCommandHold,
+      evidenceValidUntil: () => evidenceCutoff,
+      openStorage: (directory) async {
+        final fixture = Fixture(dataDirectory: directory);
+        final inner = await fixture.open(control: control);
+        await fixture.seed(inner, [oldRun]);
+        await inner.history.waitForMaintenance();
+        return storage = ControlledStorage(inner);
+      },
+    );
+    final probe = _RecordingProbe(worker, storage, control, oldRun, () {
+      evidenceCutoff = worker.clock.now();
+    });
+    storage.beforeFactory = () {
+      probe.events.add('factory');
+      probe.factoryRows.add(probe.readRows());
+    };
+    return probe;
+  }
+
+  _RecordingProbe(
+    this.worker,
+    this.storage,
+    this.control,
+    this.oldRun,
+    this.expireEvidence,
+  );
+  final _WorkerFixture worker;
+  final ControlledStorage storage;
+  final HistoryControl control;
+  final DiagnosticRun oldRun;
+  final void Function() expireEvidence;
+  final events = <String>[];
+  final factoryRows = <Map<String, String>>[];
+
+  // The writer's uncommitted transaction is invisible to this connection.
+  Map<String, String> readRows() {
+    final reader = sqlite3.open(
+      '${worker.directory.path}/meshchan.sqlite',
+      mode: OpenMode.readOnly,
+    );
+    try {
+      return {
+        for (final row in reader.select(
+          'SELECT run_id, record_state FROM stored_runs',
+        ))
+          row['run_id'] as String: row['record_state'] as String,
+      };
+    } finally {
+      reader.close();
+    }
+  }
+}
+
 final class _WorkerFixture {
   static Future<_WorkerFixture> start({
     Future<CoreStorage> Function(Directory)? openStorage,
     CompanionTransportFactory? createCheckTransport,
     Duration? Function()? evidenceObservedAt,
+    Duration? Function()? evidenceValidUntil,
+    bool provideEvidence = true,
+    bool clearCommandHold = true,
   }) async {
     final directory = await Directory.systemTemp.createTemp(
       'ble-start-admission-',
@@ -657,6 +1114,9 @@ final class _WorkerFixture {
       openStorage,
       createCheckTransport,
       evidenceObservedAt,
+      evidenceValidUntil,
+      provideEvidence,
+      clearCommandHold,
     );
     fixture.worker.start();
     await fixture.events.stream.firstWhere(
@@ -673,6 +1133,9 @@ final class _WorkerFixture {
     Future<CoreStorage> Function(Directory)? openStorage,
     CompanionTransportFactory? createCheckTransport,
     Duration? Function()? evidenceObservedAt,
+    Duration? Function()? evidenceValidUntil,
+    bool provideEvidence,
+    bool clearCommandHold,
   ) {
     messages = StreamIterator(ordered);
     control.listen((message) {
@@ -692,7 +1155,14 @@ final class _WorkerFixture {
         ),
       ),
       bleClock: clock,
-      bleEvidence: _Evidence(() => onEvidence?.call(), evidenceObservedAt),
+      bleEvidence: provideEvidence
+          ? _Evidence(
+              () => onEvidence?.call(),
+              evidenceObservedAt,
+              evidenceValidUntil,
+              clearCommandHold,
+            )
+          : null,
       openStorage: openStorage,
       createCheckTransport: createCheckTransport,
       send: (event) {
@@ -735,6 +1205,95 @@ final class _WorkerFixture {
 
   Future<RequestReply> reply(int id) =>
       replies.putIfAbsent(id, Completer<RequestReply>.new).future;
+
+  Future<RuntimeSnapshot> when(bool Function(RuntimeSnapshot) predicate) {
+    final current = worker.snapshot;
+    return predicate(current)
+        ? Future.value(current)
+        : events.stream
+              .where((event) => event is SnapshotEvent)
+              .cast<SnapshotEvent>()
+              .map((event) => event.snapshot)
+              .firstWhere(predicate)
+              .timeout(const Duration(seconds: 5));
+  }
+
+  Future<void> commit(DeviceStartRequest start) async {
+    final prepare = send(
+      PrepareBleStart(start, clock.now() + const Duration(seconds: 2)),
+    );
+    approve(await next<BleBridgePreflight>());
+    final prepared = (await reply(prepare)).value! as BleStartPrepared;
+    expect(
+      (await reply(send(CommitBleStart(prepared)))).value,
+      isA<Accepted>(),
+    );
+    await next<BleBridgeCommit>();
+  }
+
+  Future<List<String>> history() async {
+    final query = await reply(send(const QueryHistory(HistorySelection())));
+    final value = query.value! as HistoryPageValue;
+    return value.page.items.map((row) => row.runId.value).toList();
+  }
+
+  Future<DiagnosticRun> read(String id) async {
+    final value =
+        (await reply(send(ReadHistory(id)))).value! as HistoryRunValue;
+    return value.run;
+  }
+
+  Future<void> completePing(BleBridgeOpen open, int nativeGeneration) async {
+    final peer = DiagnosticFixtureTransport();
+    var sequence = 1, frame = 0;
+    open.replies.send(
+      BleBridgeReady(
+        runtime: open.runtime,
+        attempt: open.attempt,
+        sequence: sequence,
+        nativeGeneration: nativeGeneration,
+        request: open.request,
+        sendLimit: 176,
+      ),
+    );
+    final notifications = peer.frames.listen((bytes) {
+      open.replies.send(
+        BleBridgeFrame(
+          runtime: open.runtime,
+          attempt: open.attempt,
+          sequence: ++sequence,
+          nativeGeneration: nativeGeneration,
+          frame: ++frame,
+          bytes: bytes,
+        ),
+      );
+    });
+    try {
+      for (final command in [0x16, 0x01, 0x0a, 0x3e, 0x0a]) {
+        Object event;
+        do {
+          event = await next<Object>();
+        } while (event is BleBridgeFrameConsumed ||
+            event is BleBridgeWriteSettled);
+        expect(event, isA<BleBridgeWrite>());
+        final write = event as BleBridgeWrite;
+        expect(write.bytes.first, command);
+        open.replies.send(
+          BleBridgeWriteResult(
+            runtime: open.runtime,
+            attempt: open.attempt,
+            sequence: ++sequence,
+            nativeGeneration: nativeGeneration,
+            write: write.write,
+          ),
+        );
+        await peer.sendFrame(write.bytes);
+      }
+    } finally {
+      await notifications.cancel();
+      await peer.close();
+    }
+  }
 
   Future<void> leaveUnresolvedBleWrite() async {
     final prepare = send(
@@ -883,19 +1442,29 @@ final class _CloseFailingStorage implements CoreStorage {
 }
 
 final class _Evidence implements BlePathEvidenceProvider {
-  const _Evidence(this.onRead, this.observedAt);
+  const _Evidence(
+    this.onRead,
+    this.observedAt,
+    this.validUntil,
+    this.clearCommandHold,
+  );
   final void Function() onRead;
-  final Duration? Function()? observedAt;
+  final Duration? Function()? observedAt, validUntil;
+  final bool clearCommandHold;
 
   @override
   BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) {
     onRead();
+    if (!clearCommandHold && request.purpose == BleEvidencePurpose.clearHold) {
+      return null;
+    }
     return BlePathQuiescence(
       runtime: request.runtime,
       target: request.target,
       path: request.path,
       observedAt: observedAt?.call() ?? request.now,
-      validUntil: request.now + const Duration(seconds: 30),
+      validUntil:
+          validUntil?.call() ?? request.now + const Duration(seconds: 30),
     );
   }
 }
@@ -946,23 +1515,26 @@ final class _ManualTimer implements Timer {
 Matcher _hostFault(CoordinationFault fault) =>
     isA<RuntimeFault>().having((error) => error.host, 'host fault', fault);
 
-enum _HostCommand { sendPrepared, commitCount }
+enum _HostCommand { sendPrepared, commitCount, sendLateDiagnosticCommitFacts }
 
 final class _HostFixture {
-  static Future<_HostFixture> start() async {
-    final fixture = _HostFixture();
+  static Future<_HostFixture> start({bool holdDiagnosticCommit = false}) async {
+    final fixture = _HostFixture(holdDiagnosticCommit: holdDiagnosticCommit);
     await fixture.runtime.start();
     fixture.worker = await fixture.next<SendPort>();
     return fixture;
   }
 
-  _HostFixture() {
+  _HostFixture({required bool holdDiagnosticCommit}) {
     messages = StreamIterator(events);
     runtime = RuntimeController(
       resolveDirectory: () async => '/unused',
       bleDiscovery: BleDiscoveryOwner(backend),
       bleClock: clock,
-      entry: _hostFixtureEntry(events.sendPort),
+      entry: _hostFixtureEntry(
+        events.sendPort,
+        holdDiagnosticCommit: holdDiagnosticCommit,
+      ),
     );
   }
 
@@ -1004,7 +1576,10 @@ final class _HostFixture {
   }
 }
 
-void Function(WorkerBootstrap) _hostFixtureEntry(SendPort observer) => (b) {
+void Function(WorkerBootstrap) _hostFixtureEntry(
+  SendPort observer, {
+  required bool holdDiagnosticCommit,
+}) => (b) {
   final port = ReceivePort();
   final snapshot = RuntimeSnapshot(
     generation: b.generation,
@@ -1013,6 +1588,7 @@ void Function(WorkerBootstrap) _hostFixtureEntry(SendPort observer) => (b) {
   );
   int? preparingId;
   PrepareBleStart? preparing;
+  RequestReply? heldReply;
   var commits = 0;
   port.listen((message) {
     switch (message) {
@@ -1036,6 +1612,30 @@ void Function(WorkerBootstrap) _hostFixtureEntry(SendPort observer) => (b) {
         );
       case _HostCommand.commitCount:
         observer.send(commits);
+      case _HostCommand.sendLateDiagnosticCommitFacts:
+        b.events.send(heldReply!);
+        b.events.send(
+          SnapshotEvent(
+            b.generation,
+            RuntimeSnapshot(
+              generation: b.generation,
+              sequence: 1,
+              phase: RuntimePhase.ready,
+              owner: OwnerFact.held,
+              operation: OperationSnapshot(
+                generation: 1,
+                attemptId: preparing!.start.id,
+                runId: 'late-durable-run',
+                done: true,
+                coreDoneObserved: true,
+                observerCleanupComplete: true,
+                coreCleanup: CleanupState.succeeded,
+                hostCleanup: CleanupState.notRequired,
+                aggregate: CleanupState.succeeded,
+              ),
+            ),
+          ),
+        );
       case RequestEnvelope(:final id, :final request):
         switch (request) {
           case PrepareBleStart():
@@ -1046,6 +1646,20 @@ void Function(WorkerBootstrap) _hostFixtureEntry(SendPort observer) => (b) {
             b.events.send(
               RequestReply(b.generation, id, value: request.decision),
             );
+          case CommitBleStart():
+            commits++;
+            final reply = RequestReply(
+              b.generation,
+              id,
+              value: const Accepted(),
+            );
+            if (holdDiagnosticCommit &&
+                request.prepared.scope.kind == BleBridgeStartKind.diagnostic) {
+              heldReply = reply;
+              observer.send(request);
+            } else {
+              b.events.send(reply);
+            }
           case ShutdownRuntime():
             b.events.send(
               ReleaseReport(
@@ -1063,7 +1677,6 @@ void Function(WorkerBootstrap) _hostFixtureEntry(SendPort observer) => (b) {
               ),
             );
           default:
-            if (request is CommitBleStart) commits++;
             b.events.send(
               RequestReply(b.generation, id, value: const Accepted()),
             );

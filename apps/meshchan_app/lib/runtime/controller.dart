@@ -769,15 +769,13 @@ final class RuntimeController implements AppRuntime {
     final timer =
         prepareTimer ??
         Timer(deadline, () => _fail(CoordinationFault.requestUnknown));
-    final startsCheck =
-        request is StartDeviceCheck ||
-        (request is CommitBleStart &&
-            request.prepared.scope.kind == BleBridgeStartKind.check);
+    final tracksStartDispatch =
+        request is StartDeviceCheck || request is CommitBleStart;
     _pending[id] = _Pending(
       completion,
       timer,
       beginDecision: request is BeginDraftDecision ? request.decision : null,
-      checkStartDispatch: startsCheck ? _CheckStartDispatch.queued : null,
+      startDispatch: tracksStartDispatch ? _StartDispatch.queued : null,
     );
     final message = RequestEnvelope(generation, id, request);
     if (_commands case final commands?) {
@@ -791,8 +789,8 @@ final class RuntimeController implements AppRuntime {
   void _dispatchRequest(SendPort commands, RequestEnvelope envelope) {
     commands.send(envelope);
     if (_pending[envelope.id] case final pending?
-        when pending.checkStartDispatch == _CheckStartDispatch.queued) {
-      pending.checkStartDispatch = _CheckStartDispatch.sent;
+        when pending.startDispatch == _StartDispatch.queued) {
+      pending.startDispatch = _StartDispatch.sent;
     }
   }
 
@@ -1239,25 +1237,25 @@ final class RuntimeController implements AppRuntime {
   }
 }
 
-enum _CheckStartDispatch { queued, sent }
+enum _StartDispatch { queued, sent }
 
 final class _Pending {
   _Pending(
     this.completer,
     this.timer, {
     this.beginDecision,
-    this.checkStartDispatch,
+    this.startDispatch,
   });
   final Completer<ReplyValue> completer;
   final Timer timer;
   final DraftDecision? beginDecision;
-  _CheckStartDispatch? checkStartDispatch;
+  _StartDispatch? startDispatch;
 
   void failWithoutReply(RuntimeFault fault) {
     timer.cancel();
-    final host = switch (checkStartDispatch) {
-      _CheckStartDispatch.sent => CoordinationFault.requestUnknown,
-      _CheckStartDispatch.queued
+    final host = switch (startDispatch) {
+      _StartDispatch.sent => CoordinationFault.requestUnknown,
+      _StartDispatch.queued
           when fault.host == CoordinationFault.requestUnknown =>
         CoordinationFault.checkDispatchTimeout,
       _ => null,

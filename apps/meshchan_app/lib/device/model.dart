@@ -132,14 +132,10 @@ final class DeviceModel extends ChangeNotifier {
       selected != null && ports.any((p) => p.path == selected);
   bool get usbReady => listed && available && !stale;
 
-  /// Target for Device Check only. Recorded diagnostics still use
-  /// [selectedTarget], which is limited to USB and TCP.
-  ConnectionTarget? get checkTarget =>
-      mode == DeviceConnectionMode.ble ? bleTarget : selectedTarget;
-
+  /// Current typed target shared by Device Check and recorded diagnostics.
   ConnectionTarget? get selectedTarget {
     if (mode == DeviceConnectionMode.tcp) return tcpInput.target;
-    if (mode == DeviceConnectionMode.ble) return null;
+    if (mode == DeviceConnectionMode.ble) return bleTarget;
     if (!usbReady) return null;
     try {
       return UsbSerialTarget(portPath: selected!);
@@ -188,7 +184,7 @@ final class DeviceModel extends ChangeNotifier {
   bool get canSelectBle =>
       canScanBle && bleSnapshot?.phase == BleDiscoveryPhase.frozen;
   bool get canCheck =>
-      canAccess && allowAction() && checkTarget != null && options != null;
+      canAccess && allowAction() && selectedTarget != null && options != null;
 
   int? get _cancelableCheck {
     final attempt = checkAttempt;
@@ -311,7 +307,7 @@ final class DeviceModel extends ChangeNotifier {
     if (!canAccess || !allowAction()) return;
     final checkOptions = options;
     if (checkOptions == null) return;
-    final target = checkTarget;
+    final target = selectedTarget;
     if (target == null) {
       if (mode == DeviceConnectionMode.usb && usbReady) {
         actionFailure = const RuntimeFault(

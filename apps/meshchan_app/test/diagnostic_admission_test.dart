@@ -19,7 +19,7 @@ final class ControlledStorage implements CoreStorage {
   final CoreStorage inner;
   final ControlledRecording? operation;
   Future<void> Function()? beforeResolve;
-  void Function()? beforeRecord, afterRecord;
+  void Function()? beforeRecord, afterRecord, beforeFactory;
   RecordingSubscription? subscription;
   int resolves = 0, records = 0;
   @override
@@ -55,7 +55,10 @@ final class ControlledStorage implements CoreStorage {
         inner.record(
           parameters: parameters,
           appVersion: appVersion,
-          createTransport: createTransport,
+          createTransport: () {
+            beforeFactory?.call();
+            return createTransport();
+          },
           subscriptions: [...subscriptions, ?subscription],
         );
     afterRecord?.call();

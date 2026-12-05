@@ -8,6 +8,7 @@ import 'package:meshchan_app/diagnostics/view.dart';
 import 'package:meshchan_app/diagnostics/outcomes.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
+import 'package:meshchan_app/history/diagnostics_panel.dart';
 import 'package:meshchan_app/profiles/editor.dart';
 import 'package:meshchan_app/profiles/parameter_form.dart';
 import 'package:meshchan_app/profiles/preview.dart';
@@ -17,12 +18,29 @@ import 'package:meshcore_link/meshcore_link.dart'
     show ConnectionTarget, SerialPortDescription, TcpTarget, UsbSerialTarget;
 
 import 'device_widget_test.dart' show DeviceRuntime;
+import 'history_test.dart' show historyRun;
 import 'support/draft_runtime.dart' show DraftRuntime;
 
 class DiagnosticRuntime extends DeviceRuntime {
   EffectiveParameterRequest? request;
   var accepted = Completer<void>();
+  Completer<void>? cancelReply;
+  final reads = <String>[];
+  DiagnosticRun? storedRun;
   int diagnosticStarts = 0;
+
+  void observe(RuntimeSnapshot state) {
+    snapshot = state;
+    states.add(state);
+  }
+
+  @override
+  Future<ReplyValue> historyRequest(HistoryRequest request) async {
+    final read = request as ReadHistory;
+    reads.add(read.id);
+    return HistoryRunValue(storedRun!);
+  }
+
   @override
   DiagnosticHandle startRecordedDiagnostic(
     ConnectionTarget target,
@@ -37,6 +55,7 @@ class DiagnosticRuntime extends DeviceRuntime {
   @override
   Future<void> cancelRecordedDiagnostic(DiagnosticHandle handle) async {
     cancels.add(handle.id);
+    await cancelReply?.future;
   }
 
   final previews = <Completer<EffectiveParameters>>[];
@@ -313,6 +332,218 @@ void main() {
       );
     }
   }
+  test('a late Cancel failure cannot overwrite the following Start', () async {
+    selectTarget(tcpA);
+    final first = m.startDiagnostic();
+    r.cancelReply = Completer<void>();
+    final cancel = m.cancelDiagnostic();
+    expect(r.cancels, [1]);
+    r.observe(
+      const RuntimeSnapshot(
+        generation: 1,
+        phase: RuntimePhase.ready,
+        operation: OperationSnapshot(generation: 8, attemptId: 1, done: true),
+      ),
+    );
+    r.accepted.complete();
+    await first;
+    selectTarget(tcpB);
+    r.accepted = Completer<void>();
+    final second = m.startDiagnostic();
+    r.cancelReply!.completeError(
+      const RuntimeFault(host: CoordinationFault.staleRequest),
+    );
+    await cancel;
+    expect(m.cancelFailure, isNull);
+    expect(m.canCancel, isTrue);
+    expect(m.actionFailure, isNull);
+    expect(m.frozenTarget, tcpB);
+    r.accepted.complete();
+    await second;
+  });
+  test(
+    'a retired runtime generation cannot label a reused attempt ID',
+    () async {
+      selectTarget(tcpA);
+      final old = m.startDiagnostic();
+      r.observe(
+        const RuntimeSnapshot(
+          generation: 2,
+          phase: RuntimePhase.ready,
+          operation: OperationSnapshot(generation: 8, attemptId: 1, done: true),
+        ),
+      );
+      r.accepted.completeError(
+        const RuntimeFault(host: CoordinationFault.requestUnknown),
+      );
+      await old;
+      expect(m.handle, isNull);
+      expect(m.matchingAttempt, isNull);
+      expect(m.attemptTarget, isNull);
+      expect(m.actionFailure, isNull);
+      expect(m.canCancel, isFalse);
+      expect(r.cancels, isEmpty);
+    },
+  );
+  testWidgets(
+    'navigation and History preserve a registered run through cleanup and the next rejection',
+    (tester) async {
+      final quit = DraftQuitCoordinator(r);
+      addTearDown(quit.disposeEditors);
+      final model = quit.diagnostics;
+      quit.device.selectMode(DeviceConnectionMode.tcp);
+      quit.device.host.text = tcpA.host;
+      quit.device.port.text = '${tcpA.port}';
+      model.mode = ContentMode.hex;
+      model.content.text = '0080ff';
+      Future<void> showDiagnostics() => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiagnosticsPanel(coordinator: quit, chooseDevice: () {}),
+          ),
+        ),
+      );
+      final start = find.widgetWithText(FilledButton, 'Start and record');
+      final read = find.text('Read this run from history');
+      await showDiagnostics();
+      r.accepted = Completer<void>();
+      final first = model.startDiagnostic();
+      await tester.pump();
+      expect(find.textContaining('Start request submitted'), findsOneWidget);
+      expect(tester.widget<FilledButton>(start).onPressed, isNull);
+      expect(read, findsNothing);
+      expect((model.frozenRequest as PingParameterRequest).content, [
+        0,
+        128,
+        255,
+      ]);
+
+      const ping = PingSummary(
+        reason: LogicalReason.completed,
+        matchingPongObserved: true,
+        exactContentValidated: true,
+        roundTripSucceeded: true,
+        applicationRttUs: 150,
+      );
+      final run = r.storedRun = historyRun(
+        1,
+        configuration: const PingConfiguration(
+          budgets: ProfileBudgets(taskTimeoutSeconds: 10),
+          sendChannelIndex: 3,
+          receiveChannelIndex: 2,
+          route: DiagnosticRoute(routeDescriptor: 255, pathByteCount: 0),
+          maxEntries: 4,
+          responseTimeoutSeconds: 2,
+          contentByteLength: 3,
+        ),
+        result: ping,
+      );
+      final id = run.runId.value;
+      OperationSnapshot result({required bool settled}) => OperationSnapshot(
+        generation: 5,
+        attemptId: 1,
+        runId: id,
+        registration: const SaveSnapshot(
+          RecordingSaveState.committed,
+          false,
+          null,
+        ),
+        summary: ping,
+        logicalSave: const SaveSnapshot(
+          RecordingSaveState.committed,
+          false,
+          null,
+        ),
+        cleanupSave: settled
+            ? const SaveSnapshot(
+                RecordingSaveState.failed,
+                true,
+                CoreErrorCode.storageWriteFailed,
+              )
+            : const SaveSnapshot(RecordingSaveState.committed, false, null),
+        coreCleanup: settled ? CleanupState.succeeded : CleanupState.pending,
+        hostCleanup: CleanupState.succeeded,
+        aggregate: settled ? CleanupState.succeeded : CleanupState.pending,
+        coreDoneObserved: settled,
+        observerCleanupComplete: settled,
+        done: settled,
+      );
+      r.observe(
+        RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.ready,
+          gate: DeviceGateState.occupied,
+          operation: result(settled: false),
+        ),
+      );
+      r.accepted.complete();
+      await first;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showDiagnostics();
+      expect(read, findsOneWidget);
+      expect(find.textContaining('Round trip succeeded: true'), findsOneWidget);
+      expect(find.textContaining('Cleanup save: committed'), findsOneWidget);
+      expect(
+        find.textContaining('Cleanup final cleanup: false'),
+        findsOneWidget,
+      );
+      expect(find.text('Device gate: occupied'), findsOneWidget);
+      expect(tester.widget<FilledButton>(start).onPressed, isNull);
+
+      r.observe(
+        RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.ready,
+          operation: result(settled: true),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Device gate: free'), findsOneWidget);
+      expect(find.textContaining('Cleanup save: failed'), findsOneWidget);
+      expect(
+        find.textContaining('Resources confirmed released: true'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Round trip succeeded: true'), findsOneWidget);
+
+      quit.device.host.text = tcpB.host;
+      quit.device.port.text = '${tcpB.port}';
+      model.changeOperation(DiagnosticOperation.respond);
+      r.accepted = Completer<void>();
+      await tester.ensureVisible(start);
+      await tester.pumpAndSettle();
+      expect(model.starting, isFalse);
+      expect(quit.device.selectedTarget, tcpB);
+      expect(model.canStart, isTrue);
+      expect(tester.widget<FilledButton>(start).onPressed, isNotNull);
+      await tester.tap(start, kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(r.diagnosticStarts, 2);
+      expect(read, findsNothing);
+      r.accepted.completeError(
+        const RuntimeFault(host: CoordinationFault.commandPathUnverified),
+      );
+      await tester.pump();
+      expect(
+        find.textContaining('could not verify the Companion command path'),
+        findsOneWidget,
+      );
+      expect(find.text('Showing previous attempt 1.'), findsOneWidget);
+      expect(
+        find.text('Captured connection for attempt 1: TCP'),
+        findsOneWidget,
+      );
+      expect(model.attemptTarget, tcpA);
+      expect(model.frozenTarget, tcpB);
+      expect(model.frozenRequest, isA<RespondParameterRequest>());
+      await tester.tap(read);
+      await tester.pumpAndSettle();
+      expect(r.reads, [id]);
+      expect(quit.history.detail, same(run));
+      expect(r.diagnosticStarts, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
   testWidgets('TCP diagnostic shows its kind and attempt without an address', (
     tester,
   ) async {

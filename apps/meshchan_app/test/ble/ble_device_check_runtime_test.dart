@@ -29,15 +29,19 @@ void main() {
       final diagnostics = DiagnosticsModel(f.runtime, f.model);
       addTearDown(diagnostics.dispose);
       expect(f.model.canCheck, isTrue);
-      expect(f.model.selectedTarget, isNull);
+      expect(f.model.selectedTarget, f.model.bleTarget);
       for (final operation in [
         DiagnosticOperation.ping,
         DiagnosticOperation.respond,
       ]) {
         diagnostics.changeOperation(operation);
-        expect(diagnostics.canStart, isFalse);
+        expect(diagnostics.canStart, isTrue);
         await diagnostics.startDiagnostic();
-        expect(diagnostics.handle, isNull);
+        expect(
+          diagnostics.actionFailure?.host,
+          CoordinationFault.commandPathUnverified,
+        );
+        expect(diagnostics.attempt, isNull);
       }
 
       await f.model.check();
@@ -57,6 +61,8 @@ void main() {
 
   test('an old scan row and token cannot open the next generation', () async {
     final f = await _Fixture.open();
+    final diagnostics = DiagnosticsModel(f.runtime, f.model);
+    addTearDown(diagnostics.dispose);
     final oldTarget = f.model.bleTarget!;
     final oldRow = f.model.bleSnapshot!.candidates.single.id;
     final newRow = f.runtime.bleChanges!.firstWhere(
@@ -68,6 +74,9 @@ void main() {
     await f.state((s) => s.gate == DeviceGateState.free);
     expect(f.model.selectBle(oldRow), isNull);
     expect(f.model.canCheck, isFalse);
+    expect(diagnostics.canStart, isFalse);
+    await diagnostics.startDiagnostic();
+    expect(diagnostics.handle, isNull);
     await f.model.check();
     expect(f.model.handle, isNull);
     await expectLater(
@@ -732,7 +741,7 @@ void main() {
         expect(safe, isNot(contains('79EAA38B')));
         expect(
           safe,
-          isNot(contains((f.model.checkTarget! as BleTarget).selectionId)),
+          isNot(contains((f.model.selectedTarget! as BleTarget).selectionId)),
         );
       },
     );

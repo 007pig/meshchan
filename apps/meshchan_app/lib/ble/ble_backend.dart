@@ -26,6 +26,10 @@ enum BleFailure {
   aborted,
   invalidHandle,
   busy,
+  dispatchFenced,
+  evidenceExpired,
+  initializationDeadlineExpired,
+  writeDeadlineExpired,
   protocol,
 }
 
@@ -125,10 +129,13 @@ abstract interface class BleBackend {
   Future<BleScanStop> stopScan(int generation);
 
   /// Create an unopened attempt from a peripheral observed in this scan.
+  /// The optional monotonic cutoffs apply through native GATT preparation.
   Future<BleConnection> createConnection({
     required int generation,
     required int scanGeneration,
     required int peripheral,
+    Duration? initializationCutoff,
+    Duration? evidenceCutoff,
   });
 
   /// Locate cleanup for a generation while create is pending or unconfirmed.
@@ -140,6 +147,9 @@ abstract interface class BleBackend {
 abstract interface class BleConnectionCleanup {
   int get generation;
   BleRelease get release;
+
+  /// Stops native preparation and writes synchronously without starting cleanup.
+  void fenceDispatch();
 
   /// Request cancel once. Observe events for a later terminal fact.
   Future<BleRelease> cancel();
@@ -158,14 +168,25 @@ abstract interface class BleConnection implements BleConnectionCleanup {
   BleWriteSubmission submission(int operation);
 
   Future<void> connect();
-  Future<List<BleGattService>> discover();
+
+  /// Collect service bindings without starting characteristic discovery.
+  Future<void> discoverServices();
+
+  /// Resolve the characteristics of the discovered services.
+  Future<List<BleGattService>> discoverCharacteristics();
+
   Future<bool> setNotify(BleGattCharacteristic characteristic, bool enabled);
   Future<int> maximumWriteLength(BleWriteType type);
+
+  /// The operation deadline and optional first-write evidence cutoff use the
+  /// process-monotonic clock and are checked at native submission.
   Future<void> write(
     int operation,
     BleGattCharacteristic characteristic,
-    Uint8List bytes,
-  );
+    Uint8List bytes, {
+    Duration? writeCutoff,
+    Duration? evidenceCutoff,
+  });
 }
 
 sealed class BleEvent {
@@ -195,6 +216,7 @@ final class BleDiscovery extends BleEvent {
     required this.peripheral,
     this.name,
     this.rssi,
+    this.peerIdentity,
   });
 
   final int generation;
@@ -203,6 +225,10 @@ final class BleDiscovery extends BleEvent {
   /// Display metadata. Keep it out of diagnostics and logs.
   final String? name;
   final int? rssi;
+
+  /// A native host identity used only for root-local equality across scans.
+  /// Absent identity confers no command-path independence.
+  final String? peerIdentity;
 }
 
 final class BleScanStopped extends BleEvent {

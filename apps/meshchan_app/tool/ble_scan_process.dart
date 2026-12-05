@@ -149,5 +149,7 @@ final class _ControlledScan implements BleBackend {
     required int generation,
     required int scanGeneration,
     required int peripheral,
+    Duration? initializationCutoff,
+    Duration? evidenceCutoff,
   }) async => throw StateError('Discovery must not create a connection');
 }

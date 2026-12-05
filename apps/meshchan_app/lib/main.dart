@@ -117,11 +117,15 @@ void main(List<String> arguments) {
     final bleBackend = DarwinBleBackend();
     Future<void>? lastBleReceipt;
     StreamSubscription<RuntimeSnapshot>? bleVerification;
-    void recordBleFacts(String stage) {
+    void recordBleFacts(String stage, {Future<bool> Function()? verifyClock}) {
       final previous = lastBleReceipt;
       lastBleReceipt = () async {
         await previous;
-        await _publishBlePassiveFacts(bleBackend, stage);
+        await _publishBlePassiveFacts(
+          bleBackend,
+          stage,
+          verifyClock: verifyClock,
+        );
       }();
     }
 
@@ -153,7 +157,7 @@ void main(List<String> arguments) {
       bleVerification = runtime.changes.listen((snapshot) {
         if (snapshot.phase == RuntimePhase.ready) {
           unawaited(bleVerification?.cancel());
-          recordBleFacts('offlineReady');
+          recordBleFacts('offlineReady', verifyClock: runtime.verifyBleClock);
         }
       });
     }
@@ -304,20 +308,27 @@ void main(List<String> arguments) {
   }
 }
 
-Future<void> _publishBlePassiveFacts(BleBackend backend, String stage) async {
+Future<void> _publishBlePassiveFacts(
+  BleBackend backend,
+  String stage, {
+  Future<bool> Function()? verifyClock,
+}) async {
   final report = <String, Object?>{
     'verification': 'meshchan.ble.passive.2c2',
     'stage': stage,
     'passed': false,
   };
   try {
+    final clockVerified = await verifyClock?.call();
     final facts = await backend.snapshot().timeout(const Duration(seconds: 3));
     report.addAll({
       'state': facts.state.name,
       'authorization': facts.authorization.name,
       'centralAllocations': facts.centralAllocations,
       'peripheralAllocations': facts.peripheralAllocations,
+      'clockDomainVerified': ?clockVerified,
       'passed':
+          clockVerified != false &&
           facts.state == BleAdapterState.uninitialized &&
           facts.authorization == BleAuthorization.unknown &&
           facts.centralAllocations == 0 &&

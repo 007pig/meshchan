@@ -9,6 +9,14 @@ for test selection and reporting.
 
 ## Companion connection development
 
+The macOS App uses the production root BLE broker through
+`RuntimeController` and the existing worker. Internal Start takes an
+immutable `BleTarget` from the current discovery binding. Both Device Check
+and recorded diagnostics require scoped command-path evidence before worker
+Commit. No qualified production evidence provider is configured in 2C.5.
+See the [2C.5 validation record](validation/phase-2c5-ble-worker-bridge.md)
+and [BLE bridge contract](protocol/ble-transport.md#root-and-worker-bridge).
+
 Start with the [Phase 2B source delivery](releases/phase-2b-delivery.md) for
 the implemented TCP entry points, controlled deployment limits, and 2C–2F
 handoffs. Use the [Companion architecture](architecture/companion-connections.md)

@@ -1,15 +1,22 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:meshcore_link/meshcore_link.dart'
-    show BleTarget, CompanionTransport, maxSerialFrameContentLength;
+    show
+        BleTarget,
+        CompanionTransport,
+        ProcessCompanionDeadlineClock,
+        maxSerialFrameContentLength;
 
 import 'ble_backend.dart';
+import 'ble_bridge_protocol.dart';
 
 part 'ble_gatt_transport.dart';
+part 'ble_root_broker.dart';
 
 enum BleDiscoveryPhase {
   inactive,
@@ -44,11 +51,12 @@ final class BleCandidateId {
 }
 
 final class BleCandidate {
-  const BleCandidate._(this.id, this.name, this.rssi);
+  const BleCandidate._(this.id, this.name, this.rssi, this._path);
 
   final BleCandidateId id;
   final String name;
   final int? rssi;
+  final int _path;
 }
 
 final class BleDiscoverySnapshot {
@@ -90,20 +98,24 @@ abstract interface class BleDiscoveryClock {
   Timer schedule(Duration delay, void Function() wake);
 }
 
-final class _MonotonicClock implements BleDiscoveryClock {
-  final _watch = Stopwatch()..start();
+/// Uses the same process clock as the worker's Companion Session.
+final class ProcessBleClock implements BleDiscoveryClock {
+  const ProcessBleClock();
+
+  static const _clock = ProcessCompanionDeadlineClock();
 
   @override
-  Duration get now => _watch.elapsed;
+  Duration get now => _clock.now();
 
   @override
-  Timer schedule(Duration delay, void Function() wake) => Timer(delay, wake);
+  Timer schedule(Duration delay, void Function() wake) =>
+      _clock.schedule(delay, wake);
 }
 
 /// Owns scan generations for the lifetime of the App's BLE backend.
 final class BleDiscoveryOwner {
   BleDiscoveryOwner(this._backend, {BleDiscoveryClock? clock})
-    : _clock = clock ?? _MonotonicClock();
+    : _clock = clock ?? const ProcessBleClock();
 
   static const scanBudget = Duration(seconds: 10);
   static const releaseBudget = Duration(seconds: 10);
@@ -130,7 +142,7 @@ final class BleDiscoveryOwner {
   }
 
   /// Owns an isolated host's discovery and connection on the same backend.
-  /// The normal App uses [bind] and has no active connection admission yet.
+  /// The normal App uses [bind] with worker-owned admission.
   BleOwnedConnectionScope bindOwnedHarness(int runtimeGeneration) =>
       BleOwnedConnectionScope._(bind(runtimeGeneration));
 
@@ -166,6 +178,9 @@ final class BleDiscoveryBinding {
   final _listeners = <MultiStreamController<BleDiscoverySnapshot>>{};
   final _retirement = Completer<void>();
   final _candidates = <int, BleCandidate>{};
+  final _commandPaths = <String, int>{};
+  static const _commandPathLimit = 1024;
+  static const _ambiguousPath = 0;
   bool _publishing = false;
   bool _observing = true;
   bool _retired = false;
@@ -176,6 +191,7 @@ final class BleDiscoveryBinding {
   BleDiscoveryFailure? _failure;
   _Scan? _scan;
   BleGattTransport? _connection;
+  BleGattTransport? _workerConnectionHold;
   int? _candidateGeneration;
   BleTarget? _target;
   BleSelectionScope? _selection;
@@ -208,24 +224,28 @@ final class BleDiscoveryBinding {
       _observing &&
       _scan == null &&
       _connection == null &&
+      _workerConnectionHold == null &&
       !_backend.hasConnectionResources;
 
   /// Radio ownership is independent of the binding's passive event observer.
   bool get nativeResourcesReleased =>
-      _scan == null && _connection == null && !_backend.hasConnectionResources;
+      _scan == null &&
+      _connection == null &&
+      _workerConnectionHold == null &&
+      !_backend.hasConnectionResources;
 
   bool get resourcesReleased =>
       nativeResourcesReleased && (!_retired || _observerRetired);
   bool get releaseUnconfirmed =>
       _observerReleaseUnconfirmed || _scan?.unconfirmed == true;
 
-  /// Waits for scan and observer cleanup. [resourcesReleased] also accounts
-  /// for any connection resources that a future connection owner must settle.
+  /// After retirement, waits for connection, scan, and observer cleanup.
   Future<void> get settled => _retired
       ? _retirement.future
       : (_scan?.settlement.future ?? Future<void>.value());
 
   Duration newCutoff() => cutoffAfter(BleDiscoveryOwner.scanBudget);
+  Duration get now => _clock.now;
   Duration cutoffAfter(Duration budget) => _clock.now + budget;
   bool beforeCutoff(Duration cutoff) => _clock.now < cutoff;
   Timer scheduleCutoff(Duration cutoff, void Function() wake) {
@@ -320,7 +340,51 @@ final class BleDiscoveryBinding {
     return selection;
   }
 
-  /// Accepts binding/scan-scoped evidence from the future connection owner.
+  /// Read-only product preflight. This never consults the native backend.
+  int? _workerPathFor(BleTarget target) {
+    final selection = resolve(target);
+    if (selection == null || !canMutate) return null;
+    return _candidates[selection.peripheral]!._path;
+  }
+
+  /// The root broker calls this in the synchronous turn that consumes a
+  /// committed worker grant. The bridge hold outlives native retirement.
+  BleGattTransport? _claimWorkerConnection(
+    BleTarget target, {
+    required int path,
+    required Duration cutoff,
+    required Duration evidenceCutoff,
+    required int Function() outstandingWorkerFrames,
+  }) {
+    final selection = resolve(target);
+    if (selection == null ||
+        _workerPathFor(target) != path ||
+        !beforeCutoff(cutoff)) {
+      return null;
+    }
+    return _workerConnectionHold = BleGattTransport._(
+      this,
+      target,
+      cutoff,
+      null,
+      false,
+      workerSelection: selection,
+      evidenceCutoff: evidenceCutoff,
+      outstandingWorkerFrames: outstandingWorkerFrames,
+    );
+  }
+
+  /// The broker retires its delivery and control work before clearing its
+  /// own hold. A native release alone leaves this hold intact.
+  void _releaseWorkerConnection(BleGattTransport transport) {
+    if (identical(_workerConnectionHold, transport) && _connection == null) {
+      _workerConnectionHold = null;
+      _publish();
+      _maybeRetireObserver();
+    }
+  }
+
+  /// Accepts binding/scan-scoped evidence from the connection owner.
   void invalidateMapping(int scanGeneration) {
     if (_retired || scanGeneration != _candidateGeneration) return;
     _invalidate(BleDiscoveryFailure.mappingLost);
@@ -338,9 +402,10 @@ final class BleDiscoveryBinding {
     _retired = true;
     _connection?._stop();
     _resetMapping();
+    _commandPaths.clear();
     stop();
     _publish();
-    if (_scan == null) _retireObserver();
+    _maybeRetireObserver();
   }
 
   void _workWake(int generation) {
@@ -509,11 +574,32 @@ final class BleDiscoveryBinding {
       return;
     }
     final name = _displayName(event.name);
-    if (previous?.name == name && previous?.rssi == event.rssi) return;
+    final path = _commandPath(event.peerIdentity);
+    final combinedPath = previous == null || previous._path == path
+        ? path
+        : _ambiguousPath;
+    if (previous?.name == name &&
+        previous?.rssi == event.rssi &&
+        previous?._path == combinedPath) {
+      return;
+    }
     final id = previous?.id ?? BleCandidateId._(event.peripheral);
-    _candidates[event.peripheral] = BleCandidate._(id, name, event.rssi);
+    _candidates[event.peripheral] = BleCandidate._(
+      id,
+      name,
+      event.rssi,
+      combinedPath,
+    );
     scan.started = true;
     _markScanning();
+  }
+
+  int _commandPath(String? identity) {
+    if (identity == null) return _ambiguousPath;
+    final previous = _commandPaths[identity];
+    if (previous != null) return previous;
+    if (_commandPaths.length == _commandPathLimit) return _ambiguousPath;
+    return _commandPaths[identity] = _commandPaths.length + 1;
   }
 
   void _markScanning() {
@@ -601,15 +687,21 @@ final class BleDiscoveryBinding {
     scan.settlement.complete();
     _publish();
     _reportRelease(scan, BleDiscoveryRelease.released);
-    if (_retired) _retireObserver();
+    _maybeRetireObserver();
   }
 
   void _reportRelease(_Scan scan, BleDiscoveryRelease release) {
     scheduleMicrotask(() => scan.onRelease(scan.generation, release));
   }
 
-  void _retireObserver() {
-    if (_observerRetiring) return;
+  void _maybeRetireObserver() {
+    if (!_retired ||
+        _scan != null ||
+        _connection != null ||
+        _workerConnectionHold != null ||
+        _observerRetiring) {
+      return;
+    }
     _observerRetiring = true;
     unawaited(_finishRetirement());
   }

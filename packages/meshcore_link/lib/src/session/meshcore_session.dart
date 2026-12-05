@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../protocol/companion_messages.dart';
 import '../timer_delay.dart';
+import '../transport/companion_deadline.dart';
 import '../transport/companion_transport.dart';
 
 part 'meshcore_reception.dart';
@@ -198,6 +199,12 @@ final class MeshCoreSession {
   }
 
   final CompanionTransport _transport;
+  late final DeadlineCompanionTransport? _deadlineTransport =
+      switch (_transport) {
+        final DeadlineCompanionTransport transport => transport,
+        _ => null,
+      };
+  late final CompanionDeadlineClock? _clock = _deadlineTransport?.deadlineClock;
   final Uint8List _appStart;
   final Uint8List _deviceQuery;
   final Duration requestTimeout;
@@ -221,6 +228,7 @@ final class MeshCoreSession {
   StreamSubscription<Uint8List>? _subscription;
   Completer<MeshCoreSessionInfo>? _connecting;
   Future<void>? _closing;
+  CompanionDeadline? _initializationDeadline;
   Timer? _initializationTimer;
   Timer? _startupTimer;
   _PendingRequest? _pending;
@@ -380,75 +388,210 @@ final class MeshCoreSession {
     final connecting = _connecting = Completer<MeshCoreSessionInfo>();
     _setState(MeshCoreSessionState.opening);
     try {
+      if (_clock case final clock?) {
+        _initializationDeadline = CompanionDeadline(
+          _cutoffAfter(clock.now(), initializationTimeout),
+          CompanionDeadlineKind.initialization,
+        );
+      }
       _subscription = _transport.frames.listen(
         _receive,
-        onError: (Object error, StackTrace stack) =>
-            _fail(_failure(MeshCoreSessionFailureKind.transport, error, stack)),
-        onDone: () => _fail(_failure(MeshCoreSessionFailureKind.disconnected)),
+        onError: _transportError,
+        onDone: () => _transportError(null, StackTrace.current),
       );
-      _initializationTimer = Timer(timerDelay(initializationTimeout), () {
-        _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
-      });
-      // Future.sync observes both synchronous throws and eventual async errors.
-      unawaited(
-        Future.sync(_transport.open).then<void>(
-          (_) => _opened(),
-          onError: (Object error, StackTrace stack) => _fail(
-            _failure(MeshCoreSessionFailureKind.transport, error, stack),
-          ),
-        ),
-      );
+      if (_initializationDeadline case final deadline?) {
+        if (_state == MeshCoreSessionState.opening) {
+          _armInitializationDeadline(deadline);
+          _openTransport(
+            () => _expire(deadline)
+                ? Future.value()
+                : _deadlineTransport!.openBefore(deadline),
+          );
+        }
+      } else {
+        _initializationTimer = Timer(timerDelay(initializationTimeout), () {
+          _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
+        });
+        _openTransport(_transport.open);
+      }
     } catch (error, stack) {
-      _fail(_failure(MeshCoreSessionFailureKind.transport, error, stack));
+      _transportError(error, stack);
     }
     return connecting.future;
   }
 
+  void _openTransport(Future<void> Function() open) {
+    // Future.sync observes both synchronous throws and eventual async errors.
+    unawaited(
+      Future.sync(open).then<void>((_) => _opened(), onError: _transportError),
+    );
+  }
+
+  void _armInitializationDeadline(CompanionDeadline deadline) {
+    _initializationTimer = _scheduleAt(deadline, () {
+      if (_state != MeshCoreSessionState.opening &&
+          _state != MeshCoreSessionState.initializing) {
+        return;
+      }
+      // A late initialization timer cannot replace an earlier request expiry
+      // if both callbacks became runnable while the event loop was stalled.
+      if (!_expire(_pending?.deadline ?? deadline)) {
+        _armInitializationDeadline(deadline);
+      }
+    });
+  }
+
   void _opened() {
-    if (_state != MeshCoreSessionState.opening) return;
+    if (_state != MeshCoreSessionState.opening ||
+        _expire(_initializationDeadline)) {
+      return;
+    }
     _setState(MeshCoreSessionState.initializing);
     if (startupDelay == Duration.zero) {
       _send(_deviceQuery, _RequestKind.deviceQuery);
     } else {
-      _startupTimer = Timer(timerDelay(startupDelay), () {
+      void startAfterDelay() {
         if (_state == MeshCoreSessionState.initializing) {
           _send(_deviceQuery, _RequestKind.deviceQuery);
         }
-      });
+      }
+
+      _startupTimer =
+          _clock?.schedule(startupDelay, startAfterDelay) ??
+          Timer(timerDelay(startupDelay), startAfterDelay);
     }
   }
 
   void _send(Uint8List content, _RequestKind kind, {_ReadyCommand? command}) {
     if (_state != kind.stage) return;
     assert(_pending == null);
-    final pending = _pending = _PendingRequest(++_requestId, kind, command);
     final timeout = kind == _RequestKind.sendChannelData
         ? sendTimeout
         : requestTimeout;
-    pending.timer = Timer(timerDelay(timeout), () {
-      if (_isCurrent(pending)) {
-        _fail(_failure(MeshCoreSessionFailureKind.requestTimeout));
-      }
-    });
+    CompanionDeadline? deadline;
+    if (_clock case final clock?) {
+      final now = clock.now();
+      final initialization = _state == MeshCoreSessionState.initializing
+          ? _initializationDeadline
+          : null;
+      if (_expire(initialization, now: now)) return;
+      final requestCutoff = _cutoffAfter(now, timeout);
+      deadline =
+          initialization != null && initialization.cutoff <= requestCutoff
+          ? initialization
+          : CompanionDeadline(requestCutoff, CompanionDeadlineKind.request);
+    }
+    final pending = _pending = _PendingRequest(
+      ++_requestId,
+      kind,
+      command,
+      deadline,
+    );
+    if (deadline != null) {
+      _armRequestDeadline(pending, deadline);
+    } else {
+      pending.timer = Timer(timerDelay(timeout), () {
+        if (_isCurrent(pending)) {
+          _fail(_failure(MeshCoreSessionFailureKind.requestTimeout));
+        }
+      });
+    }
     unawaited(
-      Future.sync(() {
+      Future<void>.sync(() {
+        if (!_isCurrent(pending) || _expire(deadline)) return Future.value();
         command?.dispatched = true;
         if (command != null) _reception?._readDispatched(command);
+        if (deadline != null) {
+          pending.handedOff = true;
+          return _deadlineTransport!.sendFrameBefore(
+            content,
+            deadline: deadline,
+            commandId: pending.id,
+          );
+        }
         return _transport.sendFrame(content);
       }).then<void>(
         (_) {
-          if (!_isCurrent(pending)) return;
+          if (!_isCurrent(pending) || _expire(deadline)) return;
           pending.sent = true;
           command?.localWriteCompleted = true;
           _completeRequest(pending);
         },
         onError: (Object error, StackTrace stack) {
-          if (_isCurrent(pending)) {
-            _fail(_failure(MeshCoreSessionFailureKind.transport, error, stack));
-          }
+          if (_isCurrent(pending)) _transportError(error, stack);
         },
       ),
     );
+  }
+
+  void _armRequestDeadline(
+    _PendingRequest pending,
+    CompanionDeadline deadline,
+  ) {
+    pending.timer = _scheduleAt(deadline, () {
+      if (_isCurrent(pending) && !_expire(deadline)) {
+        _armRequestDeadline(pending, deadline);
+      }
+    });
+  }
+
+  Timer _scheduleAt(CompanionDeadline deadline, void Function() callback) {
+    final clock = _clock!;
+    return clock.schedule(deadline.cutoff - clock.now(), callback);
+  }
+
+  Duration _cutoffAfter(Duration now, Duration budget) {
+    final cutoff = now + budget;
+    // Duration stores signed microseconds. A large positive explicit budget
+    // must not wrap into an already expired cutoff.
+    return cutoff < now
+        ? const Duration(microseconds: 0x7fffffffffffffff)
+        : cutoff;
+  }
+
+  bool _expire(CompanionDeadline? deadline, {Duration? now}) {
+    if (deadline == null || (now ?? _clock!.now()) < deadline.cutoff) {
+      return false;
+    }
+    _fail(_failure(_timeoutKind(deadline.kind)));
+    return true;
+  }
+
+  CompanionDeadline? get _activeDeadline =>
+      _pending?.deadline ??
+      switch (_state) {
+        MeshCoreSessionState.opening ||
+        MeshCoreSessionState.initializing => _initializationDeadline,
+        _ => null,
+      };
+
+  void _transportError(Object? error, StackTrace stack) {
+    if (error is! CompanionDeadlineExpired && _expire(_activeDeadline)) return;
+    final kind = switch (error) {
+      CompanionDeadlineExpired(:final kind) when _deadlineTransport != null =>
+        _timeoutKind(kind),
+      null || CompanionTransportDisconnected() =>
+        MeshCoreSessionFailureKind.disconnected,
+      _ => MeshCoreSessionFailureKind.transport,
+    };
+    _fail(_failure(kind, error, stack));
+  }
+
+  MeshCoreSessionFailureKind _timeoutKind(CompanionDeadlineKind kind) =>
+      switch (kind) {
+        CompanionDeadlineKind.initialization =>
+          MeshCoreSessionFailureKind.initializationTimeout,
+        CompanionDeadlineKind.request =>
+          MeshCoreSessionFailureKind.requestTimeout,
+      };
+
+  void _settleDisposition(
+    _PendingRequest pending,
+    CompanionCommandDisposition disposition,
+  ) {
+    if (!pending.handedOff) return;
+    pending.handedOff = false;
+    _deadlineTransport!.commandSettled(pending.id, disposition);
   }
 
   bool _isCurrent(_PendingRequest pending) =>
@@ -460,7 +603,9 @@ final class MeshCoreSession {
     try {
       response = decodeCompanionResponse(content);
     } on CompanionProtocolException catch (error, stack) {
-      _fail(_failure(MeshCoreSessionFailureKind.protocol, error, stack));
+      if (!_expire(_activeDeadline)) {
+        _fail(_failure(MeshCoreSessionFailureKind.protocol, error, stack));
+      }
       return;
     }
     // One observation per decoded input, independent of command matching and
@@ -468,10 +613,13 @@ final class MeshCoreSession {
     _reception?._observe(response);
     final pending = _pending;
     if (response is DeviceErrorResponse && pending != null) {
+      if (_expire(pending.deadline)) return;
+      _settleDisposition(pending, CompanionCommandDisposition.rejected);
       _fail(_failure(MeshCoreSessionFailureKind.deviceRejected, response));
     } else if (pending != null &&
         pending.accepts(response) &&
         pending.response == null) {
+      if (_expire(pending.deadline)) return;
       pending.response = response;
       pending.command?.matchingResponseObserved = true;
       _completeRequest(pending);
@@ -484,7 +632,9 @@ final class MeshCoreSession {
     if (!_isCurrent(pending) || !pending.sent || pending.response == null) {
       return;
     }
+    if (_expire(pending.deadline)) return;
     pending.timer?.cancel();
+    _settleDisposition(pending, CompanionCommandDisposition.response);
     if (pending.command case final command?) {
       // Commit success before releasing the record: close cannot strand its
       // Future or change an already committed result in the pump window.
@@ -499,7 +649,8 @@ final class MeshCoreSession {
     // The local token isolates continuations; it is not a wire request ID.
     scheduleMicrotask(() {
       if (_state != MeshCoreSessionState.initializing ||
-          pending.id != _requestId) {
+          pending.id != _requestId ||
+          _expire(_initializationDeadline)) {
         return;
       }
       final response = pending.response!;
@@ -546,7 +697,10 @@ final class MeshCoreSession {
   void _invalidate(MeshCoreSessionFailure failure) {
     _initializationTimer?.cancel();
     _startupTimer?.cancel();
-    _pending?.timer?.cancel();
+    if (_pending case final pending?) {
+      pending.timer?.cancel();
+      _settleDisposition(pending, CompanionCommandDisposition.unresolved);
+    }
     if (_activeCommand case final command?) {
       _terminateCommand(command, failure);
     }
@@ -682,12 +836,14 @@ final class _ReadyCommand {
 }
 
 final class _PendingRequest {
-  _PendingRequest(this.id, this.kind, this.command);
+  _PendingRequest(this.id, this.kind, this.command, this.deadline);
 
   final int id;
   final _RequestKind kind;
   final _ReadyCommand? command;
+  final CompanionDeadline? deadline;
   Timer? timer;
+  bool handedOff = false;
   bool sent = false;
   CompanionResponse? response;
 

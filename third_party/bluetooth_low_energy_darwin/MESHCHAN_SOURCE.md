@@ -35,6 +35,10 @@ source and the derivative are separate release-material inputs.
   The existing Pigeon schemas and generated sources retain their release
   bytes. The separately versioned StandardMethodCodec method channel is
   implemented in both Swift and the App's Dart adapter.
+  Its optional discovery peer identity stays on the App root. The root uses
+  it only for equality across scans and sends an opaque command-path key
+  to the worker. Distinct identifiers alone supply no evidence of command
+  path independence.
 - The plugin registers the App channel alongside the upstream APIs. Both
   legacy manager factories retain their lazy initialization and increment
   the same counters as the production App's explicit central acquisition.

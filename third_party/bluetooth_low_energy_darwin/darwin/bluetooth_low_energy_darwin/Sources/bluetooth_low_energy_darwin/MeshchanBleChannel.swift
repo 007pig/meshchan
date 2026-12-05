@@ -13,16 +13,21 @@ import FlutterMacOS
 final class MeshchanBleChannel {
     private static let version: Int64 = 1
     private let channel: FlutterMethodChannel
+    private let nowMicros: () -> Int64
     private let makeRadio: (MeshchanBleState) -> MeshchanBleRadio
     private var sequence = Int64(0)
     private lazy var state = MeshchanBleState(
         makeRadio: makeRadio,
+        nowMicros: nowMicros,
         emit: { [weak self] in self?.send($0) }
     )
 
     init(_ messenger: FlutterBinaryMessenger,
+         // Match the Dart VM's Darwin Timeline.now clock and microsecond units.
+         nowMicros: @escaping () -> Int64 = { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000) },
          makeRadio: @escaping (MeshchanBleState) -> MeshchanBleRadio = { MeshchanBleCoreBluetooth(owner: $0) }) {
         self.makeRadio = makeRadio
+        self.nowMicros = nowMicros
         channel = FlutterMethodChannel(name: "meshchan/ble_backend", binaryMessenger: messenger)
         channel.setMethodCallHandler { [weak self] call, reply in
             guard let self else { return reply(Self.error(.unavailable)) }
@@ -54,13 +59,24 @@ final class MeshchanBleChannel {
                 }
             case "scanStop":
                 try Self.finish(state.scanStop(args.id("generation")), reply, Self.scanStopFields)
+            case "reserveDispatchFence":
+                let generation = try args.id("generation")
+                Self.finish(state.reserveDispatchFence(generation), reply) { token in
+                    Self.dispatchFenceFields(generation, token: token)
+                }
             case "createConnection":
                 let generation = try args.id("generation")
                 switch try state.createConnection(
                     generation, scanGeneration: args.id("scanGeneration"),
-                    peripheral: args.id("peripheral")
+                    peripheral: args.id("peripheral"),
+                    dispatchToken: args.id("dispatchToken"),
+                    cutoffs: MeshchanBleOpenCutoffs(
+                        initializationMicros: args.optionalPositiveInteger("initializationCutoffMicros"),
+                        evidenceMicros: args.optionalPositiveInteger("evidenceCutoffMicros")
+                    )
                 ) {
-                case .success: reply(nil)
+                case .success(let token):
+                    reply(Self.dispatchFenceFields(generation, token: token))
                 case .failure(let failure):
                     // This proof comes only from the native admission gate.
                     reply(["version": Self.version, "generation": generation, "rejected": failure.rawValue])
@@ -71,8 +87,10 @@ final class MeshchanBleChannel {
                 try reply(state.cancel(args.id("generation")).rawValue)
             case "retire":
                 try reply(state.retire(args.id("generation")).rawValue)
-            case "discover":
-                try state.discover(args.id("generation")) {
+            case "discoverServices":
+                try state.discoverServices(args.id("generation")) { Self.finish($0, reply) { _ in nil } }
+            case "discoverCharacteristics":
+                try state.discoverCharacteristics(args.id("generation")) {
                     Self.finish($0, reply) { $0.map(Self.serviceFields) }
                 }
             case "notify":
@@ -87,15 +105,18 @@ final class MeshchanBleChannel {
             case "write":
                 try state.write(
                     args.id("generation"), service: args.id("service"), characteristic: args.id("characteristic"),
-                    operation: args.id("operation"), value: args.bytes()
+                    operation: args.id("operation"), value: args.bytes(),
+                    writeCutoffMicros: args.optionalPositiveInteger("writeCutoffMicros"),
+                    evidenceCutoffMicros: args.optionalPositiveInteger("evidenceCutoffMicros")
                 ) {
                     Self.finish($0, reply) { _ in nil }
                 }
             default:
                 reply(FlutterMethodNotImplemented)
             }
+        } catch let failure as MeshchanBleFailure {
+            reply(Self.error(failure))
         } catch {
-            // Conversion errors and native error strings never cross the channel.
             reply(Self.error(.protocolError))
         }
     }
@@ -119,6 +140,7 @@ final class MeshchanBleChannel {
             fields = ["type": "discovery", "generation": generation, "peripheral": peer.instance]
             fields["name"] = peer.name
             fields["rssi"] = peer.rssi
+            fields["peerIdentity"] = peer.identity?.uuidString
         case .scanStopped(let generation, let result):
             fields = Self.scanStopFields(result)
             fields["type"] = "scanStopped"
@@ -168,6 +190,11 @@ final class MeshchanBleChannel {
         ["stopped": result.stopped, "observerSettled": result.observerSettled]
     }
 
+    private static func dispatchFenceFields(_ generation: Int64, token: Int64) -> [String: Any] {
+        ["version": version, "generation": generation, "dispatchToken": token,
+         "fenceDispatchAddress": MeshchanBleDispatchFence.stopAddress]
+    }
+
     private static func serviceFields(_ service: MeshchanBleGattService) -> [String: Any] {
         ["instance": service.instance, "uuid": service.uuid, "characteristics": service.characteristics.map {
             ["instance": $0.instance, "uuid": $0.uuid, "properties": Int64($0.properties), "notifying": $0.notifying]
@@ -205,6 +232,11 @@ final class MeshchanBleChannel {
                 throw MeshchanBleFailure.protocolError
             }
             return value
+        }
+
+        func optionalPositiveInteger(_ key: String) throws -> Int64? {
+            guard fields[key] != nil else { return nil }
+            return try id(key)
         }
 
         func bool(_ key: String) throws -> Bool {

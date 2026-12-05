@@ -224,7 +224,8 @@ final class MeshchanBleCoreBluetooth: NSObject, MeshchanBleRadio, CBCentralManag
             return MeshchanBlePeer(
                 instance: instance,
                 name: advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? peripheral.name,
-                rssi: RSSI.intValue
+                rssi: RSSI.intValue,
+                identity: peripheral.identifier
             )
         }
     }

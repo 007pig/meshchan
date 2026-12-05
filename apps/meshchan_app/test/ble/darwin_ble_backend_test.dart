@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -70,6 +71,179 @@ Matcher _failure(BleFailure failure) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('Stop fences a create queued before the native create reply', () async {
+    final stopped = <int>[];
+    final fence = NativeCallable<Void Function(Int64)>.isolateLocal(
+      stopped.add,
+    );
+    addTearDown(fence.close);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final queued = Completer<MethodCall>();
+    final reply = Completer<Object?>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      calls.add(call.method);
+      switch (call.method) {
+        case 'reserveDispatchFence':
+          return {
+            'version': 1,
+            'generation': 1,
+            'dispatchToken': 42,
+            'fenceDispatchAddress': fence.nativeFunction.address,
+          };
+        case 'createConnection':
+          queued.complete(call);
+          return reply.future;
+        default:
+          throw StateError('Unexpected native call ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+    final backend = DarwinBleBackend();
+    final opening = expectLater(
+      backend.createConnection(
+        generation: 1,
+        scanGeneration: 7,
+        peripheral: 12,
+      ),
+      throwsA(_failure(BleFailure.dispatchFenced)),
+    );
+    final create = await queued.future;
+    backend.cleanupForConnection(1)!.fenceDispatch();
+    final stoppedBeforeReply = List<int>.of(stopped);
+    reply.complete({
+      'version': 1,
+      'generation': 1,
+      'rejected': 'dispatchFenced',
+    });
+    await opening;
+    expect(backend.hasConnectionResources, isFalse);
+    await backend.detach();
+
+    expect(stoppedBeforeReply, [42]);
+    expect(create.arguments, containsPair('dispatchToken', 42));
+    expect(calls, ['reserveDispatchFence', 'createConnection']);
+  });
+
+  test(
+    'Stop calls the native fence synchronously for a pending write',
+    () async {
+      final stopped = <int>[];
+      final fence = NativeCallable<Void Function(Int64)>.isolateLocal(
+        stopped.add,
+      );
+      addTearDown(fence.close);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final queued = Completer<void>();
+      final reply = Completer<Object?>();
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'reserveDispatchFence':
+          case 'createConnection':
+            return {
+              'version': 1,
+              'generation': 1,
+              'dispatchToken': 42,
+              'fenceDispatchAddress': fence.nativeFunction.address,
+            };
+          case 'write':
+            queued.complete();
+            return reply.future;
+          case 'retire':
+            return 'released';
+          default:
+            throw StateError('Unexpected native call ${call.method}');
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+      final backend = DarwinBleBackend();
+      final link = await backend.createConnection(
+        generation: 1,
+        scanGeneration: 7,
+        peripheral: 12,
+      );
+      final failed = expectLater(
+        link.write(1, _characteristic, Uint8List.fromList([0x16, 3])),
+        throwsA(_failure(BleFailure.dispatchFenced)),
+      );
+      await queued.future;
+
+      link.fenceDispatch();
+      link.fenceDispatch();
+      expect(stopped, [42]);
+      expect(calls, ['reserveDispatchFence', 'createConnection', 'write']);
+      reply.completeError(PlatformException(code: 'dispatchFenced'));
+      await failed;
+      expect(link.submission(1), BleWriteSubmission.notSubmitted);
+      expect(await link.retire(), BleRelease.released);
+      await backend.detach();
+    },
+  );
+
+  for (final retireFirst in [false, true]) {
+    test(
+      'Stop prevents create after a held reservation reply, retireFirst=$retireFirst',
+      () async {
+        final stopped = <int>[];
+        final fence = NativeCallable<Void Function(Int64)>.isolateLocal(
+          stopped.add,
+        );
+        addTearDown(fence.close);
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final queued = Completer<void>();
+        final reply = Completer<Object?>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(_channel, (call) async {
+          calls.add(call.method);
+          switch (call.method) {
+            case 'reserveDispatchFence':
+              queued.complete();
+              return reply.future;
+            case 'retire':
+              return 'released';
+            default:
+              throw StateError('Unexpected native call ${call.method}');
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+        final backend = DarwinBleBackend();
+        final opening = expectLater(
+          backend.createConnection(
+            generation: 1,
+            scanGeneration: 7,
+            peripheral: 12,
+          ),
+          throwsA(
+            _failure(
+              retireFirst ? BleFailure.aborted : BleFailure.dispatchFenced,
+            ),
+          ),
+        );
+        await queued.future;
+        final cleanup = backend.cleanupForConnection(1)!;
+        cleanup.fenceDispatch();
+        if (retireFirst) expect(await cleanup.retire(), BleRelease.released);
+        reply.complete({
+          'version': 1,
+          'generation': 1,
+          'dispatchToken': 42,
+          'fenceDispatchAddress': fence.nativeFunction.address,
+        });
+        await opening;
+        if (!retireFirst) expect(await cleanup.retire(), BleRelease.released);
+        expect(stopped, retireFirst ? isEmpty : [42]);
+        expect(calls, ['reserveDispatchFence', 'retire']);
+        expect(backend.hasConnectionResources, isFalse);
+        await backend.detach();
+      },
+    );
+  }
 
   test(
     'an unconfirmed create keeps generation-scoped cleanup available',
@@ -438,10 +612,17 @@ void main() {
       final observer = fixture.events.listen(events.add);
       final link = await _attempt(fixture);
 
-      final discovery = link.discover();
+      final discovery = link.discoverServices();
       final discovering = await fixture.nextRequest();
-      expect(discovering.call.method, 'discover');
-      discovering.reply([
+      expect(discovering.call.method, 'discoverServices');
+      discovering.reply();
+      await discovery;
+      expect(fixture.hasWaitingRequest, isFalse);
+
+      final characteristics = link.discoverCharacteristics();
+      final resolving = await fixture.nextRequest();
+      expect(resolving.call.method, 'discoverCharacteristics');
+      resolving.reply([
         {
           'instance': 20,
           'uuid': '180F',
@@ -455,7 +636,7 @@ void main() {
           ],
         },
       ]);
-      final service = (await discovery).single;
+      final service = (await characteristics).single;
       final characteristic = service.characteristics.single;
       expect(characteristic.generation, link.generation);
       expect(characteristic.service, service.instance);
@@ -640,7 +821,7 @@ void main() {
     final fixture = FakeBleBackend();
     final link = await _attempt(fixture);
     final results = <Future<void>>[];
-    final discover = link.discover();
+    final discover = link.discoverServices();
     results.add(expectLater(discover, throwsA(_failure(BleFailure.aborted))));
     final discovering = await fixture.nextRequest();
     final notify = link.setNotify(_characteristic, true);

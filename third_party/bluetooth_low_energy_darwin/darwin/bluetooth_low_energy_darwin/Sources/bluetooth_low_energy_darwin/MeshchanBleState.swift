@@ -4,7 +4,68 @@ let meshchanBleCandidateLimit = 64
 
 enum MeshchanBleFailure: String, Error {
     case operationFailed, authentication, unavailable, invalidState, aborted, invalidHandle, busy
+    case dispatchFenced, evidenceExpired, initializationDeadlineExpired, writeDeadlineExpired
     case protocolError = "protocol"
+}
+
+// The Dart root and the platform thread share this fence. Sending Stop on
+// the method channel would put it behind preparation and writes already queued.
+final class MeshchanBleDispatchFence {
+    private static let registryLock = NSLock()
+    private static var nextToken: Int64 = 0
+    private static var active: [Int64: MeshchanBleDispatchFence] = [:]
+    private static let stop: @convention(c) (Int64) -> Void = { token in
+        registryLock.lock()
+        let fence = active[token]
+        registryLock.unlock()
+        fence?.markStopped()
+    }
+    static var stopAddress: Int { unsafeBitCast(stop, to: Int.self) }
+
+    let token: Int64
+    private let lock = NSLock()
+    private var stopped = false
+
+    static func register() -> MeshchanBleDispatchFence {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        nextToken += 1
+        let fence = MeshchanBleDispatchFence(token: nextToken)
+        active[nextToken] = fence
+        return fence
+    }
+
+    private init(token: Int64) { self.token = token }
+
+    private func markStopped() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    func unregister() {
+        Self.registryLock.lock()
+        defer { Self.registryLock.unlock() }
+        Self.active.removeValue(forKey: token)
+    }
+
+    func submit<T>(_ action: () -> Result<T, MeshchanBleFailure>) -> Result<T, MeshchanBleFailure> {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return .failure(.dispatchFenced) }
+        return action()
+    }
+}
+
+struct MeshchanBleOpenCutoffs {
+    let initializationMicros: Int64?
+    let evidenceMicros: Int64?
+
+    func failure(at now: Int64) -> MeshchanBleFailure? {
+        if let initializationMicros, now >= initializationMicros { return .initializationDeadlineExpired }
+        if let evidenceMicros, now >= evidenceMicros { return .evidenceExpired }
+        return nil
+    }
 }
 
 enum MeshchanBleAdapterState: String {
@@ -31,12 +92,14 @@ struct MeshchanBlePeer {
     let instance: Int64
     let name: String?
     let rssi: Int?
+    let identity: UUID?
 
-    init(instance: Int64, name: String?, rssi: Int?) {
+    init(instance: Int64, name: String?, rssi: Int?, identity: UUID? = nil) {
         self.instance = instance
         self.name = name
         // CoreBluetooth uses 127 when RSSI is unavailable.
         self.rssi = rssi == 127 ? nil : rssi
+        self.identity = identity
     }
 }
 
@@ -135,6 +198,8 @@ final class MeshchanBleState {
     private final class Attempt {
         let source: MeshchanBleSource
         let radio: MeshchanBleRadio
+        let openCutoffs: MeshchanBleOpenCutoffs
+        let dispatchFence: MeshchanBleDispatchFence
         var phase = Phase.prepared
         var localRequested = false
         var cancelIssued = false
@@ -142,27 +207,41 @@ final class MeshchanBleState {
         var lateConnectCancelIssued = false
         var adapterLost = false
         var ioUsable = true
-        var startedDiscovery = false
         var connectReply: MeshchanBleReply<Void>?
-        var discovery: Discovery?
+        var discovery = Discovery.ready
         var services: [MeshchanBleGattService] = []
         var notificationBindings = Set<Int64>()
         var notify: [Int64: NotifyOperation] = [:]
         var write: WriteOperation?
         var lastWrite = Int64(0)
 
-        init(_ source: MeshchanBleSource, radio: MeshchanBleRadio) {
+        init(_ source: MeshchanBleSource, radio: MeshchanBleRadio, openCutoffs: MeshchanBleOpenCutoffs,
+             dispatchFence: MeshchanBleDispatchFence) {
             self.source = source
             self.radio = radio
+            self.openCutoffs = openCutoffs
+            self.dispatchFence = dispatchFence
         }
+
+        deinit { dispatchFence.unregister() }
     }
 
-    private final class Discovery {
-        var services: [MeshchanBleGattService]?
-        var remaining = Set<Int64>()
+    private enum Discovery {
+        case ready
+        case discoveringServices(MeshchanBleReply<Void>)
+        case servicesDiscovered([MeshchanBleGattService])
+        case discoveringCharacteristics(CharacteristicDiscovery)
+        case finished
+    }
+
+    private final class CharacteristicDiscovery {
+        var services: [MeshchanBleGattService]
+        var remaining: Set<Int64>
         let reply: MeshchanBleReply<[MeshchanBleGattService]>
 
-        init(_ reply: @escaping MeshchanBleReply<[MeshchanBleGattService]>) {
+        init(_ services: [MeshchanBleGattService], reply: @escaping MeshchanBleReply<[MeshchanBleGattService]>) {
+            self.services = services
+            remaining = Set(services.map(\.instance))
             self.reply = reply
         }
     }
@@ -178,19 +257,25 @@ final class MeshchanBleState {
     }
 
     private let makeRadio: (MeshchanBleState) -> MeshchanBleRadio
+    private let nowMicros: () -> Int64
     private let emit: (MeshchanBleEvent) -> Void
     private var radio: MeshchanBleRadio?
     private var scan: Scan?
     private var attempt: Attempt?
+    private var dispatchReservation: (generation: Int64, fence: MeshchanBleDispatchFence)?
     private var retired: (source: MeshchanBleSource, lastWrite: Int64)?
     private var lastScan = Int64(0)
     private var lastAttempt = Int64(0)
 
     init(makeRadio: @escaping (MeshchanBleState) -> MeshchanBleRadio,
+         nowMicros: @escaping () -> Int64,
          emit: @escaping (MeshchanBleEvent) -> Void) {
         self.makeRadio = makeRadio
+        self.nowMicros = nowMicros
         self.emit = emit
     }
+
+    deinit { dispatchReservation?.fence.unregister() }
 
     var adapterState: MeshchanBleAdapterState { radio?.adapterState ?? .uninitialized }
     var authorization: MeshchanBleAuthorization { radio?.authorization ?? .unknown }
@@ -306,28 +391,61 @@ final class MeshchanBleState {
         }
     }
 
-    func createConnection(_ generation: Int64, scanGeneration: Int64,
-                          peripheral: Int64) -> Result<Void, MeshchanBleFailure> {
+    func reserveDispatchFence(_ generation: Int64) -> Result<Int64, MeshchanBleFailure> {
         guard generation > lastAttempt else { return .failure(.invalidHandle) }
         guard attempt == nil else { return .failure(.busy) }
-        guard scanGeneration == lastScan,
-              let scan, scan.generation == scanGeneration, scan.phase == .stopped,
-              scan.candidates.contains(peripheral) else { return .failure(.invalidHandle) }
-        guard available(scan.radio) else { return .failure(.unavailable) }
+        if let reservation = dispatchReservation {
+            guard reservation.generation == generation else { return .failure(.busy) }
+            return .success(reservation.fence.token)
+        }
+        let fence = MeshchanBleDispatchFence.register()
+        dispatchReservation = (generation, fence)
+        return .success(fence.token)
+    }
+
+    func createConnection(_ generation: Int64, scanGeneration: Int64, peripheral: Int64,
+                          dispatchToken: Int64, cutoffs: MeshchanBleOpenCutoffs) throws -> Result<Int64, MeshchanBleFailure> {
         let source = MeshchanBleSource(generation: generation, peripheral: peripheral)
-        guard scan.radio.arm(source) else { return .failure(.invalidHandle) }
+        if let attempt = matching(generation) {
+            guard attempt.source == source, attempt.dispatchFence.token == dispatchToken else {
+                throw MeshchanBleFailure.invalidHandle
+            }
+            return .success(dispatchToken)
+        }
+        guard let reservation = dispatchReservation, reservation.generation == generation else {
+            return .failure(.invalidHandle)
+        }
+        // A conflicting request cannot use the reservation or prove that
+        // the request holding its token will be unable to acquire ownership.
+        let fence = reservation.fence
+        guard fence.token == dispatchToken else { throw MeshchanBleFailure.invalidHandle }
+        dispatchReservation = nil
         lastAttempt = generation
-        attempt = Attempt(source, radio: scan.radio)
-        return .success(())
+        let result: Result<Int64, MeshchanBleFailure> = fence.submit {
+            guard scanGeneration == lastScan,
+                  let scan, scan.generation == scanGeneration, scan.phase == .stopped,
+                  scan.candidates.contains(peripheral) else { return .failure(.invalidHandle) }
+            guard available(scan.radio) else { return .failure(.unavailable) }
+            if let failure = cutoffs.failure(at: nowMicros()) { return .failure(failure) }
+            guard scan.radio.arm(source) else { return .failure(.invalidHandle) }
+            attempt = Attempt(source, radio: scan.radio, openCutoffs: cutoffs, dispatchFence: fence)
+            return .success(dispatchToken)
+        }
+        if case .failure = result { fence.unregister() }
+        return result
     }
 
     func connect(_ generation: Int64, reply: @escaping MeshchanBleReply<Void>) {
         guard let attempt = matching(generation) else { return reply(.failure(.invalidHandle)) }
         guard attempt.phase == .prepared else { return reply(.failure(.invalidState)) }
         guard available(attempt.radio) else { return reply(.failure(.unavailable)) }
-        attempt.phase = .connecting
-        attempt.connectReply = reply
-        attempt.radio.connect(attempt.source)
+        let submission = submitOpen(attempt) {
+            attempt.phase = .connecting
+            attempt.connectReply = reply
+            attempt.radio.connect(attempt.source)
+            return .success(())
+        }
+        if case .failure(let failure) = submission { reply(.failure(failure)) }
     }
 
     func connected(_ sender: MeshchanBleRadio, source: MeshchanBleSource) {
@@ -370,6 +488,10 @@ final class MeshchanBleState {
             // A create whose reply or delivery was lost may never have
             // reached us. Fence this generation before confirming absence.
             lastAttempt = max(lastAttempt, generation)
+            if let reservation = dispatchReservation, reservation.generation <= lastAttempt {
+                reservation.fence.unregister()
+                dispatchReservation = nil
+            }
             return .released
         }
         guard attempt.phase == .terminal else { return .unknown }
@@ -385,48 +507,76 @@ final class MeshchanBleState {
         terminate(attempt, reason: reason, error: error)
     }
 
-    func discover(_ generation: Int64, reply: @escaping MeshchanBleReply<[MeshchanBleGattService]>) {
+    func discoverServices(_ generation: Int64, reply: @escaping MeshchanBleReply<Void>) {
         guard let attempt = matching(generation) else { return reply(.failure(.invalidHandle)) }
         guard usable(attempt) else { return reply(.failure(.invalidState)) }
-        guard !attempt.startedDiscovery else {
-            return reply(.failure(attempt.discovery == nil ? .invalidState : .busy))
+        switch attempt.discovery {
+        case .ready: break
+        case .discoveringServices, .discoveringCharacteristics: return reply(.failure(.busy))
+        case .servicesDiscovered, .finished: return reply(.failure(.invalidState))
         }
-        attempt.startedDiscovery = true
-        attempt.discovery = Discovery(reply)
-        attempt.radio.discoverServices(attempt.source)
+        let submission = submitOpen(attempt) {
+            attempt.discovery = .discoveringServices(reply)
+            attempt.radio.discoverServices(attempt.source)
+            return .success(())
+        }
+        if case .failure(let failure) = submission { reply(.failure(failure)) }
     }
 
     func servicesDiscovered(_ sender: MeshchanBleRadio, source: MeshchanBleSource,
                             result: Result<[MeshchanBleGattService], MeshchanBleFailure>) {
-        guard let attempt = matching(sender, source: source), let discovery = attempt.discovery,
-              usable(attempt), discovery.services == nil else { return }
+        guard let attempt = matching(sender, source: source), usable(attempt),
+              case .discoveringServices(let reply) = attempt.discovery else { return }
         switch result {
         case .failure(let error):
-            failDiscovery(attempt, error)
+            attempt.ioUsable = false
+            attempt.discovery = .finished
+            reply(.failure(error))
         case .success(let services):
-            discovery.services = services
-            discovery.remaining = Set(services.map(\.instance))
-            if services.isEmpty {
-                finishDiscovery(attempt, discovery, services: services)
+            attempt.discovery = .servicesDiscovered(services)
+            reply(.success(()))
+        }
+    }
+
+    func discoverCharacteristics(_ generation: Int64, reply: @escaping MeshchanBleReply<[MeshchanBleGattService]>) {
+        guard let attempt = matching(generation) else { return reply(.failure(.invalidHandle)) }
+        guard usable(attempt) else { return reply(.failure(.invalidState)) }
+        let services: [MeshchanBleGattService]
+        switch attempt.discovery {
+        case .servicesDiscovered(let discovered): services = discovered
+        case .discoveringServices, .discoveringCharacteristics: return reply(.failure(.busy))
+        case .ready, .finished: return reply(.failure(.invalidState))
+        }
+        let discovery = CharacteristicDiscovery(services, reply: reply)
+        attempt.discovery = .discoveringCharacteristics(discovery)
+        if services.isEmpty {
+            finishDiscovery(attempt, discovery)
+            return
+        }
+        for service in services {
+            let submission = submitOpen(attempt) {
+                attempt.radio.discoverCharacteristics(attempt.source, service: service.instance)
+                return .success(())
+            }
+            if case .failure(let failure) = submission {
+                failCharacteristicDiscovery(attempt, discovery, failure)
                 return
             }
-            for service in services { sender.discoverCharacteristics(source, service: service.instance) }
         }
     }
 
     func characteristicsDiscovered(_ sender: MeshchanBleRadio, source: MeshchanBleSource, service: Int64,
                                    result: Result<[MeshchanBleGattCharacteristic], MeshchanBleFailure>) {
-        guard let attempt = matching(sender, source: source), let discovery = attempt.discovery,
-              usable(attempt), discovery.remaining.remove(service) != nil,
-              var services = discovery.services,
-              let index = services.firstIndex(where: { $0.instance == service }) else { return }
+        guard let attempt = matching(sender, source: source), usable(attempt),
+              case .discoveringCharacteristics(let discovery) = attempt.discovery,
+              discovery.remaining.remove(service) != nil,
+              let index = discovery.services.firstIndex(where: { $0.instance == service }) else { return }
         switch result {
         case .failure(let error):
-            failDiscovery(attempt, error)
+            failCharacteristicDiscovery(attempt, discovery, error)
         case .success(let characteristics):
-            services[index].characteristics = characteristics
-            discovery.services = services
-            if discovery.remaining.isEmpty { finishDiscovery(attempt, discovery, services: services) }
+            discovery.services[index].characteristics = characteristics
+            if discovery.remaining.isEmpty { finishDiscovery(attempt, discovery) }
         }
     }
 
@@ -442,15 +592,24 @@ final class MeshchanBleState {
         let current = attempt.services[service].characteristics[characteristic]
         // CBCharacteristicProperties.notify or .indicate.
         guard current.properties & 0x30 != 0 else { return reply(.failure(.invalidState)) }
-        guard let actual = attempt.radio.isNotifying(source) else { return reply(.failure(.invalidHandle)) }
-        attempt.services[service].characteristics[characteristic].notifying = actual
-        if actual == enabled {
-            if enabled { attempt.notificationBindings.insert(source.characteristic) }
-            else { attempt.notificationBindings.remove(source.characteristic) }
-            return reply(.success(actual))
+        func apply() -> Result<Bool?, MeshchanBleFailure> {
+            guard let actual = attempt.radio.isNotifying(source) else { return .failure(.invalidHandle) }
+            if enabled, let failure = attempt.openCutoffs.failure(at: nowMicros()) { return .failure(failure) }
+            attempt.services[service].characteristics[characteristic].notifying = actual
+            if actual == enabled {
+                if enabled { attempt.notificationBindings.insert(source.characteristic) }
+                else { attempt.notificationBindings.remove(source.characteristic) }
+                return .success(actual)
+            }
+            attempt.notify[source.characteristic] = NotifyOperation(enabled: enabled, reply: reply)
+            attempt.radio.notify(source, enabled: enabled)
+            return .success(nil)
         }
-        attempt.notify[source.characteristic] = NotifyOperation(enabled: enabled, reply: reply)
-        attempt.radio.notify(source, enabled: enabled)
+        switch enabled ? attempt.dispatchFence.submit(apply) : apply() {
+        case .failure(let failure): reply(.failure(failure))
+        case .success(.some(let actual)): reply(.success(actual))
+        case .success(.none): break
+        }
     }
 
     func notifyChanged(_ sender: MeshchanBleRadio, source: MeshchanBleGattSource,
@@ -512,13 +671,17 @@ final class MeshchanBleState {
 
     func maximum(_ generation: Int64, withResponse: Bool) -> Result<Int, MeshchanBleFailure> {
         guard let attempt = matching(generation) else { return .failure(.invalidHandle) }
-        guard usable(attempt), let maximum = attempt.radio.maximum(attempt.source, withResponse: withResponse) else {
-            return .failure(.invalidState)
+        guard usable(attempt) else { return .failure(.invalidState) }
+        return submitOpen(attempt) {
+            guard let maximum = attempt.radio.maximum(attempt.source, withResponse: withResponse) else {
+                return .failure(.invalidState)
+            }
+            return .success(maximum)
         }
-        return .success(maximum)
     }
 
     func write(_ generation: Int64, service: Int64, characteristic: Int64, operation: Int64, value: Data,
+               writeCutoffMicros: Int64?, evidenceCutoffMicros: Int64?,
                reply: @escaping MeshchanBleReply<Void>) {
         guard let attempt = matching(generation) else {
             // A write that reaches the native gate after retire still has
@@ -542,15 +705,22 @@ final class MeshchanBleState {
         guard attempt.services[service].characteristics[characteristic].properties & 0x08 != 0 else {
             return rejectWrite(attempt, operation: operation, error: .invalidState, reply: reply)
         }
-        guard let maximum = attempt.radio.maximum(attempt.source, withResponse: true), value.count <= maximum else {
-            return rejectWrite(attempt, operation: operation, error: .invalidState, reply: reply)
+        let submission: Result<Void, MeshchanBleFailure> = attempt.dispatchFence.submit {
+            guard let maximum = attempt.radio.maximum(attempt.source, withResponse: true), value.count <= maximum else {
+                return .failure(.invalidState)
+            }
+            let now = nowMicros()
+            if let writeCutoffMicros, now >= writeCutoffMicros { return .failure(.writeDeadlineExpired) }
+            if let evidenceCutoffMicros, now >= evidenceCutoffMicros { return .failure(.evidenceExpired) }
+            attempt.write = WriteOperation(characteristic: source, reply: reply)
+            return attempt.radio.write(source, value: value) ? .success(()) : .failure(.invalidHandle)
         }
-        attempt.write = WriteOperation(characteristic: source, reply: reply)
-        if attempt.radio.write(source, value: value) {
+        switch submission {
+        case .success:
             emit(.writeSubmission(attempt.source, operation, .submitted))
-        } else {
+        case .failure(let failure):
             attempt.write = nil
-            rejectWrite(attempt, operation: operation, error: .invalidHandle, reply: reply)
+            rejectWrite(attempt, operation: operation, error: failure, reply: reply)
         }
     }
 
@@ -563,10 +733,13 @@ final class MeshchanBleState {
     }
 
     func detach() {
+        dispatchReservation?.fence.unregister()
+        dispatchReservation = nil
         if let scan { _ = stop(scan) }
         if let attempt {
             _ = cancel(attempt.source.generation)
             abortPending(attempt, connectError: .aborted)
+            attempt.dispatchFence.unregister()
         }
         radio?.disableCallbacks()
     }
@@ -642,6 +815,14 @@ final class MeshchanBleState {
         attempt.phase == .connected && attempt.ioUsable && available(attempt.radio)
     }
 
+    private func submitOpen<Value>(_ attempt: Attempt,
+                                   _ action: () -> Result<Value, MeshchanBleFailure>) -> Result<Value, MeshchanBleFailure> {
+        attempt.dispatchFence.submit {
+            if let failure = attempt.openCutoffs.failure(at: nowMicros()) { return .failure(failure) }
+            return action()
+        }
+    }
+
     private func indexes(_ source: MeshchanBleGattSource, _ attempt: Attempt) -> (Int, Int)? {
         guard let service = attempt.services.firstIndex(where: { $0.instance == source.service }),
               let characteristic = attempt.services[service].characteristics.firstIndex(where: {
@@ -689,26 +870,31 @@ final class MeshchanBleState {
         let notify = attempt.notify.values
         let write = attempt.write
         attempt.connectReply = nil
-        attempt.discovery = nil
+        attempt.discovery = .finished
         attempt.notify = [:]
         attempt.write = nil
         connect?(.failure(connectError))
-        discovery?.reply(.failure(.aborted))
+        switch discovery {
+        case .discoveringServices(let reply): reply(.failure(.aborted))
+        case .discoveringCharacteristics(let pending): pending.reply(.failure(.aborted))
+        case .ready, .servicesDiscovered, .finished: break
+        }
         for operation in notify { operation.reply(.failure(.aborted)) }
         write?.reply(.failure(.aborted))
     }
 
-    private func failDiscovery(_ attempt: Attempt, _ error: MeshchanBleFailure) {
-        let pending = attempt.discovery
+    private func failCharacteristicDiscovery(_ attempt: Attempt, _ discovery: CharacteristicDiscovery,
+                                             _ error: MeshchanBleFailure) {
         attempt.ioUsable = false
-        attempt.discovery = nil
-        pending?.reply(.failure(error))
+        attempt.discovery = .finished
+        discovery.reply(.failure(error))
     }
 
-    private func finishDiscovery(_ attempt: Attempt, _ discovery: Discovery, services: [MeshchanBleGattService]) {
+    private func finishDiscovery(_ attempt: Attempt, _ discovery: CharacteristicDiscovery) {
+        let services = discovery.services
         attempt.services = services
         attempt.notificationBindings = Set(services.flatMap(\.characteristics).filter(\.notifying).map(\.instance))
-        attempt.discovery = nil
+        attempt.discovery = .finished
         discovery.reply(.success(services))
     }
 

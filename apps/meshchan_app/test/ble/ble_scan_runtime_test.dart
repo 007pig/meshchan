@@ -5,12 +5,14 @@ import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/device/view.dart';
 import 'package:meshchan_app/drafts/editor.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/export/coordinator.dart';
+import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
@@ -51,6 +53,62 @@ Matcher _runtimeFault([CoordinationFault? host]) => host == null
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'Quit fences a queued Open and the Device Check settles as canceled',
+    () async {
+      final events = ReceivePort();
+      final messages = StreamIterator<Object?>(events);
+      addTearDown(() async {
+        await messages.cancel();
+        events.close();
+      });
+      final fixture = _RuntimeFixture(entry: _holdShutdown(events.sendPort));
+      await fixture.start();
+      expect(await messages.moveNext(), isTrue);
+      final worker = messages.current! as SendPort;
+      final runtime = fixture.runtime;
+      final scanning = runtime.startBleScan();
+      final scan = await fixture.startAtChannel();
+      await scanning;
+      await fixture.advertise(scan);
+      runtime.stopBleScan();
+      (await fixture.stopAtChannel(scan)).reply(_released);
+      await fixture.waitFree();
+      final target = runtime.selectBle(
+        runtime.bleSnapshot!.candidates.single.id,
+      )!;
+
+      final check = runtime.startDeviceCheck(
+        target,
+        const DeviceCheckOptions(),
+      );
+      await check.accepted;
+      expect(await messages.moveNext(), isTrue);
+      expect(messages.current, isA<BleBridgeOpen>());
+      final quitting = runtime.shutdown();
+      try {
+        worker.send(_FixtureControl.deliverOpen);
+        // The relay sends a probe behind Open and collects both replies on
+        // the same port. Its result proves that the root processed queued Open
+        // while Stop and Shutdown are still held in the worker.
+        expect(await messages.moveNext(), isTrue);
+        expect(messages.current, isFalse, reason: 'premature Open reply');
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+      } finally {
+        if (fixture.backend.hasWaitingRequest) {
+          (await fixture.backend.nextRequest()).fail('invalidHandle');
+        }
+        worker.send(_FixtureControl.releaseShutdown);
+        expect((await quitting).canExit, isTrue);
+      }
+      final result = runtime.snapshot.deviceCheck!;
+      expect(result.id, check.id);
+      expect(result.cancelApplied, isTrue);
+      expect(result.failure?.kind, 'canceled');
+      expect(result.released, isTrue);
+    },
+  );
 
   test(
     'production model scans through the real worker and keeps BLE local',
@@ -149,7 +207,7 @@ void main() {
           await runtime.request(request);
           fail('BLE business request was accepted');
         } on RuntimeFault catch (error) {
-          expect(error.host, CoordinationFault.invalidState);
+          expect(error.host, CoordinationFault.commandPathUnverified);
           rejected.add(error.toString());
         }
       }
@@ -819,7 +877,114 @@ final class _RecoveryExportPlatform implements ExportPlatform {
   }
 }
 
-enum _FixtureControl { grant, exitUnreported }
+enum _FixtureControl { grant, exitUnreported, deliverOpen, releaseShutdown }
+
+void Function(WorkerBootstrap) _holdShutdown(SendPort observer) => (bootstrap) {
+  final commands = ReceivePort();
+  final ordered = ReceivePort();
+  final replies = ReceivePort();
+  final root = bootstrap.bleBridge!;
+  final held = <RequestEnvelope>[];
+  BleBridgeOpen? queuedOpen;
+  var sawOpenReply = false;
+  ordered.listen((message) {
+    if (message is BleBridgeOpen) {
+      queuedOpen = message;
+      observer.send(message);
+    } else {
+      root.ordered.send(message);
+    }
+  });
+  replies.listen((message) {
+    if (message is BleBridgePreflightResult) {
+      observer.send(sawOpenReply);
+    } else {
+      sawOpenReply = true;
+      queuedOpen!.replies.send(message);
+    }
+  });
+  final dispatcher = WorkerDispatcher(
+    WorkerBootstrap(
+      bootstrap.generation,
+      bootstrap.directory,
+      bootstrap.events,
+      fixtureWrites: bootstrap.fixtureWrites,
+      bleBridge: BleBridgeEndpoint(
+        runtime: root.runtime,
+        ordered: ordered.sendPort,
+        control: root.control,
+      ),
+    ),
+    send: bootstrap.events.send,
+    bleEvidence: const _QuitEvidence(),
+    finish: () {
+      ordered.close();
+      replies.close();
+      commands.close();
+    },
+  );
+  var holding = true;
+  commands.listen((message) {
+    if (message == _FixtureControl.deliverOpen) {
+      final open = queuedOpen!;
+      root.ordered.send(
+        BleBridgeOpen(
+          grant: open.grant,
+          attempt: open.attempt,
+          request: open.request,
+          sequence: open.sequence,
+          cutoff: open.cutoff,
+          evidenceCutoff: open.evidenceCutoff,
+          replies: replies.sendPort,
+        ),
+      );
+      final scope = open.grant.scope;
+      root.ordered.send(
+        BleBridgePreflight(
+          scope: BleBridgeScope(
+            runtime: scope.runtime,
+            lease: scope.lease,
+            start: scope.start,
+            kind: scope.kind,
+            preflight: scope.preflight + 1,
+          ),
+          target: open.grant.target,
+          cutoff: open.cutoff,
+          reply: replies.sendPort,
+        ),
+      );
+    } else if (message == _FixtureControl.releaseShutdown) {
+      holding = false;
+      for (final request in held) {
+        dispatcher.receive(request);
+      }
+    } else if (holding &&
+        message is RequestEnvelope &&
+        (message.request is StopRuntime ||
+            message.request is ShutdownRuntime)) {
+      held.add(message);
+    } else {
+      dispatcher.receive(message);
+    }
+  });
+  observer.send(commands.sendPort);
+  bootstrap.events.send(WorkerHello(bootstrap.generation, commands.sendPort));
+  dispatcher.start();
+};
+
+final class _QuitEvidence implements BlePathEvidenceProvider {
+  const _QuitEvidence();
+
+  @override
+  BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) =>
+      BlePathQuiescence(
+        runtime: request.runtime,
+        target: request.target,
+        path: request.path,
+        observedAt: request.now,
+        validUntil: request.now + const Duration(minutes: 1),
+      );
+}
 
 void Function(WorkerBootstrap) _holdScanGrant(SendPort observer) =>
     (bootstrap) {

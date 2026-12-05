@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
+import '../ble/ble_bridge_protocol.dart';
+import '../ble/ble_worker_proxy.dart';
+import 'ble_command_path.dart';
 import 'build_version.dart';
 import 'protocol.dart';
 import 'recording_adapter.dart';
 import 'device_check.dart';
+
+part 'ble_start_admission.dart';
 
 /// Production entry deliberately captures no host resources or closures.
 void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
@@ -57,6 +63,8 @@ final class WorkerDispatcher {
     List<SerialPortDescription> Function()? enumeratePorts,
     CompanionTransportFactory? createCheckTransport,
     CompanionTransportFactory? createDiagnosticTransport,
+    BlePathEvidenceProvider? bleEvidence,
+    this.bleClock = const ProcessCompanionDeadlineClock(),
   }) : _createDiagnosticTransport =
            createDiagnosticTransport ??
            createCompanionTransportFactory(appCompletionQueries: true),
@@ -66,7 +74,20 @@ final class WorkerDispatcher {
            createCompanionTransportFactory(appCompletionQueries: true),
        _openStorage =
            openStorage ??
-           ((directory) => CoreStorage.open(dataDirectory: directory));
+           ((directory) => CoreStorage.open(dataDirectory: directory)) {
+    _commandPaths = BleCommandPathLedger(
+      runtime: bootstrap.generation,
+      provider: bleEvidence,
+      clock: bleClock,
+    );
+    if (bootstrap.bleBridge case final endpoint?) {
+      _ble = BleWorkerBridge(
+        endpoint: endpoint,
+        clock: bleClock,
+        onPeerRetired: _blePeerRetired,
+      );
+    }
+  }
   final WorkerBootstrap bootstrap;
   final void Function(WorkerEvent) send;
   final void Function() finish;
@@ -74,6 +95,13 @@ final class WorkerDispatcher {
   final List<SerialPortDescription> Function() _enumeratePorts;
   final CompanionTransportFactory _createCheckTransport;
   final CompanionTransportFactory _createDiagnosticTransport;
+  final CompanionDeadlineClock bleClock;
+  late final BleCommandPathLedger _commandPaths;
+  BleWorkerBridge? _ble;
+  _BlePreparation? _blePreparation;
+  _BlePreparation? _lastRetiredPreparation;
+  int? _retiredCheck, _retiredDiagnostic;
+  bool _rootRetired = false;
   _RecordingAttempt? _attempt;
   int _lastAttemptId = 0;
   FiniteDeviceCheck? _check;
@@ -95,7 +123,7 @@ final class WorkerDispatcher {
   final _maintenanceWork = <Future<void>>{};
   OperationSnapshot? _operation;
   bool _stop = false, _stopApplied = false, _paused = false, _closing = false;
-  bool _releaseReported = false;
+  bool _shutdownSettled = false, _releaseReported = false;
   bool _bootstrapSettled = false;
   int _sequence = 0, _lastId = 0;
   DraftDecision? _decision;
@@ -105,6 +133,7 @@ final class WorkerDispatcher {
   int _lastDecision = 0;
   bool _decisionSaveUsed = false;
   Future<void>? _opening, _shutdown;
+  int? _shutdownRequest;
   Future<void> _databaseQueue = Future.value();
   Future<void>? _deviceWork;
   _ScanReservation? _scan;
@@ -205,6 +234,16 @@ final class WorkerDispatcher {
       }
       return;
     }
+    if (message is RetireBleStart) {
+      if (message.generation == bootstrap.generation) {
+        _retireMatchingStart(
+          message.kind,
+          message.startId,
+          CoordinationFault.stopped,
+        );
+      }
+      return;
+    }
     if (message is! RequestEnvelope) return;
     final id = message.id;
     if (message.generation != bootstrap.generation || id <= _lastId) {
@@ -292,23 +331,34 @@ final class WorkerDispatcher {
           _emit();
           return const Accepted();
         });
-      case StartRecordedDiagnostic():
-        final target = request.target;
+      case DeviceStartRequest():
         try {
-          if (request.id <= _lastAttemptId || !request.validInputs) {
-            throw const RuntimeFault(host: CoordinationFault.invalidState);
+          _validateStart(request, ble: false);
+          if (!_commandPaths.admitOther(request.target)) {
+            throw const RuntimeFault(
+              host: CoordinationFault.commandPathUnverified,
+            );
           }
-          _beginRecording(
-            request.id,
-            (storage) => storage.resolveParameters(request.parameters),
-            () => _createDiagnosticTransport(target),
-          );
-          _lastAttemptId = request.id;
+          _startDevice(request, gate.acquire());
           _reply(id, value: const Accepted());
         } catch (e) {
           _reply(id, error: e);
         }
+      case PrepareBleStart():
+        _prepareBle(id, request);
+      case CommitBleStart():
+        _commitBle(id, request.prepared);
       case CancelRecordedDiagnostic():
+        if (request.generation == bootstrap.generation &&
+            (_retireMatchingStart(
+                  BleBridgeStartKind.diagnostic,
+                  request.id,
+                  CoordinationFault.startCanceled,
+                ) ||
+                _retiredDiagnostic == request.id)) {
+          _reply(id, value: const Accepted());
+          return;
+        }
         final attempt = _attempt;
         if (request.generation != bootstrap.generation ||
             attempt == null ||
@@ -327,6 +377,7 @@ final class WorkerDispatcher {
           }
         } else {
           attempt.canceled = true;
+          if (attempt.prepared != null) _ble?.markCancellation(id);
           _adapter?.cancel();
           _operation = _adapter?.snapshot ?? _attemptSnapshot(attempt);
           _emit();
@@ -365,75 +416,23 @@ final class WorkerDispatcher {
         gate.settle(lease, released: true);
         _emit();
         _reply(id, value: result);
-      case StartDeviceCheck():
-        final target = request.target;
-        if (!_canAdmit) {
-          _reply(
-            id,
-            error: const RuntimeFault(host: CoordinationFault.stopped),
-          );
-          return;
-        }
-        if (request.id <= _lastCheckId || !request.validInputs) {
-          _reply(
-            id,
-            error: const RuntimeFault(host: CoordinationFault.invalidState),
-          );
-          return;
-        }
-        int lease;
-        try {
-          lease = gate.acquire();
-        } catch (e) {
-          _reply(id, error: e);
-          return;
-        }
-        _lastCheckId = request.id;
-        final check = _check = FiniteDeviceCheck(
-          request.id,
-          target,
-          request.options,
-          createTransport: _createCheckTransport,
-          publish: (value) {
-            if (gate.generation != lease) return;
-            _checkSnapshot = value;
-            if (value.info != null) _lastDeviceInfo = value.info;
-            _emit();
-          },
-        );
-        _checkSnapshot = check.snapshot;
-        // Install the WHOLE barrier before scheduling resource creation.
-        final completion = Completer<void>();
-        _deviceWork = completion.future;
-        _emit();
-        unawaited(
-          _runCheck(check, lease).then<void>(
-            (_) {
-              if (gate.generation == lease && identical(_check, check)) {
-                _deviceWork = null;
-              }
-              completion.complete();
-            },
-            onError: (Object _, StackTrace _) {
-              gate.settle(lease, released: false);
-              _phase = RuntimePhase.fault;
-              _error = const RuntimeFault(
-                host: CoordinationFault.observationFailed,
-                cleanupUnconfirmed: true,
-              );
-              _emit();
-              completion.complete();
-            },
-          ),
-        );
-        _reply(id, value: const Accepted());
       case CancelDeviceCheck():
+        if (_retireMatchingStart(
+              BleBridgeStartKind.check,
+              request.id,
+              CoordinationFault.startCanceled,
+            ) ||
+            _retiredCheck == request.id) {
+          _reply(id, value: const Accepted());
+          return;
+        }
         if (_check?.id != request.id) {
           _reply(
             id,
             error: const RuntimeFault(host: CoordinationFault.staleRequest),
           );
         } else {
+          if (!_check!.snapshot.settled) _ble?.markCancellation(id);
           _check!.cancel();
           _reply(id, value: const Accepted());
         }
@@ -453,6 +452,7 @@ final class WorkerDispatcher {
           _decision = request.decision;
           _decisionSaveUsed = false;
           _paused = true;
+          _retirePreparation(CoordinationFault.stopped);
           _emit();
           _reply(id, value: request.decision);
         }
@@ -622,7 +622,17 @@ final class WorkerDispatcher {
         });
       case GetStatus():
         _reply(id, value: StatusValue(snapshot));
+      case SampleBleClock():
+        final observed = bleClock.now();
+        _reply(
+          id,
+          value: BleClockSample(
+            observed,
+            beforeCutoff: observed < request.cutoff,
+          ),
+        );
       case StopRuntime():
+        _ble?.markShutdown(id);
         _stopNow();
         _reply(id, value: const Accepted());
       case CancelOperation():
@@ -638,6 +648,7 @@ final class WorkerDispatcher {
         }
       case PauseAdmission():
         _paused = true;
+        _retirePreparation(CoordinationFault.stopped);
         _emit();
         _reply(id, value: const Accepted());
       case ResumeAdmission():
@@ -662,14 +673,23 @@ final class WorkerDispatcher {
           _reply(id, value: const Accepted());
         }
       case ShutdownRuntime():
+        _ble?.markShutdown(id);
         _stopNow();
         if (_shutdown != null) {
+          if (_rootRetired && _shutdownRequest == null) {
+            // Root retirement can start local cleanup before the controller
+            // sends its formal shutdown request.
+            _shutdownRequest = id;
+            if (_shutdownSettled) _reportShutdown(id);
+            return;
+          }
           _reply(
             id,
             error: const RuntimeFault(host: CoordinationFault.invalidState),
           );
         } else {
-          _shutdown = _close(id);
+          _shutdownRequest = id;
+          _shutdown = _close();
         }
       case ReadOffline():
         _enqueue(id, () => _read(request));
@@ -691,6 +711,7 @@ final class WorkerDispatcher {
     _stop = true;
     _paused = true;
     if (!_closing) _phase = RuntimePhase.stopping;
+    _retirePreparation(CoordinationFault.stopped);
     _attempt?.canceled = true;
     _adapter?.cancel();
     _check?.cancel();
@@ -703,6 +724,174 @@ final class WorkerDispatcher {
     _stopApplied =
         _adapter != null || (_bootstrapSettled && _deviceWork == null);
     _emit();
+  }
+
+  void _blePeerRetired() {
+    _rootRetired = true;
+    _stopNow();
+    _shutdown ??= _close();
+  }
+
+  void _validateStart(DeviceStartRequest start, {required bool ble}) {
+    final lastId = switch (start) {
+      StartDeviceCheck() => _lastCheckId,
+      StartRecordedDiagnostic() => _lastAttemptId,
+    };
+    final valid =
+        start.id > lastId &&
+        start.validInputs &&
+        (start.target is BleTarget) == ble;
+    if (!_canAdmit && (start is StartDeviceCheck || valid)) {
+      throw const RuntimeFault(host: CoordinationFault.stopped);
+    }
+    if (!valid) {
+      throw const RuntimeFault(host: CoordinationFault.invalidState);
+    }
+  }
+
+  CompanionTransport _operationTransport(
+    ConnectionTarget target,
+    CompanionTransportFactory wired,
+    _BlePreparation? prepared,
+  ) {
+    if (prepared == null) {
+      if (!_commandPaths.otherStarting(target)) {
+        throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
+      }
+      final cutoff = _commandPaths.wiredEvidenceCutoff;
+      final transport = wired(target);
+      if (cutoff == null) return transport;
+      return switch (transport) {
+        DeadlineCompanionTransport() => _WiredEvidenceDeadlineTransport(
+          transport,
+          bleClock,
+          cutoff,
+        ),
+        _ => _WiredEvidenceTransport(transport, bleClock, cutoff),
+      };
+    }
+    final grant = prepared.grant!;
+    final evidence = _verifyBlePath(grant);
+    final proxy = _ble!.createTransport(
+      grant,
+      evidenceCutoff: evidence.validUntil,
+      onOpened: () => _commandPaths.bleOpened(evidence),
+      onWriteDispatched: (id) => _commandPaths.bleWriteDispatched(grant, id),
+      onWriteSettled: (id, disposition) =>
+          _commandPaths.bleWriteSettled(grant, id, disposition),
+    );
+    unawaited(
+      proxy.releaseObservation.then((fact) {
+        if (fact == BleBridgeReleaseFact.unknown &&
+            gate.generation == prepared.scope.lease &&
+            gate.state == DeviceGateState.occupied) {
+          gate.settle(prepared.scope.lease, released: false);
+          _emit();
+        }
+      }),
+    );
+    return proxy;
+  }
+
+  void _verifyWiredPath(ConnectionTarget target) {
+    if (!_commandPaths.admitOther(target)) {
+      throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
+    }
+  }
+
+  BleOpenEvidence _verifyBlePath(BleBridgeGrant grant) =>
+      _commandPaths.bleOpenEvidence(grant) ??
+      (throw const RuntimeFault(host: CoordinationFault.commandPathUnverified));
+
+  void _startDevice(
+    DeviceStartRequest request,
+    int lease, {
+    _BlePreparation? prepared,
+  }) {
+    switch (request) {
+      case StartRecordedDiagnostic():
+        _lastAttemptId = request.id;
+        _beginRecording(
+          request.id,
+          (storage) => storage.resolveParameters(request.parameters),
+          () => _operationTransport(
+            request.target,
+            _createDiagnosticTransport,
+            prepared,
+          ),
+          lease: lease,
+          prepared: prepared,
+          beforeRecording: () {
+            if (prepared == null) {
+              _verifyWiredPath(request.target);
+            } else {
+              _verifyBlePath(prepared.grant!);
+            }
+          },
+        );
+      case StartDeviceCheck():
+        _lastCheckId = request.id;
+        final check = _check = FiniteDeviceCheck(
+          request.id,
+          request.target,
+          request.options,
+          createTransport: (target) =>
+              _operationTransport(target, _createCheckTransport, prepared),
+          publish: (value) {
+            if (gate.generation != lease) return;
+            _checkSnapshot = value;
+            if (value.info != null) _lastDeviceInfo = value.info;
+            _emit();
+          },
+        );
+        _checkSnapshot = check.snapshot;
+        final completion = prepared?.completion ?? Completer<void>();
+        _trackDevice(
+          lease,
+          completion,
+          () => _runCheck(check, lease, prepared),
+          () {
+            if (identical(_check, check)) _deviceWork = null;
+          },
+        );
+    }
+  }
+
+  void _trackDevice(
+    int lease,
+    Completer<void> completion,
+    Future<void> Function() run,
+    void Function() clear,
+  ) {
+    _deviceWork = completion.future;
+    _emit();
+    unawaited(
+      run().then<void>(
+        (_) {
+          if (gate.generation == lease) clear();
+          completion.complete();
+        },
+        onError: (Object _, StackTrace _) {
+          _settleDeviceLease(lease, released: false);
+          _phase = RuntimePhase.fault;
+          _error = const RuntimeFault(
+            host: CoordinationFault.observationFailed,
+            cleanupUnconfirmed: true,
+          );
+          _emit();
+          completion.complete();
+        },
+      ),
+    );
+  }
+
+  void _settleDeviceLease(
+    int lease, {
+    required bool released,
+    bool lateEvidence = false,
+  }) {
+    if (lease == gate.generation) _commandPaths.otherSettled();
+    gate.settle(lease, released: released, lateEvidence: lateEvidence);
   }
 
   bool get _offlineOwnerReady =>
@@ -724,6 +913,7 @@ final class WorkerDispatcher {
       return false;
     }
     if (_scan?.lease == gate.generation) return true;
+    if (_blePreparation?.scope.lease == gate.generation) return true;
     final attempt = _attempt;
     if (attempt != null && attempt.lease == gate.generation) {
       return _operation?.attemptId == attempt.id &&
@@ -784,9 +974,18 @@ final class WorkerDispatcher {
     _emit();
   }
 
-  Future<void> _runCheck(FiniteDeviceCheck check, int lease) async {
+  Future<void> _runCheck(
+    FiniteDeviceCheck check,
+    int lease,
+    _BlePreparation? prepared,
+  ) async {
     await check.run();
-    gate.settle(lease, released: check.snapshot.released);
+    if (prepared != null) _ble!.retirePreflight(prepared.scope);
+    _settleDeviceLease(
+      lease,
+      released: check.snapshot.released,
+      lateEvidence: prepared != null,
+    );
     if (!check.snapshot.released) {
       _phase = RuntimePhase.fault;
       _error = const RuntimeFault(
@@ -955,37 +1154,30 @@ final class WorkerDispatcher {
   Future<void> _beginRecording(
     int id,
     Future<EffectiveParameters> Function(CoreStorage) resolve,
-    CompanionTransport Function() createTransport,
-  ) {
-    if (!_canAdmit) throw const RuntimeFault(host: CoordinationFault.stopped);
-    final lease = gate.acquire();
-    final attempt = _attempt = _RecordingAttempt(id, lease);
+    CompanionTransport Function() createTransport, {
+    int? lease,
+    _BlePreparation? prepared,
+    void Function()? beforeRecording,
+  }) {
+    if (lease == null && !_canAdmit) {
+      throw const RuntimeFault(host: CoordinationFault.stopped);
+    }
+    final operationLease = lease ?? gate.acquire();
+    final attempt = _attempt = _RecordingAttempt(id, operationLease, prepared);
     _adapter = null;
-    final completion = Completer<void>();
-    _deviceWork = completion.future;
+    final completion = prepared?.completion ?? Completer<void>();
     _operation = _attemptSnapshot(attempt);
-    _emit();
-    unawaited(
-      _record(attempt, resolve, createTransport).then<void>(
-        (_) {
-          if (identical(_attempt, attempt)) {
-            _attempt = null;
-            _adapter = null;
-            _deviceWork = null;
-          }
-          completion.complete();
-        },
-        onError: (Object _, StackTrace _) {
-          gate.settle(lease, released: false);
-          _phase = RuntimePhase.fault;
-          _error = const RuntimeFault(
-            host: CoordinationFault.observationFailed,
-            cleanupUnconfirmed: true,
-          );
-          _emit();
-          completion.complete();
-        },
-      ),
+    _trackDevice(
+      operationLease,
+      completion,
+      () => _record(attempt, resolve, createTransport, beforeRecording),
+      () {
+        if (identical(_attempt, attempt)) {
+          _attempt = null;
+          _adapter = null;
+          _deviceWork = null;
+        }
+      },
     );
     return completion.future;
   }
@@ -994,8 +1186,20 @@ final class WorkerDispatcher {
     _RecordingAttempt attempt,
     Future<EffectiveParameters> Function(CoreStorage) resolve,
     CompanionTransport Function() createTransport,
+    void Function()? beforeRecording,
   ) async {
     bool obtainedOperation = false;
+    void settle(bool released) {
+      if (attempt.prepared case final prepared?) {
+        _ble!.retirePreflight(prepared.scope);
+      }
+      _settleDeviceLease(
+        attempt.lease,
+        released: released,
+        lateEvidence: attempt.prepared != null,
+      );
+    }
+
     try {
       // Only resolution joins the DB queue. Previously accepted CRUD retains
       // order; the hardware lifecycle never blocks database control requests.
@@ -1014,6 +1218,7 @@ final class WorkerDispatcher {
       });
       final parameters = await resolved.future;
       if (parameters == null || attempt.canceled || _stop) return;
+      beforeRecording?.call();
       final operation = _storage!.record(
         parameters: parameters,
         appVersion: appVersion,
@@ -1045,7 +1250,7 @@ final class WorkerDispatcher {
       _emit();
       if (attempt.canceled || _stop) adapter.cancel();
       final result = await adapter.settled;
-      gate.settle(attempt.lease, released: result.resourcesReleased);
+      settle(result.resourcesReleased);
       if (!result.resourcesReleased) {
         _error = const RuntimeFault(
           host: CoordinationFault.releaseUnconfirmed,
@@ -1058,10 +1263,7 @@ final class WorkerDispatcher {
       if (!obtainedOperation) {
         _operation = _attemptSnapshot(attempt, done: true, error: _error);
       }
-      gate.settle(
-        attempt.lease,
-        released: !obtainedOperation && !_error!.cleanupUnconfirmed,
-      );
+      settle(!obtainedOperation && !_error!.cleanupUnconfirmed);
       if (gate.state == DeviceGateState.quarantined) {
         _phase = RuntimePhase.fault;
       }
@@ -1070,7 +1272,7 @@ final class WorkerDispatcher {
           gate.state == DeviceGateState.occupied &&
           identical(_attempt, attempt)) {
         _operation = _attemptSnapshot(attempt, done: true);
-        gate.settle(attempt.lease, released: true);
+        settle(true);
       }
       if (_stop) _stopApplied = true;
       _captureMaintenance();
@@ -1103,7 +1305,15 @@ final class WorkerDispatcher {
     );
   }
 
-  Future<void> _close(int id) async {
+  void _reportShutdown(int id) =>
+      send(ReleaseReport(bootstrap.generation, id, snapshot, _releaseReported));
+
+  void _settleShutdown() {
+    _shutdownSettled = true;
+    if (_shutdownRequest case final id?) _reportShutdown(id);
+  }
+
+  Future<void> _close() async {
     _closing = true;
     await _opening;
     _stopApplied = true;
@@ -1119,7 +1329,7 @@ final class WorkerDispatcher {
         cleanupUnconfirmed: true,
       );
       _emit();
-      send(ReleaseReport(bootstrap.generation, id, snapshot, false));
+      _settleShutdown();
       return; // Preserve owner and control port in quarantine.
     }
     _phase = RuntimePhase.closing;
@@ -1148,10 +1358,11 @@ final class WorkerDispatcher {
       _captureMaintenance();
     }
     final released = _owner == OwnerFact.released || _owner == OwnerFact.none;
-    _phase = released ? RuntimePhase.closed : RuntimePhase.fault;
+    _releaseReported = released && gate.state == DeviceGateState.free;
+    if (_releaseReported) _ble?.dispose();
+    _phase = _releaseReported ? RuntimePhase.closed : RuntimePhase.fault;
     _emit();
-    _releaseReported = released;
-    send(ReleaseReport(bootstrap.generation, id, snapshot, released));
+    _settleShutdown();
     // Only an explicit main acknowledgement closes the receive port. onExit on
     // another port can therefore never outrun the trusted release report.
   }
@@ -1164,7 +1375,90 @@ final class _ScanReservation {
 }
 
 final class _RecordingAttempt {
-  _RecordingAttempt(this.id, this.lease);
+  _RecordingAttempt(this.id, this.lease, this.prepared);
   final int id, lease;
+  final _BlePreparation? prepared;
   bool canceled = false;
+}
+
+/// Keeps the proof used for wired admission through asynchronous Open and the
+/// first handoff to the adapter, including a configured Session startup delay.
+base class _WiredEvidenceTransport<T extends CompanionTransport>
+    implements CompanionTransport {
+  _WiredEvidenceTransport(this._transport, this._clock, this._cutoff);
+
+  final T _transport;
+  final CompanionDeadlineClock _clock;
+  final Duration _cutoff;
+  bool _sentFirstCommand = false;
+
+  @override
+  Stream<Uint8List> get frames => _transport.frames;
+
+  @override
+  Future<void> open() => _open(_transport.open);
+
+  Future<void> _open(Future<void> Function() open) async {
+    _requireEvidence();
+    await open();
+    _requireEvidence();
+  }
+
+  @override
+  Future<void> sendFrame(Uint8List content) {
+    _beforeSend();
+    return _transport.sendFrame(content);
+  }
+
+  void _beforeSend() {
+    if (_sentFirstCommand) return;
+    _requireEvidence();
+    _sentFirstCommand = true;
+  }
+
+  void _requireEvidence() {
+    if (_clock.now() >= _cutoff) {
+      throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
+    }
+  }
+
+  @override
+  Future<void> close() => _transport.close();
+}
+
+final class _WiredEvidenceDeadlineTransport
+    extends _WiredEvidenceTransport<DeadlineCompanionTransport>
+    implements DeadlineCompanionTransport {
+  _WiredEvidenceDeadlineTransport(super.transport, super.clock, super.cutoff);
+
+  int? _dispatchedCommand;
+
+  @override
+  CompanionDeadlineClock get deadlineClock => _transport.deadlineClock;
+
+  @override
+  Future<void> openBefore(CompanionDeadline deadline) =>
+      _open(() => _transport.openBefore(deadline));
+
+  @override
+  Future<void> sendFrameBefore(
+    Uint8List content, {
+    required CompanionDeadline deadline,
+    required int commandId,
+  }) {
+    _beforeSend();
+    _dispatchedCommand = commandId;
+    return _transport.sendFrameBefore(
+      content,
+      deadline: deadline,
+      commandId: commandId,
+    );
+  }
+
+  @override
+  void commandSettled(int commandId, CompanionCommandDisposition disposition) {
+    if (_dispatchedCommand != commandId) return;
+    _dispatchedCommand = null;
+    _transport.commandSettled(commandId, disposition);
+  }
 }

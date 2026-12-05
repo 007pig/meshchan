@@ -318,6 +318,7 @@ enum CompanionFixtureHold { prepare, commit, commitAndCheckSnapshot }
 void Function(WorkerBootstrap) companionFixtureWorker(
   SendPort observer, {
   CompanionFixtureHold? holdFirstReply,
+  void Function(WorkerBootstrap, RequestEnvelope, SendPort)? beforeShutdown,
 }) => (bootstrap) {
   final commands = ReceivePort();
   RequestReply? heldReply;
@@ -326,6 +327,7 @@ void Function(WorkerBootstrap) companionFixtureWorker(
       holdFirstReply == CompanionFixtureHold.commitAndCheckSnapshot;
   int? commitId;
   var intercepted = false;
+  var shutdownObserved = false;
   final dispatcher = WorkerDispatcher(
     bootstrap,
     send: (event) {
@@ -371,6 +373,14 @@ void Function(WorkerBootstrap) companionFixtureWorker(
     }
     if (message case RequestEnvelope(:final id, request: CommitBleStart())) {
       commitId = id;
+    }
+    if (message case RequestEnvelope(:final generation, :final request)
+        when beforeShutdown != null &&
+            !shutdownObserved &&
+            generation == bootstrap.generation &&
+            (request is StopRuntime || request is ShutdownRuntime)) {
+      shutdownObserved = true;
+      beforeShutdown(bootstrap, message, observer);
     }
     dispatcher.receive(message);
   });

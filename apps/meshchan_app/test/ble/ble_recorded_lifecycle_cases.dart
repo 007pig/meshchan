@@ -301,6 +301,7 @@ void _lifecycleCases() {
             quitFirst ? 'quit-before-disconnect' : 'disconnect-before-quit',
             [RecordedPeerMode.holdPingWrite],
             traceWrites: true,
+            holdQuitCompletion: quitFirst,
           );
           fixture.backend.holdDisconnect = true;
           final id = await fixture.start(DiagnosticOperation.ping);
@@ -335,16 +336,45 @@ void _lifecycleCases() {
             return outcome;
           });
           await fixture.state(
-            (state) =>
-                state.stopReceived &&
-                state.operation?.attemptId == id &&
-                (!quitFirst || state.operation?.cancelRequested == true),
+            (state) => state.stopReceived && state.operation?.attemptId == id,
           );
           await native.canceled.future;
           expect(quitReturned, isFalse);
           expect(fixture.runtime.snapshot.owner, OwnerFact.held);
           expect(fixture.runtime.snapshot.workerExited, isFalse);
           expect(native.release, BleRelease.pending);
+          if (fixture.quitBarrier case final barrier?) {
+            final held = await barrier.next<({int shutdown, int deferred})>();
+            expect(held.deferred, greaterThan(0));
+            final terminal = await barrier.next<BleBridgeTerminal>();
+            expect(terminal.shutdown, held.shutdown);
+            expect(terminal.runtime, write.runtime);
+            expect(terminal.attempt, write.attempt);
+            expect(terminal.nativeGeneration, write.nativeGeneration);
+            expect(terminal.failure, BleBridgeFailure.closed);
+            final aborted = await barrier.next<BleBridgeWriteResult>();
+            expect(aborted.runtime, write.runtime);
+            expect(aborted.attempt, write.attempt);
+            expect(aborted.nativeGeneration, write.nativeGeneration);
+            expect(aborted.write, write.write);
+            expect(aborted.sequence, terminal.sequence + 1);
+            expect(aborted.failure, BleBridgeFailure.closed);
+            expect(fixture.runtime.snapshot.operation?.logical, isNull);
+            expect(fixture.runtime.snapshot.operation?.logicalSave, isNull);
+            expect(quitReturned, isFalse);
+
+            await barrier.release();
+            await fixture.state(
+              (state) =>
+                  state.operation?.attemptId == id &&
+                  state.operation?.cancelRequested == true &&
+                  state.operation?.logical == LogicalReason.canceled &&
+                  state.operation?.logicalSave?.state ==
+                      RecordingSaveState.committed,
+            );
+            expect(native.release, BleRelease.pending);
+            expect(quitReturned, isFalse);
+          }
           native.proveRelease();
           final release = await fixture.writeRelay!.nextPingRelease();
           expect(release.runtime, write.runtime);
@@ -722,11 +752,12 @@ void Function(WorkerBootstrap) _relayWorker(
   SendPort observer,
   SendPort ordered,
   SendPort control,
+  SendPort? quitBarrier,
 ) => (bootstrap) {
   final endpoint = bootstrap.bleBridge!;
   ordered.send(endpoint);
   control.send(endpoint);
-  companionFixtureWorker(observer)(
+  void start() => companionFixtureWorker(observer)(
     WorkerBootstrap(
       bootstrap.generation,
       bootstrap.directory,
@@ -739,7 +770,91 @@ void Function(WorkerBootstrap) _relayWorker(
       ),
     ),
   );
+  if (quitBarrier == null) {
+    start();
+  } else {
+    _deferQuitMicrotasks(quitBarrier, start);
+  }
 };
+
+final class _QuitCompletionBarrier {
+  _QuitCompletionBarrier() {
+    messages = StreamIterator(port);
+    resume = next<SendPort>();
+  }
+
+  final port = ReceivePort();
+  late final StreamIterator<Object?> messages;
+  late final Future<SendPort> resume;
+  bool _released = false;
+
+  Future<T> next<T>() async {
+    expect(
+      await messages.moveNext().timeout(const Duration(seconds: 5)),
+      isTrue,
+    );
+    return messages.current as T;
+  }
+
+  Future<void> release() async {
+    if (_released) return;
+    _released = true;
+    (await resume).send(null);
+  }
+}
+
+void _deferQuitMicrotasks(SendPort observer, void Function() start) {
+  final resume = ReceivePort();
+  final deferred = <void Function()>[];
+  var inQuitDispatch = false, released = false;
+  int? shutdown;
+  resume.listen((_) {
+    resume.close();
+    released = true;
+    for (final schedule in deferred) {
+      schedule();
+    }
+    deferred.clear();
+  });
+  observer.send(resume.sendPort);
+  runZoned(
+    start,
+    zoneSpecification: ZoneSpecification(
+      // Let Stop mark cancellation and synchronously send Close. Pause the
+      // resulting logical settlement continuations while the mailbox stays live.
+      scheduleMicrotask: (self, parent, zone, callback) {
+        if (inQuitDispatch && !released) {
+          deferred.add(() => parent.scheduleMicrotask(zone, callback));
+        } else {
+          parent.scheduleMicrotask(zone, callback);
+        }
+      },
+      runUnary: <R, T>(self, parent, zone, callback, argument) {
+        if (argument is RequestEnvelope &&
+            (argument.request is StopRuntime ||
+                argument.request is ShutdownRuntime)) {
+          inQuitDispatch = true;
+          try {
+            final result = parent.runUnary(zone, callback, argument);
+            if (shutdown == null && !released) {
+              shutdown = argument.id;
+              observer.send((shutdown: argument.id, deferred: deferred.length));
+            }
+            return result;
+          } finally {
+            inQuitDispatch = false;
+          }
+        }
+        final result = parent.runUnary(zone, callback, argument);
+        // Report delivery only after the actual worker ReceivePort callback ran.
+        if (shutdown != null && !released && argument is BleBridgeData) {
+          observer.send(argument);
+        }
+        return result;
+      },
+    ),
+  );
+}
 
 Future<void> _exportFaultContinuation(
   _Fixture fixture,

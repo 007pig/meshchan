@@ -237,6 +237,13 @@ class RecordedBleScenario(Scenario):
         self.find('active-save-choice', 'Leave this draft?')
         self.capture('active-save-choice')
         self.act('click', 'Save')
+        checkpoint = self.wait_report('draftBeforeWorkerShutdown')
+        expected = [{'title': draft[0], 'body': draft[1], 'revision': 1}]
+        if checkpoint['drafts'] != expected:
+            raise ValueError('The exact draft was not committed before the worker handled shutdown')
+        (self.out / 'draft-before-worker-shutdown.json').write_text(
+            json.dumps(checkpoint, indent=2) + '\n', encoding='utf-8',
+        )
         self.wait_report('shutdownCancelApplied', attempt=resumed['attempt'], runId=resumed['runId'],
                          owner='held', workerExited=False)
         self.wait_report('releaseHeld', connection=2)
@@ -285,8 +292,9 @@ class RecordedBleScenario(Scenario):
         marker = shlex.quote(fixture + '/release-connection-2')
         expected = shlex.quote('|'.join(draft) + '|1')
         query = shlex.quote('SELECT title, body, revision FROM stored_drafts;')
+        # A recording transaction can briefly lock the live database.
         output = self.product.job(f'''test "$(/bin/ps -ww -p {int(product['pid'])} -o command=)" = {argv}
-saved=$(/usr/bin/sqlite3 -readonly {database} {query})
+saved=$(/usr/bin/sqlite3 -readonly -cmd '.timeout 2000' {database} {query})
 test "$saved" = {expected}
 test ! -e {marker}
 printf '%s\n' "$saved"

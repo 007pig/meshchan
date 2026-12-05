@@ -16,6 +16,7 @@ import 'package:meshchan_app/host_bootstrap.dart';
 import 'package:meshchan_app/launch_configuration.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import 'ble_bridge_process.dart'
     show CompanionFixtureBackend, companionFixtureWorker;
@@ -80,12 +81,18 @@ void main(List<String> arguments) {
     lifecycle ? RecordedPeerMode.ping : RecordedPeerMode.respond,
   ], report: report);
   final backend = recordedBackend(fixture, peer);
-  final workerControl = ReceivePort()..listen((_) {});
+  final workerControl = ReceivePort()
+    ..listen((message) {
+      if (message is Map<String, Object?>) report(message);
+    });
   final runtime = RuntimeController(
     bleDiscovery: BleDiscoveryOwner(backend),
     resolveDirectory: () async => fixturePath(),
     prepareForResources: bootstrap.prepare,
-    entry: companionFixtureWorker(workerControl.sendPort),
+    entry: companionFixtureWorker(
+      workerControl.sendPort,
+      beforeShutdown: lifecycle ? _reportDraftBeforeWorkerShutdown : null,
+    ),
   );
   final lifecycleEvents = lifecycle
       ? _observeLifecycle(fixture, backend, runtime, report)
@@ -149,6 +156,33 @@ void main(List<String> arguments) {
       desktopCommands: commands,
     ),
   );
+}
+
+void _reportDraftBeforeWorkerShutdown(
+  WorkerBootstrap bootstrap,
+  RequestEnvelope request,
+  SendPort observer,
+) {
+  // Sample committed state on a new reader before dispatching the first Stop
+  // or Shutdown to the worker. Native release can remain held independently.
+  final database = sqlite3.open(
+    '${bootstrap.directory}/meshchan.sqlite',
+    mode: OpenMode.readOnly,
+  );
+  try {
+    observer.send(<String, Object?>{
+      'event': 'draftBeforeWorkerShutdown',
+      'requestId': request.id,
+      'drafts': [
+        for (final row in database.select(
+          'SELECT title, body, revision FROM stored_drafts',
+        ))
+          Map<String, Object?>.of(row),
+      ],
+    });
+  } finally {
+    database.close();
+  }
 }
 
 StreamSubscription<RuntimeSnapshot> _observeLifecycle(

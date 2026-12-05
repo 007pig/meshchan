@@ -54,9 +54,9 @@ under the [BLE lifecycle contract](../protocol/ble-transport.md#deadlines-and-li
 | Injection and order | Expected and observed | Evidence boundary |
 | --- | --- | --- |
 | Draft decision freezes controller before prepared reply, or freezes worker before in-flight Commit | Host sends no late Commit. Worker gives a correlated refusal with no recording or Open. Veto retires the old preparation. A fresh explicit Start is required. Work accepted before the freeze can continue. | `host draft freeze ignores late … Prepared until explicit Start` and `worker freeze refuses in-flight … Commit and preserves admitted work` in [Start admission tests][admission]. Both cover Check and recording. |
-| Continue editing during Scan or accepted recording | The original activity continues without teardown or an added Start. Save waits for a successful SQLite commit before shutdown. Discard follows normal shutdown. | `healthy scan + dirty … + quit …` in [scan runtime tests][scan], and signed synthetic active case below. |
+| Continue editing during Scan or accepted recording | The original activity continues without teardown or an added Start. Save waits for a successful SQLite commit before shutdown. Discard follows normal shutdown. | `healthy scan + dirty … + quit …` in [scan runtime tests][scan]. `quit settles pending create then saves B once with its returned identity` in [draft editor tests][draft-editor] holds the final Save reply and checks that host shutdown has not started. The signed fixture follow-up below samples the committed row before the worker handles shutdown. |
 | Confirm Quit with active Check, Scan, or recording, with root disconnect after worker cancellation | Cancellation and native release are separate. Normal exit waits for both, for the worker and storage receipt, and for an accepted export writer if one is active. The paired active Ping cases retain the exact `canceled` or `sendFailed`/`disconnected` result according to which event settled first. | [Device Check runtime tests][check], [scan runtime tests][scan], `active Ping preserves the first outcome` in [recorded lifecycle cases][recorded], normal [bridge process][bridge-process], and [export tests][export]. |
-| Hold native release past controller Quit observation | `Quit observation expires with a held BLE release and later verifies the same shutdown` fires the observation timer with a held write and live worker. `canExit`, resource release, and actual worker exit are all false. A subsequent observation after matching release can verify exit without a second Close. The original unknown result stays false. | [Device Check runtime tests][check]. The expected all-negative result is also observed in the independent process cases where an owner is lost. |
+| Hold native release past controller Quit observation | `Quit observation expires with a held BLE release and later verifies the same shutdown` fires the observation timer with a held write and live worker. `canExit`, resource release, and actual worker exit are all false. A subsequent observation after matching release can verify exit without a second Close. The original unknown result stays false. | [Device Check runtime tests][check]. The independent worker-loss cases report `workerExited=true`, `resourcesReleased=false`, and `canExit=false`. [Bridge process][bridge-process] and [recorded worker-loss cases][recorded]. |
 | Reopen normally closed and intentionally interrupted directories | Normal reopen matches original run IDs, operation, logical and cleanup facts, and exact saved draft where applicable. Interrupted rows become `recoveredArchived`, with `interrupted` for prepared and `cleanupUnconfirmed` for settled. Only unconfirmed or pending core cleanup transitions to `unconfirmedAfterExit`. The confirmed host `notRequired` fact is preserved. | [Recorded process][recorded-driver], [bridge process][bridge-process], and GUI receipts below. Interrupted reopen verifies recovery after the fixture process has ended. |
 
 ## BLE-12 · History, export, and existing entry points
@@ -98,7 +98,7 @@ The lifecycle seed adds an owned profile and marker to this distinct fixture. Or
    exact draft and both `canceled` Ping rows with successful persisted cleanup,
    then released its storage owner.
 
-The final `vm-final/DebugDevice` evidence includes `active-cancel-control.png`,
+The original `vm-final/DebugDevice` evidence includes `active-cancel-control.png`,
 `active-quit-choice.png`, `active-quit-veto.png`, `active-release-held.png`,
 focus JSON, `draft-committed-before-release.txt`, structured fixture facts,
 and the closed SQLite fixture. Controlled Session tests exercise the absolute
@@ -128,6 +128,39 @@ the executable and Dart artifact identity of each build. The 170-entry
 `production-sources.sha256` has SHA-256
 `4bdd1ab8f60095ee3488d6a445d67aec7dff4e42e1b12bf804e4927e6ead0da7`.
 The final fixture inputs are also recorded in `lifecycle-fixture-sources.sha256`.
+
+### Save-before-teardown review follow-up
+
+The original active VM run read SQLite after the worker applied cancellation
+and while native release was held. It established that the draft was saved
+before native release. The fixture now also takes a read-only SQLite snapshot
+synchronously before the worker handles its first Stop or Shutdown message.
+The driver checks the exact title, body, and revision from this earlier
+snapshot before allowing native release. The draft editor regression holds
+the final Save reply after the decision. At the actual host shutdown call,
+it verifies that the editor has already applied the returned draft revision.
+
+Guest run `20261205T213117Z-product-58871` passed with a separately built and
+strictly verified signed Debug fixture. `draft-before-worker-shutdown.json`
+captured the exact committed draft at revision 1 before worker request 15.
+The driver then observed cancellation with native release still held,
+released the connection, and verified normal worker and App exit. An
+independent process reopened the draft and both canceled Pings with final
+cleanup saved. The follow-up passed 110 targeted tests and strict analysis.
+The local evidence is in `build/phase-2c8/20261205-quit-save-review`.
+
+A separate test-only negative control queued shutdown before the final Save
+reply reached the editor. The original shutdown-count checks passed. The
+shutdown-entry check observed revision 1 (`A`) and failed against the expected
+revision 2 (`B`). With the production coordinator, 120 targeted tests and strict
+analysis passed. See `build/phase-2c8/20261205-quit-save-order-review`.
+
+A local contention check reproduced the immediate SQLite error with the
+original pre-release read. The current two-second busy timeout allowed a
+transient lock to clear before the driver verified the exact row and created
+the release marker. A persistent lock and a mismatched draft both withheld
+release. The updated focused App command passed 448 tests. See
+`build/phase-2c8/20261205-sqlite-checkpoint-review`.
 
 ## Reproduction and toolchain
 
@@ -236,6 +269,7 @@ The fixture's scoped evidence does not confer production admission.
 [command]: ../../apps/meshchan_app/test/ble/ble_command_path_test.dart
 [core-export]: ../../packages/meshchan_core/test/history/export_test.dart
 [darwin]: ../../apps/meshchan_app/test/ble/darwin_ble_backend_test.dart
+[draft-editor]: ../../apps/meshchan_app/test/draft_editor_test.dart
 [export]: ../../apps/meshchan_app/test/export_test.dart
 [gatt]: ../../apps/meshchan_app/test/ble/ble_gatt_transport_test.dart
 [gui-path]: ../../apps/meshchan_app/test/ble/ble_recorded_gui_test.dart

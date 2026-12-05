@@ -407,6 +407,7 @@ final class _Fixture {
     List<RecordedPeerMode> modes,
     bool production,
     _WriteRelay? writeRelay,
+    this.quitBarrier,
   ) : writeRelay = writeRelay,
       platform = _ProcessExportPlatform('${directory.path}/summary.json') {
     peer = BleRecordedPeer(
@@ -433,6 +434,7 @@ final class _Fixture {
               workerControl.sendPort,
               writeRelay.ordered.sendPort,
               writeRelay.control.sendPort,
+              quitBarrier?.port.sendPort,
             ),
     );
     device = DeviceModel(runtime);
@@ -442,6 +444,7 @@ final class _Fixture {
   }
   final Directory directory;
   final _WriteRelay? writeRelay;
+  final _QuitCompletionBarrier? quitBarrier;
   late final BleRecordedPeer peer;
   final _ProcessExportPlatform platform;
   final workerControl = ReceivePort();
@@ -466,6 +469,7 @@ final class _Fixture {
     bool traceWrites = false,
     bool holdPingBeforeNative = false,
     bool failLogicalSave = false,
+    bool holdQuitCompletion = false,
   }) async {
     final evidence = Platform.environment['MESHCHAN_BLE_RECORDED_EVIDENCE'];
     final directory = evidence == null
@@ -475,9 +479,10 @@ final class _Fixture {
       directory,
       modes,
       production,
-      traceWrites || holdPingBeforeNative
+      traceWrites || holdPingBeforeNative || holdQuitCompletion
           ? _WriteRelay(holdPingBeforeNative)
           : null,
+      holdQuitCompletion ? _QuitCompletionBarrier() : null,
     );
     addTearDown(() async {
       try {
@@ -624,6 +629,7 @@ final class _Fixture {
       }
     }
     try {
+      await quitBarrier?.release();
       export.stop();
       await export.drain();
       final result = await runtime.shutdown();
@@ -663,6 +669,7 @@ final class _Fixture {
     history.dispose();
     export.dispose();
     workerControl.close();
+    quitBarrier?.port.close();
     writeRelay?.dispose();
     await backend.dispose();
   }

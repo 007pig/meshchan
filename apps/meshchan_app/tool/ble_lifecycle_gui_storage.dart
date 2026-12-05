@@ -63,7 +63,7 @@ Future<void> main(List<String> args) async {
               drafts.single.title == _title &&
               drafts.single.body == _body &&
               drafts.single.revision == 1,
-          'Exact first draft revision saved before teardown',
+          'Exact first draft revision after reopen',
         );
         final page = await storage.history.query(size: PageSize(3));
         require(

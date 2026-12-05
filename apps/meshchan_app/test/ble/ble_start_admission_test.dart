@@ -767,11 +767,37 @@ void main() {
               (await fixture.next<BleBridgeRetirePreflight>()).scope,
               pending.scope,
             );
-            fixture.approve(pending);
+            var evidenceReads = 0;
+            fixture.onEvidence = () => evidenceReads++;
+            await fixture.replayApproval(pending);
+            expect(evidenceReads, 0);
             expect(fixture.worker.gate.state, DeviceGateState.free);
             expect(fixture.worker.snapshot.deviceCheck, isNull);
             expect(fixture.worker.snapshot.operation, isNull);
             expect(_readStoredStates(fixture.directory), isEmpty);
+
+            if (!stop) {
+              final successor = kind == BleBridgeStartKind.check
+                  ? fixture.check(2)
+                  : fixture.diagnostic(2);
+              final nextId = fixture.send(PrepareBleStart(successor, cutoff));
+              final next = await fixture.next<BleBridgePreflight>();
+              expect(next.scope.lease, greaterThan(pending.scope.lease));
+              await fixture.replayApproval(pending);
+              expect(evidenceReads, 0);
+              expect(fixture.replies[nextId]?.isCompleted ?? false, isFalse);
+              expect(fixture.worker.gate.state, DeviceGateState.occupied);
+              expect(fixture.worker.gate.generation, next.scope.lease);
+              expect(fixture.worker.snapshot.deviceCheck, isNull);
+              expect(fixture.worker.snapshot.operation, isNull);
+              expect(_readStoredStates(fixture.directory), isEmpty);
+
+              fixture.approve(next);
+              final prepared =
+                  (await fixture.reply(nextId)).value! as BleStartPrepared;
+              expect(prepared.scope, next.scope);
+              expect(evidenceReads, greaterThan(0));
+            }
           } finally {
             await fixture.close();
           }
@@ -1283,37 +1309,49 @@ final class _WorkerFixture {
         (onClose ?? replyToClose)(message);
       }
     });
-    worker = WorkerDispatcher(
-      WorkerBootstrap(
-        7,
-        directory.path,
-        controller.sendPort,
-        bleBridge: BleBridgeEndpoint(
-          runtime: 7,
-          ordered: ordered.sendPort,
-          control: control.sendPort,
+    worker = runZoned(
+      () => WorkerDispatcher(
+        WorkerBootstrap(
+          7,
+          directory.path,
+          controller.sendPort,
+          bleBridge: BleBridgeEndpoint(
+            runtime: 7,
+            ordered: ordered.sendPort,
+            control: control.sendPort,
+          ),
         ),
+        bleClock: clock,
+        bleEvidence: provideEvidence
+            ? _Evidence(
+                () => onEvidence?.call(),
+                evidenceObservedAt,
+                evidenceValidUntil,
+                clearCommandHold,
+              )
+            : null,
+        openStorage: openStorage,
+        createCheckTransport: createCheckTransport,
+        send: (event) {
+          if (event is RequestReply) {
+            replies
+                .putIfAbsent(event.id, Completer<RequestReply>.new)
+                .complete(event);
+          }
+          events.add(event);
+        },
+        finish: () {},
       ),
-      bleClock: clock,
-      bleEvidence: provideEvidence
-          ? _Evidence(
-              () => onEvidence?.call(),
-              evidenceObservedAt,
-              evidenceValidUntil,
-              clearCommandHold,
-            )
-          : null,
-      openStorage: openStorage,
-      createCheckTransport: createCheckTransport,
-      send: (event) {
-        if (event is RequestReply) {
-          replies
-              .putIfAbsent(event.id, Completer<RequestReply>.new)
-              .complete(event);
-        }
-        events.add(event);
-      },
-      finish: () {},
+      zoneSpecification: ZoneSpecification(
+        runUnary: <R, T>(self, parent, zone, callback, argument) {
+          final result = parent.runUnary(zone, callback, argument);
+          // Acknowledge only after the actual bridge control callback ran.
+          if (argument is BleBridgePreflightResult) {
+            _approvalProcessed?.complete(argument.scope);
+          }
+          return result;
+        },
+      ),
     );
   }
 
@@ -1331,6 +1369,7 @@ final class _WorkerFixture {
   int? releaseGeneration;
   void Function(BleBridgeClose)? onClose;
   void Function()? onEvidence;
+  Completer<BleBridgeScope>? _approvalProcessed;
   int _id = 0;
 
   DeviceStartRequest check(int id) =>
@@ -1494,6 +1533,19 @@ final class _WorkerFixture {
       ),
     ),
   );
+
+  Future<void> replayApproval(BleBridgePreflight request) async {
+    final processed = _approvalProcessed = Completer<BleBridgeScope>();
+    try {
+      approve(request);
+      expect(
+        await processed.future.timeout(const Duration(seconds: 5)),
+        request.scope,
+      );
+    } finally {
+      _approvalProcessed = null;
+    }
+  }
 
   void replyToClose(BleBridgeClose close) => close.reply.send(
     BleBridgeRelease(

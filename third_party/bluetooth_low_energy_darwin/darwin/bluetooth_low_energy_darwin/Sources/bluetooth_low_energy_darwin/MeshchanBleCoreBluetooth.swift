@@ -13,7 +13,8 @@ extension MeshchanBleFailure {
         let native = error as NSError
         if native.domain == CBATTErrorDomain {
             switch CBATTError.Code(rawValue: native.code) {
-            case .insufficientAuthentication, .insufficientAuthorization,
+            case .insufficientAuthorization: return .peerAuthorization
+            case .insufficientAuthentication,
                  .insufficientEncryptionKeySize, .insufficientEncryption:
                 return .authentication
             case .invalidHandle: return .invalidHandle

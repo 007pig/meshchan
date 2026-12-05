@@ -822,6 +822,18 @@ private func notificationCutoff() {
                 "Unsolicited off-state callback did not reach the owner")
         fixture.radio.notifying = true
     }
+    check("unsolicited notification loss without bytes") { fixture, gatt in
+        fixture.radio.notifying = false
+        fixture.radio.received(gatt, nil)
+        let loss = fixture.messenger.events(of: "notification").last
+        require(loss?["notifying"] as? Bool == false && loss?["bytes"] == nil && loss?["error"] == nil,
+                "The channel replaced an off-state callback without bytes with a protocol error")
+        fixture.radio.received(gatt, nil, .authentication)
+        let failure = fixture.messenger.events(of: "notification").last
+        require(failure?["notifying"] as? Bool == false && failure?["error"] as? String == "authentication",
+                "The channel lost the native authentication error from an off-state callback")
+        fixture.radio.notifying = true
+    }
     check("service invalidation") { fixture, gatt in
         fixture.radio.invalidated(gatt.connection)
         require(fixture.messenger.events(of: "servicesInvalidated").count == 1,
@@ -1290,6 +1302,23 @@ private func safeNativeError() {
     let error = NSError(domain: CBATTErrorDomain, code: CBATTError.Code.insufficientAuthentication.rawValue,
                         userInfo: [NSLocalizedDescriptionKey: privateDetails, "private": privateDetails])
     require(MeshchanBleFailure.project(error) == .authentication, "Meaningful native authentication category was lost")
+    let peerDenial = NSError(domain: CBATTErrorDomain, code: CBATTError.Code.insufficientAuthorization.rawValue,
+                             userInfo: [NSLocalizedDescriptionKey: privateDetails])
+    let projectedDenial = MeshchanBleFailure.project(peerDenial)
+    require(projectedDenial == .peerAuthorization,
+            "The native mapper lost the peer authorization category")
+    let fixture = Fixture()
+    fixture.scan()
+    let gatt = fixture.gatt(fixture.open(145))
+    let enable = fixture.forGatt("notify", gatt, ["enabled": true])
+    fixture.radio.notifyChanged(gatt, false, projectedDenial)
+    let state = fixture.messenger.events(of: "notifyState").last
+    require(state?["error"] as? String == "peerAuthorization" && enable.error?.code == "peerAuthorization"
+            && enable.error?.message == nil && enable.error?.details == nil,
+            "The channel lost the safe peer authorization reason")
+    fixture.radio.terminate(gatt.connection)
+    _ = fixture.forSource("retire", gatt.connection)
+
     let unknown = NSError(domain: privateDetails, code: 91, userInfo: [NSLocalizedDescriptionKey: privateDetails])
     require(MeshchanBleFailure.project(unknown)?.rawValue == "operationFailed", "Unsafe native error was forwarded")
 }

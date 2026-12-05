@@ -9,6 +9,7 @@ import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/device/view.dart';
+import 'package:meshchan_app/diagnostics/view.dart';
 import 'package:meshchan_app/drafts/editor.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/export/coordinator.dart';
@@ -304,7 +305,14 @@ void main() {
             final finished = await runtime.beginDraftDecision(1);
             await runtime.endDraftDecision(finished);
           case 'stop':
-            runtime.stopBleScan();
+            expect(device.bleSnapshot!.phase, BleDiscoveryPhase.preparing);
+            expect(device.canStopBleScan, isTrue);
+            device.stopBleScan();
+            expect(device.bleSnapshot!.phase, BleDiscoveryPhase.stopping);
+            expect(device.canStopBleScan, isFalse);
+            expect(device.canScanBle, isFalse);
+            expect(device.bleSnapshot!.candidates.single.id, row.id);
+            expect(device.bleTarget, target);
         }
         expect(fixture.backend.hasWaitingRequest, isFalse);
         control.send(_FixtureControl.grant);
@@ -688,26 +696,322 @@ void main() {
     fixture.verifiedUnreportedExit();
   });
 
-  testWidgets('internal BLE projection does not display USB inputs', (
-    tester,
-  ) async {
-    late final _RuntimeFixture fixture;
-    await tester.runAsync(() async {
-      fixture = _RuntimeFixture();
-      await fixture.start();
-    });
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(body: DeviceView(model: fixture.quit.device)),
-      ),
-    );
-    expect(find.text('Connection: BLE'), findsOneWidget);
-    expect(find.text('Refresh'), findsNothing);
-    expect(find.text('Select a port'), findsNothing);
-    expect(find.text('Check device'), findsNothing);
-    expect(fixture.backend.hasWaitingRequest, isFalse);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+  testWidgets(
+    'visible BLE mode is passive until Scan and explains default Check refusal',
+    (tester) async {
+      tester.view.physicalSize = const Size(560, 490);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      late final _RuntimeFixture fixture;
+      await tester.runAsync(() async {
+        fixture = _RuntimeFixture();
+        await fixture.start(selectBle: false);
+      });
+      final runtime = fixture.runtime;
+      final device = fixture.quit.device;
+      final scan = find.text('Scan');
+      final stop = find.text('Stop scan');
+      final check = find.widgetWithText(FilledButton, 'Check device');
+      bool enabled(String label) =>
+          tester
+              .widget<TextButton>(find.widgetWithText(TextButton, label))
+              .onPressed !=
+          null;
+      Future<void> showDevice() => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: device)),
+        ),
+      );
+
+      await showDevice();
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+      await tester.tap(find.text('Connection: USB'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('BLE'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connection: BLE'), findsOneWidget);
+      expect(find.text('Refresh'), findsNothing);
+      expect(find.text('Select a port'), findsNothing);
+      expect(find.text('Selected Bluetooth device: None'), findsOneWidget);
+      expect(tester.widget<FilledButton>(check).onPressed, isNull);
+      expect(enabled('Scan'), isTrue);
+      expect(enabled('Stop scan'), isFalse);
+      for (final (label, available) in [
+        ('Scan', true),
+        ('Stop scan', false),
+        ('Check device', false),
+        ('Cancel check', false),
+      ]) {
+        await tester.ensureVisible(find.text(label));
+        await tester.pump();
+        expect(
+          tester.getSemantics(find.bySemanticsLabel(label)),
+          isSemantics(
+            label: label,
+            isButton: true,
+            hasEnabledState: true,
+            isEnabled: available,
+            isFocusable: available,
+            hasFocusAction: available,
+            hasTapAction: available,
+          ),
+        );
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await showDevice();
+      expect(device.mode, DeviceConnectionMode.ble);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+
+      final activate = await tester.runAsync(() async {
+        await tester.tap(scan);
+        return fixture.request('activate');
+      });
+      await tester.pump();
+      expect(find.textContaining('Waiting for Bluetooth'), findsOneWidget);
+      expect(enabled('Scan'), isFalse);
+      expect(enabled('Stop scan'), isTrue);
+      final generation = (await tester.runAsync(() async {
+        final generation = await fixture.startAtChannel(activation: activate);
+        await fixture.advertise(generation);
+        await fixture.backend.emit({
+          'type': 'discovery',
+          'generation': generation,
+          'peripheral': _fixturePeripheral + 1,
+          'name': _fixtureName,
+          'rssi': -62,
+        });
+        await fixture.backend.emit({
+          'type': 'discovery',
+          'generation': generation,
+          'peripheral': _fixturePeripheral + 2,
+          'name': ' \n ',
+        });
+        for (
+          var index = 3;
+          index <= BleDiscoveryOwner.candidateLimit;
+          index++
+        ) {
+          await fixture.backend.emit({
+            'type': 'discovery',
+            'generation': generation,
+            'peripheral': _fixturePeripheral + index,
+            'name': 'Candidate $index',
+          });
+        }
+        await fixture.backend.emit({
+          'type': 'discovery',
+          'generation': generation,
+          'peripheral': _fixturePeripheral,
+          'name': _fixtureName,
+          'rssi': -62,
+        });
+        return generation;
+      }))!;
+      await tester.pump();
+      final firstName = '$_fixtureName (device 1)';
+      final secondName = '$_fixtureName (device 2)';
+      final first = '$firstName · -62 dBm';
+      final second = '$secondName · -62 dBm';
+      expect(find.text('Scanning for Companion devices…'), findsOneWidget);
+      expect(find.textContaining('has reached 64 devices'), findsOneWidget);
+      expect(device.bleSnapshot!.candidates, hasLength(64));
+      expect(find.textContaining('-53 dBm'), findsNothing);
+      expect(find.text(first), findsOneWidget);
+      expect(find.text(second), findsOneWidget);
+      expect(find.text('Unnamed Bluetooth device (device 3)'), findsOneWidget);
+      expect(enabled(first), isFalse);
+
+      await tester.runAsync(() async {
+        await tester.tap(stop);
+        (await fixture.stopAtChannel(generation)).reply(_pendingRelease);
+        await fixture.stopped(generation, observerSettled: false);
+      });
+      await tester.pump();
+      expect(
+        find.textContaining('Stopping the Bluetooth scan'),
+        findsOneWidget,
+      );
+      expect(enabled('Scan'), isFalse);
+      expect(enabled(first), isFalse);
+      await tester.runAsync(() async {
+        await fixture.stopped(generation);
+        await fixture.waitFree();
+      });
+      await tester.pump();
+      expect(find.textContaining('Scan complete.'), findsOneWidget);
+      expect(find.text('Selected Bluetooth device: None'), findsOneWidget);
+      await tester.ensureVisible(find.text(first));
+      await tester.pump();
+      expect(find.bySemanticsLabel(first), findsOneWidget);
+      await tester.tap(find.text(first));
+      await tester.pump();
+      expect(find.text('Selected · $first'), findsOneWidget);
+      expect(
+        find.text('Selected Bluetooth device: $firstName · Scan 1'),
+        findsOneWidget,
+      );
+      expect(
+        runtime.resolveBleSelection(device.bleTarget!)!.peripheral,
+        _fixturePeripheral,
+      );
+      final firstToken = device.bleTarget!;
+      await tester.tap(find.text('Clear selection'));
+      await tester.pump();
+      expect(runtime.resolveBleSelection(firstToken), isNull);
+      await tester.ensureVisible(find.text(second));
+      await tester.tap(find.text(second));
+      await tester.pump();
+      expect(find.text('Selected · $second'), findsOneWidget);
+      expect(
+        find.text('Selected Bluetooth device: $secondName · Scan 1'),
+        findsOneWidget,
+      );
+      expect(
+        runtime.resolveBleSelection(device.bleTarget!)!.peripheral,
+        _fixturePeripheral + 1,
+      );
+      expect(find.bySemanticsLabel('Selected · $second'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(
+          RegExp(
+            '$_fixturePeripheral|${RegExp.escape(device.bleTarget!.selectionId)}',
+          ),
+        ),
+        findsNothing,
+      );
+
+      await tester.ensureVisible(check);
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(check).onPressed, isNotNull);
+      await tester.runAsync(() async {
+        final refused = Completer<void>();
+        void observe() {
+          if (!refused.isCompleted &&
+              device.checkRequestFailure?.host ==
+                  CoordinationFault.commandPathUnverified) {
+            refused.complete();
+          }
+        }
+
+        device.addListener(observe);
+        try {
+          await tester.tap(check);
+          await refused.future.timeout(const Duration(seconds: 5));
+          await fixture.waitFree();
+        } finally {
+          device.removeListener(observe);
+        }
+      });
+      await tester.pump();
+      expect(
+        find.text(
+          'Check could not start because Meshchan could not verify the Companion command path.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Request status observed:'), findsOneWidget);
+      expect(find.text('Check target: $secondName · Scan 1'), findsOneWidget);
+      expect(runtime.snapshot.deviceCheck, isNull);
+      expect(runtime.snapshot.lastDeviceInfo, isNull);
+      expect(runtime.snapshot.operation, isNull);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+
+      final diagnostics = fixture.quit.diagnostics;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiagnosticsView(
+              model: diagnostics,
+              profiles: fixture.quit.profiles,
+              chooseDevice: () {},
+            ),
+          ),
+        ),
+      );
+      for (final operation in [
+        DiagnosticOperation.ping,
+        DiagnosticOperation.respond,
+      ]) {
+        diagnostics.changeOperation(operation);
+        await tester.pump();
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Start and record'),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          find.text('Recorded diagnostics are unavailable for BLE.'),
+          findsOneWidget,
+        );
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Bluetooth permission, adapter, and empty scan outcomes explain recovery',
+    (tester) async {
+      final clock = _ScanClock();
+      late final _RuntimeFixture fixture;
+      await tester.runAsync(() async {
+        fixture = _RuntimeFixture(clock: clock);
+        await fixture.start();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: fixture.quit.device)),
+        ),
+      );
+      final scan = find.widgetWithText(TextButton, 'Scan');
+      for (final (state, authorization, message) in [
+        ('unauthorized', 'denied', 'Bluetooth access was denied.'),
+        ('unauthorized', 'restricted', 'macOS restricts Bluetooth access.'),
+        ('poweredOff', 'allowedAlways', 'Bluetooth is off.'),
+        ('unsupported', 'allowedAlways', 'Bluetooth is unavailable'),
+      ]) {
+        await tester.runAsync(() async {
+          await tester.tap(scan);
+          (await fixture.request(
+            'activate',
+          )).reply({..._ready, 'state': state, 'authorization': authorization});
+          await fixture.waitFree();
+        });
+        await tester.pump();
+        expect(find.textContaining(message), findsOneWidget);
+        expect(tester.widget<TextButton>(scan).onPressed, isNotNull);
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+      }
+
+      final generation = (await tester.runAsync(() async {
+        await tester.tap(scan);
+        return fixture.startAtChannel();
+      }))!;
+      await tester.runAsync(() => fixture.quarantine(generation, clock));
+      await tester.pump();
+      expect(
+        find.textContaining('Bluetooth scan release is unconfirmed.'),
+        findsOneWidget,
+      );
+      expect(tester.widget<TextButton>(scan).onPressed, isNull);
+      await tester.runAsync(() async {
+        await fixture.stopped(generation);
+        await fixture.waitFree();
+      });
+      await tester.pump();
+      expect(
+        find.text('No Companion devices found. Choose Scan to try again.'),
+        findsOneWidget,
+      );
+      expect(tester.widget<TextButton>(scan).onPressed, isNotNull);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   test('shutdown before directory resolution remains fully passive', () async {
     final resolving = Completer<String>();
@@ -774,10 +1078,10 @@ class _RuntimeFixture {
     _unreportedExitVerified = true;
   }
 
-  Future<void> start() async {
+  Future<void> start({bool selectBle = true}) async {
     await runtime.start();
     expect(runtime.snapshot.phase, RuntimePhase.ready);
-    quit.device.selectMode(DeviceConnectionMode.ble);
+    if (selectBle) quit.device.selectMode(DeviceConnectionMode.ble);
   }
 
   Future<FakeBleRequest> request(String method) async {
@@ -788,8 +1092,8 @@ class _RuntimeFixture {
     return call;
   }
 
-  Future<int> startAtChannel() async {
-    (await request('activate')).reply(_ready);
+  Future<int> startAtChannel({FakeBleRequest? activation}) async {
+    (activation ?? await request('activate')).reply(_ready);
     final start = await request('scanStart');
     final arguments = start.call.arguments as Map;
     final generation = arguments['generation'] as int;

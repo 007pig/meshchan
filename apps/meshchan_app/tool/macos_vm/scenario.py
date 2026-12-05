@@ -59,6 +59,96 @@ class Scenario:
         self.field(2,'0'); self.act('nav','Drafts'); self.act('nav','Device')
         self.expect('navigation-return','Selected port: None')
 
+    def _require_passive_ble(self):
+        if self.product.state['products'][self.mode].get('verifyPassiveBle') is not True:
+            raise ValueError('Launch a fresh fixture with --verify-passive-ble')
+
+    def ble_passive(self):
+        self._require_passive_ble()
+        for _ in range(20):
+            try:
+                self.expect('ble-offline-ready', 'Storage ready')
+                break
+            except ValueError as error:
+                readiness = error
+        else:
+            raise ValueError('BLE fixture did not become ready: ' + str(readiness))
+        self.act('size', '1200', '850')
+        self.act('nav', 'Device')
+        self.act('click', 'Connection: USB')
+        self.expect('ble-mode-menu', 'BLE')
+        self.capture('ble-mode-menu')
+        self.act('click', 'BLE')
+        self.expect('ble-initial', 'Bluetooth scanning starts only when you choose Scan.')
+        self.expect('ble-selection', 'Selected Bluetooth device: None')
+        self.capture('ble-initial')
+        self.act('nav', 'Drafts')
+        self.act('nav', 'Device')
+        self.expect('ble-navigation-return', 'Connection: BLE')
+
+        self.act('size', '800', '600')
+        frame = json.loads(self.act('geometry'))['window']
+        (self.out / 'ble-compact-window.json').write_text(json.dumps(frame, indent=2) + '\n')
+        self.capture('ble-compact')
+        controls = {'Scan': True, 'Stop scan': False, 'Check device': False, 'Cancel check': False}
+        observed = {}
+        for index in range(5):
+            for row in self.state(f'ble-compact-controls-{index}'):
+                if row['role'] != 'AXButton' or 'enabled' not in row:
+                    continue
+                for label in controls:
+                    if label in (row['title'], row['description'], row['value']):
+                        observed[label] = row['enabled']
+            if observed.keys() == controls.keys():
+                break
+            self.act('scroll', '-5')
+        if observed.get('Scan') is not True or any(
+            observed.get(label) is True for label, enabled in controls.items() if not enabled
+        ):
+            raise ValueError(f'Unexpected passive BLE controls: {observed}')
+        self.capture('ble-compact-check')
+        # Some guest AX snapshots do not expose the captions of disabled Flutter
+        # controls. Keep the missing entries explicit for screenshot review and
+        # comparison with the Flutter semantics test.
+        (self.out / 'ble-compact-control-states.json').write_text(
+            json.dumps({label: observed.get(label) for label in controls}, indent=2) + '\n'
+        )
+
+    def ble_passive_quit(self):
+        self._require_passive_ble()
+        self.act('size', '1200', '850')
+        self.act('nav', 'Drafts')
+        self.act('click', 'New')
+        for index, value in enumerate(('BLE VM fixture', 'Saved during normal Quit')):
+            self.act('field', str(index))
+            self.act('key', 'a', 'command')
+            self.act('paste-owned', value)
+            if self.focus(f'ble-quit-field-{index}')['value'] != value:
+                raise ValueError('Owned draft input did not reach the focused field')
+        self.act('key', 'q', 'command')
+        self.expect('ble-quit-choice', 'Leave this draft?')
+        self.act('click', 'Continue editing')
+        self.expect('ble-quit-continued', 'Storage ready')
+        self.act('key', 'q', 'command')
+        self.expect('ble-save-quit', 'Leave this draft?')
+        self.act('click', 'Save')
+        for _ in range(50):
+            try:
+                self.product.settled(self.mode)
+                break
+            except (ValueError, subprocess.CalledProcessError) as error:
+                last = error
+                time.sleep(0.1)
+        else:
+            raise ValueError('BLE fixture Quit did not settle: ' + str(last))
+        reopened = subprocess.check_output([
+            '/usr/bin/sqlite3', '-readonly', str(self.out / 'fixture/meshchan.sqlite'),
+            'PRAGMA quick_check; PRAGMA user_version; SELECT title, body FROM stored_drafts;',
+        ], text=True)
+        (self.out / 'ble-sqlite-reopen.txt').write_text(reopened)
+        if reopened.splitlines() != ['ok', '1', 'BLE VM fixture|Saved during normal Quit']:
+            raise ValueError('Independently reopened fixture did not contain the saved draft')
+
     def preedit(self, target):
         if target == 'diagnostic':
             self.act('nav','Diagnostics'); self.act('click','notProvided'); self.act('click','Text (UTF-8)'); self.field(0,'')
@@ -186,7 +276,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config',required=True); p.add_argument('--evidence',required=True)
     p.add_argument('mode',choices=MODES)
-    p.add_argument('stage',choices=['initial','preedit','defer','commit','quit','discard','diagnostic-quit'])
+    p.add_argument('stage',choices=['initial','preedit','defer','commit','quit','discard','diagnostic-quit','ble-passive','ble-passive-quit'])
     p.add_argument('value',nargs='?'); p.add_argument('action',nargs='?')
     p.add_argument('--visual-confirmed',action='store_true')
     args = p.parse_args()
@@ -200,6 +290,8 @@ def main():
     elif args.stage == 'quit': scenario.quit_decision(args.value)
     elif args.stage == 'discard': scenario.discard()
     elif args.stage == 'diagnostic-quit': scenario.diagnostic_quit(args.value)
+    elif args.stage == 'ble-passive': scenario.ble_passive()
+    elif args.stage == 'ble-passive-quit': scenario.ble_passive_quit()
 
 
 if __name__ == '__main__': main()

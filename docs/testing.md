@@ -1574,6 +1574,34 @@ reactivate a window during a live preedit assertion. Preserve failed preflights
 and distinguish actual USB info success from a safely cleaned initialization
 failure; the 1D.6 record documents both outcomes on the explicitly selected port.
 
+## Device BLE discovery and Check (2C.6)
+
+The focused App tests use the Device menu and model with the production
+runtime. The default worker shows the command-path refusal with an owned
+discovery fixture. The controlled worker adds scoped synthetic evidence and
+runs the real Session with a held BLE backend. The process scripts also
+observe native/worker release and independent SQLite reopen.
+
+```bash
+# From apps/meshchan_app with the developer guide's Flutter PATH.
+flutter test --no-pub --concurrency=1 --reporter expanded \
+  test/device_widget_test.dart test/device_check_test.dart \
+  test/device_quit_test.dart test/diagnostics_test.dart test/ble
+
+# From the repository root with distinct owned evidence directories.
+/opt/homebrew/bin/python3 apps/meshchan_app/tool/check_ble_scan_process.py \
+  --dart /opt/homebrew/share/flutter/bin/cache/dart-sdk/bin/dart \
+  --evidence-root /absolute/path/to/scan-evidence
+/opt/homebrew/bin/python3 apps/meshchan_app/tool/check_ble_bridge_process.py \
+  --dart /opt/homebrew/share/flutter/bin/cache/dart-sdk/bin/dart \
+  --evidence-root /absolute/path/to/bridge-evidence
+```
+
+In the configured macOS guest use the product runner's `ble-passive` and
+`ble-passive-quit` scenarios for the signed App, with passive BLE
+verification enabled. Use the [2C.6 validation record](validation/phase-2c6-ble-device-check.md)
+for the exact checks, observations, and remaining hardware qualification.
+
 ## Recorded diagnostic checks (1D.7)
 
 Run app tests sequentially with native asset builds, and add the deterministic

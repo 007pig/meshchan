@@ -533,7 +533,13 @@ void main() {
       proxy.frames.listen((_) {}, onError: errors.add);
       final opened = expectLater(
         proxy.open(),
-        throwsA(isA<BleBridgeTransportException>()),
+        throwsA(
+          isA<BleBridgeTransportException>().having(
+            (error) => error.failure,
+            'failure',
+            BleBridgeFailure.bridgeRetired,
+          ),
+        ),
       );
       final open = await fixture.nextOrdered<BleBridgeOpen>();
       fixture.attachment.controlReplies.send(

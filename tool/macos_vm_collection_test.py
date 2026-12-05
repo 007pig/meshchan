@@ -3,6 +3,7 @@ import importlib.util
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import types
@@ -17,6 +18,22 @@ SPEC.loader.exec_module(host)
 
 
 class CollectionTest(unittest.TestCase):
+    def test_passive_start_requires_an_explicit_accessibility_state(self):
+        with patch.object(sys, 'path', [str(Path(host.__file__).parent), *sys.path]):
+            from ble_recorded_scenario import passive_start_accessibility
+
+        start = {'role': 'AXButton', 'title': 'Start and record'}
+        for rows, expected in (
+            ([], 'unverified'),
+            ([start], 'unverified'),
+            ([{**start, 'role': 'AXStaticText', 'enabled': False}], 'unverified'),
+            ([{**start, 'enabled': False}], 'disabled'),
+            ([{**start, 'enabled': True}], 'enabled'),
+            ([{**start, 'enabled': False}, {**start, 'enabled': True}], 'enabled'),
+        ):
+            with self.subTest(rows=rows):
+                self.assertEqual(passive_start_accessibility(rows), expected)
+
     def test_passive_ble_verification_requires_every_stage_and_exact_counts(self):
         observations = [
             {'verification': 'meshchan.ble.passive.2c2', 'stage': stage, 'passed': True,

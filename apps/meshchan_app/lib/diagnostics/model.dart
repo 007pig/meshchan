@@ -17,27 +17,35 @@ final class DiagnosticsModel extends ParameterPreview {
   }
   final DeviceModel device;
   late final StreamSubscription<RuntimeSnapshot> _states;
-  DiagnosticHandle? handle;
+  DiagnosticHandle? _handle;
+  DiagnosticHandle? get handle =>
+      _handle?.generation == runtime.snapshot.generation ? _handle : null;
   bool starting = false;
-  RuntimeFault? actionFailure;
+  RuntimeFault? actionFailure, cancelFailure;
   // Explicit local input context, separate from safe result snapshots.
   ConnectionTarget? frozenTarget;
   EffectiveParameterRequest? frozenRequest;
-  ({int id, ConnectionTarget? target})? _previousResultTarget;
+  ({int generation, int id, ConnectionTarget? target})? _previousResultTarget;
   int? cancelRequested;
-  OperationSnapshot? get attempt {
+
+  OperationSnapshot? get matchingAttempt {
+    final id = handle?.id;
     final observed = runtime.snapshot.operation;
-    // A pending Start has its own local inputs. Do not label the previous
-    // attempt's outcomes with those inputs while its admission is unknown.
-    return starting && observed?.attemptId != handle?.id ? null : observed;
+    return id != null && id == observed?.attemptId ? observed : null;
+  }
+
+  OperationSnapshot? get attempt {
+    return starting ? matchingAttempt : runtime.snapshot.operation;
   }
 
   ConnectionTarget? get attemptTarget {
     final id = runtime.snapshot.operation?.attemptId;
     if (id == null) return null;
     if (id == handle?.id) return frozenTarget;
-    return id == _previousResultTarget?.id
-        ? _previousResultTarget?.target
+    final previous = _previousResultTarget;
+    return previous?.generation == runtime.snapshot.generation &&
+            previous?.id == id
+        ? previous?.target
         : null;
   }
 
@@ -46,9 +54,17 @@ final class DiagnosticsModel extends ParameterPreview {
       (attempt != null &&
           !attempt!.done &&
           runtime.snapshot.phase != RuntimePhase.fault);
-  bool get _canAdmit =>
-      !locked && device.canAccess && !runtime.snapshot.stopReceived;
+  bool get _canAdmit => !locked && device.canAccess && device.allowAction();
   bool get canStart => _canAdmit && device.selectedTarget != null;
+  bool get canCancel {
+    final current = handle;
+    final observed = matchingAttempt;
+    return current != null &&
+        cancelRequested != current.id &&
+        runtime.acceptsControlRequests &&
+        (observed == null ? starting : !observed.done);
+  }
+
   bool allowChange() => !locked && !deferChangeForComposition();
 
   void changeOperation(DiagnosticOperation operation) {
@@ -65,7 +81,7 @@ final class DiagnosticsModel extends ParameterPreview {
   }
 
   Future<void> startDiagnostic() async {
-    if (!_canAdmit || !device.allowAction() || deferChangeForComposition()) {
+    if (!_canAdmit || deferChangeForComposition()) {
       return;
     }
     final target = device.selectedTarget;
@@ -78,29 +94,37 @@ final class DiagnosticsModel extends ParameterPreview {
       }
       return;
     }
-    final observedId = runtime.snapshot.operation?.attemptId;
-    if (observedId != null && observedId == handle?.id) {
-      _previousResultTarget = (id: observedId, target: frozenTarget);
-    }
+    final generation = runtime.snapshot.generation;
     try {
       final request = form.request(
         profileId: profileId,
         content: form.operation == DiagnosticOperation.ping ? bytes : null,
       );
+      if (matchingAttempt?.attemptId case final id?) {
+        _previousResultTarget = (
+          generation: generation,
+          id: id,
+          target: frozenTarget,
+        );
+      }
       starting = true;
       actionFailure = null;
+      cancelFailure = null;
       cancelRequested = null;
-      final current = handle = runtime.startRecordedDiagnostic(target, request);
+      final current = _handle = runtime.startRecordedDiagnostic(
+        target,
+        request,
+      );
       frozenTarget = target;
       frozenRequest = request;
       notify();
       await current.accepted;
     } catch (e) {
-      // A lost ACK does not prove rejection. Keep the latest Start identity and
-      // captured input; any retained older result keeps its own target.
-      actionFailure = e is FormatException
-          ? const RuntimeFault(core: CoreErrorCode.invalidInput)
-          : RuntimeFault.from(e);
+      if (runtime.snapshot.generation == generation) {
+        actionFailure = e is FormatException
+            ? const RuntimeFault(core: CoreErrorCode.invalidInput)
+            : RuntimeFault.from(e);
+      }
     } finally {
       starting = false;
       notify();
@@ -109,9 +133,7 @@ final class DiagnosticsModel extends ParameterPreview {
 
   Future<void> cancelDiagnostic() async {
     final current = handle;
-    if (current == null ||
-        deferChangeForComposition() ||
-        cancelRequested == current.id) {
+    if (current == null || !canCancel || deferChangeForComposition()) {
       return;
     }
     cancelRequested = current.id;
@@ -119,8 +141,8 @@ final class DiagnosticsModel extends ParameterPreview {
     try {
       await runtime.cancelRecordedDiagnostic(current);
     } catch (e) {
-      if (handle != current || cancelRequested != current.id) return;
-      actionFailure = RuntimeFault.from(e);
+      if (!identical(handle, current) || cancelRequested != current.id) return;
+      cancelFailure = RuntimeFault.from(e);
       notify();
     }
   }

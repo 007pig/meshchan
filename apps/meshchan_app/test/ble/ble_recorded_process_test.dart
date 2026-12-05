@@ -1,0 +1,601 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/ble/ble_backend.dart';
+import 'package:meshchan_app/ble/ble_discovery.dart';
+import 'package:meshchan_app/device/model.dart';
+import 'package:meshchan_app/diagnostics/model.dart';
+import 'package:meshchan_app/diagnostics/outcomes.dart';
+import 'package:meshchan_app/export/coordinator.dart';
+import 'package:meshchan_app/history/model.dart';
+import 'package:meshchan_app/profiles/parameter_form.dart';
+import 'package:meshchan_app/profiles/preview.dart';
+import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
+import 'package:meshchan_core/meshchan_core.dart';
+import 'package:sqlite3/sqlite3.dart';
+
+import '../../tool/ble_bridge_process.dart';
+import '../../tool/ble_recorded_peer.dart';
+import '../../tool/ble_recorded_storage.dart';
+import '../../tool/device_scenario.dart' show deviceState, require;
+
+const _projectionSecrets = [
+  '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
+  'DISCOVERY_ONLY_FIXTURE',
+  'PROTOCOL_ONLY_FIXTURE',
+  'BLE fixture Ping',
+  'BLE fixture Responder',
+  'selectionId',
+  'peerIdentity',
+  'pathKey',
+  'localTestId',
+  'peerTestId',
+  'runNonce',
+  'rawFrame',
+];
+
+void main() {
+  test(
+    'selected BLE runs both directions, reads exact History and exports',
+    () async {
+      final fixture = await _Fixture.open('round-trips', [
+        RecordedPeerMode.check,
+        RecordedPeerMode.ping,
+        RecordedPeerMode.ping,
+        RecordedPeerMode.respond,
+        RecordedPeerMode.ping,
+      ]);
+      await fixture.device.check();
+      await fixture.state(
+        (s) =>
+            s.deviceCheck?.released == true && s.gate == DeviceGateState.free,
+      );
+      final check = fixture.runtime.snapshot.deviceCheck!;
+      expect(check.info?.nodeName, 'PROTOCOL_ONLY_FIXTURE');
+      expect(fixture.backend.attempts.single.registeredRunsAtCreate, 0);
+
+      // Check-page options and results are independent of Diagnostics.
+      fixture.device.request.text = 'not a timeout';
+      fixture.backend.holdDisconnect = true;
+      final ping = await fixture.start(DiagnosticOperation.ping);
+      await fixture.state(
+        (s) =>
+            s.operation?.attemptId == ping &&
+            s.operation?.logicalSave?.state == RecordingSaveState.committed,
+      );
+      final nativePing = fixture.backend.attempts[1];
+      await nativePing.canceled.future;
+      final pending = fixture.diagnostics.attempt!;
+      final pingId = pending.runId!;
+      checkSuccessfulResult(pending.summary!);
+      expect(pending.registration?.state, RecordingSaveState.committed);
+      expect(pending.resourcesReleased, isFalse);
+      expect(pending.cleanupSave?.finalCleanup, isNot(true));
+      expect(fixture.runtime.snapshot.gate, DeviceGateState.occupied);
+      expect(fixture.diagnostics.canStart, isFalse);
+      expect(fixture.device.canCheck, isFalse);
+      await fixture.history.select(pingId);
+      final pendingRun = fixture.history.detail!;
+      expect(pendingRun.result?.reason, LogicalReason.completed);
+      expect(pendingRun.cleanup.core.state, CleanupState.pending);
+      expect(nativePing.registeredRunsAtCreate, 1);
+      expect(nativePing.connecting.isCompleted, isTrue);
+      expect(fixture.peer.attempts.single.receivedPing, 1);
+      fixture.receipts['pendingCleanup'] = {
+        'runId': pingId,
+        'logicalSaveCommitted': true,
+        'storedCoreCleanup': pendingRun.cleanup.core.state.name,
+        'finalCleanupSaved': false,
+        'deviceGate': fixture.runtime.snapshot.gate.name,
+      };
+
+      nativePing.proveRelease();
+      final released = await fixture.settled(ping);
+      expect(released.runId, pingId);
+      await fixture.readExact(released, DiagnosticOperation.ping);
+      fixture.backend.holdDisconnect = false;
+      final continuationPing = await fixture.start(DiagnosticOperation.ping);
+      final continuation = await fixture.settled(continuationPing);
+      await fixture.readExact(continuation, DiagnosticOperation.ping);
+      final continuationId = continuation.runId!;
+      final responder = await fixture.start(DiagnosticOperation.respond);
+      expect(responder, isNot(ping));
+      final responded = await fixture.settled(responder);
+      final respondId = responded.runId!;
+      expect(respondId, isNot(pingId));
+      await fixture.readExact(responded, DiagnosticOperation.respond);
+      final nativeRespond = fixture.backend.attempts.last;
+      expect(nativeRespond.registeredRunsAtCreate, 3);
+      expect(nativeRespond.connecting.isCompleted, isTrue);
+      expect(nativeRespond.generation, isNot(nativePing.generation));
+      expect(fixture.peer.attempts.last.receivedPong, 1);
+      expect(fixture.peer.attempts.last.reads, greaterThanOrEqualTo(2));
+
+      // After the newest Ping, the Responder tests the filter and the two
+      // older Pings test the page-size limit.
+      final latestPing = await fixture.start(DiagnosticOperation.ping);
+      final latestPingResult = await fixture.settled(latestPing);
+      await fixture.readExact(latestPingResult, DiagnosticOperation.ping);
+      final latestPingId = latestPingResult.runId!;
+      final expected = {
+        pingId: 'ping',
+        continuationId: 'ping',
+        respondId: 'respond',
+        latestPingId: 'ping',
+      };
+      fixture.history.size = expected.length;
+      await fixture.history.apply();
+      expect(fixture.history.page!.items.map((run) => run.runId.value), [
+        latestPingId,
+        respondId,
+        continuationId,
+        pingId,
+      ]);
+      expect(fixture.history.canExport, isTrue);
+      final connections = fixture.backend.attempts.length;
+      final captured = fixture.history.selection!;
+      await fixture.export.start(captured);
+      final job = fixture.export.job!;
+      expect(job.selection, same(captured));
+      expect(job.count, expected.length);
+      expect(job.more, isFalse);
+      expect(
+        job.published && job.cleanupComplete && job.failure == null,
+        isTrue,
+      );
+      final exported = File(fixture.platform.target).readAsStringSync();
+      expect(exported, fixture.platform.stagedJson);
+      checkExport(jsonDecode(exported) as Map<String, dynamic>, expected);
+      fixture.checkPrivate(exported, extra: fixture.profileIds.values);
+      expect(fixture.backend.attempts.length, connections);
+
+      // The local export boundary uses an atomic no-replace publish in this
+      // headless fixture. A collision must leave the published bytes intact.
+      await fixture.export.start(captured);
+      expect(fixture.export.job?.failure, ExportFailure.targetExists);
+      expect(File(fixture.platform.target).readAsStringSync(), exported);
+      expect(
+        fixture.directory.listSync().where(
+          (e) => e.path.contains('.meshchan-summary-'),
+        ),
+        isEmpty,
+      );
+
+      fixture.history
+        ..operation = DiagnosticOperation.ping
+        ..size = 1;
+      await fixture.history.apply();
+      expect(fixture.history.page?.items.single.runId.value, latestPingId);
+      final nextCursor = fixture.history.page!.nextCursor!;
+      await fixture.history.next();
+      expect(fixture.history.page?.nextCursor?.runId.value, continuationId);
+      final bounded = fixture.history.selection!;
+      expect(bounded.after, nextCursor);
+      expect(bounded.filter?.operation, DiagnosticOperation.ping);
+      expect(bounded.size, 1);
+      fixture.platform.target =
+          '${fixture.directory.path}/bounded-summary.json';
+      await fixture.export.start(bounded);
+      expect(fixture.export.job?.published, isTrue);
+      expect(fixture.export.job?.count, 1);
+      expect(fixture.export.job?.more, isTrue);
+      final boundedJson = File(fixture.platform.target).readAsStringSync();
+      expect(boundedJson, fixture.platform.stagedJson);
+      checkExport(jsonDecode(boundedJson) as Map<String, dynamic>, {
+        continuationId: 'ping',
+      });
+      fixture.checkPrivate(boundedJson, extra: fixture.profileIds.values);
+
+      fixture.receipts['runs'] = expected;
+      fixture.receipts['durableRunsAtNativeCreate'] = [
+        for (final attempt in fixture.backend.attempts)
+          attempt.registeredRunsAtCreate,
+      ];
+      fixture.receipts['nativeConnects'] = fixture.backend.attempts
+          .where((attempt) => attempt.connecting.isCompleted)
+          .length;
+      fixture.receipts['exportPublished'] = true;
+      fixture.receipts['exactExportByteCount'] = utf8.encode(exported).length;
+      fixture.receipts['exclusivePublish'] = true;
+      fixture.receipts['boundedExportRun'] = continuationId;
+      fixture.receipts['boundedExcludedRun'] = respondId;
+      fixture.receipts['boundedNextRun'] = pingId;
+      await fixture.finish();
+      fixture.checkPersistedProjection();
+    },
+  );
+
+  test(
+    'BLE Responder suppresses a duplicate with a reply still available',
+    () async {
+      final fixture = await _Fixture.open('responder-duplicate', [
+        RecordedPeerMode.respond,
+      ]);
+      await fixture.configure(DiagnosticOperation.respond);
+      final form = fixture.diagnostics.form;
+      form.explicit.addAll([
+        ParameterField.maxResponses,
+        ParameterField.maxEntries,
+      ]);
+      form.inputs[ParameterField.maxResponses]!.text = '2';
+      form.inputs[ParameterField.maxEntries]!.text = '3';
+      await fixture.diagnostics.startDiagnostic();
+      expect(fixture.diagnostics.actionFailure, isNull);
+      final attempt = await fixture.settled(fixture.diagnostics.handle!.id);
+      final summary = attempt.summary! as RespondSummary;
+      expect(summary.reason, LogicalReason.completed);
+      expect(summary.listenStopReason, ListenStopReason.entryLimit);
+      expect(summary.processedEntries, 3);
+      expect(summary.duplicates, 1);
+      expect(summary.responseAttempts, 1);
+      expect(summary.localResponsesConfirmed, 1);
+      final peer = fixture.peer.attempts.single;
+      expect(peer.receivedPong, 1);
+
+      await fixture.history.select(attempt.runId!);
+      expect(fixture.history.detailError, isNull);
+      final run = fixture.history.detail!;
+      final configuration = run.configuration as RespondConfiguration;
+      expect(configuration.maxResponses, 2);
+      expect((run.result! as RespondSummary).duplicates, 1);
+      fixture.receipts['responderDuplicate'] = {
+        'runId': run.runId.value,
+        'maxResponses': configuration.maxResponses,
+        'stopReason': summary.listenStopReason!.name,
+        'processedEntries': summary.processedEntries,
+        'duplicates': summary.duplicates,
+        'responseAttempts': summary.responseAttempts,
+        'peerPongs': peer.receivedPong,
+      };
+      await fixture.finish();
+    },
+  );
+
+  test('ordinary worker rejects selected BLE before any recording or native connection', () async {
+    final fixture = await _Fixture.open('default-denied', [], production: true);
+    final afterScan = fixture.backend.nativeCalls;
+    for (final operation in [
+      DiagnosticOperation.ping,
+      DiagnosticOperation.respond,
+    ]) {
+      await fixture.configure(operation);
+      expect(fixture.diagnostics.canStart, isTrue);
+      await fixture.diagnostics.startDiagnostic();
+      expect(
+        fixture.diagnostics.actionFailure?.host,
+        CoordinationFault.commandPathUnverified,
+      );
+      expect(fixture.diagnostics.attempt, isNull);
+      await fixture.state((s) => s.gate == DeviceGateState.free);
+      fixture.checkPrivate(fixture.diagnostics.actionFailure.toString());
+    }
+    await fixture.history.apply();
+    expect(fixture.history.page?.items, isEmpty);
+    expect(fixture.backend.attempts, isEmpty);
+    expect(fixture.backend.nativeCalls, afterScan);
+    fixture.receipts['runs'] = <String, String>{};
+    fixture.receipts['defaultRefused'] = true;
+    fixture.receipts['nativeConnectionAttempts'] = 0;
+    await fixture.finish();
+  });
+
+  test('real BLE bridge keeps unmatched, stalled and truncated traffic from success', () async {
+    final fixture = await _Fixture.open('protocol-negatives', [
+      RecordedPeerMode.noPong,
+      RecordedPeerMode.wrongPong,
+      RecordedPeerMode.emptyResponder,
+      RecordedPeerMode.truncatedPong,
+      RecordedPeerMode.truncatedPing,
+      RecordedPeerMode.earlyPong,
+    ]);
+    final results = <Map<String, Object?>>[];
+    Future<LogicalSummary> run(DiagnosticOperation operation) async {
+      final id = await fixture.start(operation);
+      final settled = await fixture.settled(id);
+      final summary = settled.summary!;
+      expect(settled.logicalSave?.state, RecordingSaveState.committed);
+      expect(settled.cleanupSave?.state, RecordingSaveState.committed);
+      results.add({
+        'mode': fixture.peer.attempts.last.mode.name,
+        'reason': summary.reason?.name,
+        'runId': settled.runId,
+        if (summary is PingSummary) ...{
+          'roundTripSucceeded': summary.roundTripSucceeded,
+          'matchingPongObserved': summary.matchingPongObserved,
+          'applicationRttUs': summary.applicationRttUs,
+          'localOkObserved': summary.send?.localOkObserved,
+          'localWriteCompleted': summary.send?.localWriteCompleted,
+          'exactContentValidated': summary.exactContentValidated,
+        },
+        if (summary is RespondSummary)
+          'responseAttempts': summary.responseAttempts,
+      });
+      return summary;
+    }
+
+    for (final badPongs in [0, 4]) {
+      final result = await run(DiagnosticOperation.ping) as PingSummary;
+      expect(result.reason, LogicalReason.responseTimeout);
+      expect(result.send?.localWriteCompleted, isTrue);
+      expect(result.send?.localOkObserved, isTrue);
+      expect(result.send?.deviceAcceptanceConfirmed, isTrue);
+      expect(result.matchingPongObserved, isFalse);
+      expect(result.exactContentValidated, isFalse);
+      expect(result.roundTripSucceeded, isFalse);
+      expect(result.applicationRttUs, isNull);
+      expect(result.processedEntries, badPongs);
+      expect(fixture.peer.attempts.last.queuedReplies, badPongs);
+    }
+
+    final empty = await run(DiagnosticOperation.respond) as RespondSummary;
+    expect(empty.reason, LogicalReason.completed);
+    expect(empty.listenStopReason, ListenStopReason.durationElapsed);
+    expect(empty.responseAttempts, 0);
+    expect(empty.localResponsesConfirmed, 0);
+    expect(empty.lastSend?.attempted, isFalse);
+    expect(empty.lastSend?.localWriteCompleted, isNull);
+    expect(empty.lastSend?.localOkObserved, isNull);
+    expect(fixture.peer.attempts.last.reads, 1);
+
+    final truncatedPong = await run(DiagnosticOperation.ping) as PingSummary;
+    expect(truncatedPong.roundTripSucceeded, isFalse);
+    expect(truncatedPong.matchingPongObserved, isFalse);
+    expect(truncatedPong.applicationRttUs, isNull);
+    expect(truncatedPong.failure?.session?.kind, FailureKind.protocol);
+
+    final truncatedPing =
+        await run(DiagnosticOperation.respond) as RespondSummary;
+    expect(truncatedPing.responseAttempts, 0);
+    expect(truncatedPing.localResponsesConfirmed, 0);
+    expect(truncatedPing.failure?.session?.kind, FailureKind.protocol);
+    expect(fixture.peer.attempts.last.receivedPong, 0);
+
+    final early = await run(DiagnosticOperation.ping) as PingSummary;
+    expect(early.matchingPongObserved, isTrue);
+    expect(early.exactContentValidated, isTrue);
+    expect(early.send?.localWriteCompleted, isFalse);
+    expect(early.send?.deviceAcceptanceConfirmed, isFalse);
+    expect(early.roundTripSucceeded, isFalse);
+    expect(early.applicationRttUs, isNull);
+    expect(early.firstMatchingPongElapsedUs, isNotNull);
+    fixture.receipts['negatives'] = results;
+    await fixture.finish();
+    fixture.checkPersistedProjection();
+  });
+}
+
+final class _ProcessExportPlatform implements ExportPlatform {
+  _ProcessExportPlatform(this.target);
+  String target;
+  String? stagedJson;
+
+  @override
+  Future<String?> choose(int job, String suggestedName) async => target;
+
+  @override
+  Future<void> cancelPanel(int job) async {}
+
+  @override
+  Future<void> publish(int job, String staging, String target) async {
+    stagedJson = await File(staging).readAsString();
+    // POSIX hard linking publishes the already flushed same-filesystem file
+    // exclusively. The ordinary macOS App uses its native Save panel instead.
+    final result = await Process.run('/bin/ln', [staging, target]);
+    if (result.exitCode != 0) {
+      throw ExportOutputException(
+        File(target).existsSync()
+            ? ExportFailure.targetExists
+            : ExportFailure.publish,
+      );
+    }
+  }
+}
+
+final class _Fixture {
+  _Fixture(this.directory, List<RecordedPeerMode> modes, bool production)
+    : peer = BleRecordedPeer(modes),
+      platform = _ProcessExportPlatform('${directory.path}/summary.json') {
+    backend = recordedBackend(directory, peer);
+    workerControl.listen((_) {});
+    runtime = RuntimeController(
+      resolveDirectory: () async => directory.path,
+      bleDiscovery: BleDiscoveryOwner(backend),
+      entry: production
+          ? runtimeWorkerEntry
+          : companionFixtureWorker(workerControl.sendPort),
+    );
+    device = DeviceModel(runtime);
+    diagnostics = DiagnosticsModel(runtime, device);
+    history = HistoryModel(runtime)..size = 2;
+    export = ExportCoordinator(runtime, platform: platform);
+  }
+  final Directory directory;
+  final BleRecordedPeer peer;
+  final _ProcessExportPlatform platform;
+  final workerControl = ReceivePort();
+  final receipts = <String, Object?>{};
+  late final CompanionFixtureBackend backend;
+  late final RuntimeController runtime;
+  late final DeviceModel device;
+  late final DiagnosticsModel diagnostics;
+  late final HistoryModel history;
+  late final ExportCoordinator export;
+  late final Map<DiagnosticOperation, String> profileIds;
+  late final String selectionToken;
+  bool finished = false;
+
+  static Future<_Fixture> open(
+    String name,
+    List<RecordedPeerMode> modes, {
+    bool production = false,
+  }) async {
+    final evidence = Platform.environment['MESHCHAN_BLE_RECORDED_EVIDENCE'];
+    final directory = evidence == null
+        ? await Directory.systemTemp.createTemp('ble-recorded-$name-')
+        : await Directory(evidence).createTemp('$name-');
+    final fixture = _Fixture(directory, modes, production);
+    addTearDown(() async {
+      try {
+        await fixture.finish();
+      } finally {
+        if (evidence == null) await directory.delete(recursive: true);
+      }
+    });
+    fixture.profileIds = await seedRecordedPresets(directory);
+    await fixture.runtime.start();
+    expect(fixture.runtime.snapshot.phase, RuntimePhase.ready);
+    fixture.device.selectMode(DeviceConnectionMode.ble);
+    await fixture.configure(DiagnosticOperation.ping);
+    await fixture.diagnostics.preview();
+    expect(
+      fixture.diagnostics.result?.parameters.operation,
+      DiagnosticOperation.ping,
+    );
+    await fixture.history.enter();
+    expect(fixture.history.page?.items, isEmpty);
+    expect(fixture.backend.nativeCalls, 0);
+    expect(fixture.diagnostics.canStart, isFalse);
+    await fixture.device.scanBle();
+    await fixture.backend.scanning.future;
+    fixture.device.stopBleScan();
+    await fixture.state((s) => s.gate == DeviceGateState.free);
+    final candidate = fixture.device.bleSnapshot!.candidates.single;
+    fixture.selectionToken = fixture.device
+        .selectBle(candidate.id)!
+        .selectionId;
+    expect(fixture.diagnostics.canStart, isTrue);
+    fixture.receipts['scenario'] = name;
+    return fixture;
+  }
+
+  Future<void> configure(DiagnosticOperation operation) async {
+    diagnostics.changeOperation(operation);
+    await diagnostics.select(profileIds[operation]!);
+    diagnostics.mode = ContentMode.hex;
+    diagnostics.content.text = fixturePingHex;
+  }
+
+  Future<int> start(DiagnosticOperation operation) async {
+    await configure(operation);
+    expect(diagnostics.canStart, isTrue);
+    await diagnostics.startDiagnostic();
+    expect(diagnostics.actionFailure, isNull);
+    return diagnostics.handle!.id;
+  }
+
+  Future<void> state(bool Function(RuntimeSnapshot) predicate) =>
+      deviceState(runtime, predicate);
+
+  Future<OperationSnapshot> settled(int id) async {
+    await state(
+      (s) =>
+          s.operation?.attemptId == id &&
+          s.operation?.done == true &&
+          s.gate == DeviceGateState.free,
+    );
+    final result = diagnostics.attempt!;
+    expect(result.attemptId, id);
+    expect(result.resourcesReleased, isTrue);
+    expect(result.observerCleanupComplete, isTrue);
+    expect(result.cleanupSave?.finalCleanup, isTrue);
+    return result;
+  }
+
+  Future<void> readExact(
+    OperationSnapshot attempt,
+    DiagnosticOperation operation,
+  ) async {
+    expect(attempt.registration?.state, RecordingSaveState.committed);
+    expect(attempt.logicalSave?.state, RecordingSaveState.committed);
+    expect(attempt.cleanupSave?.state, RecordingSaveState.committed);
+    await history.select(attempt.runId!);
+    expect(history.detailError, isNull);
+    final run = history.detail!;
+    expect(run.runId.value, attempt.runId);
+    expect(run.operation, operation);
+    expect(run.profileId?.value, profileIds[operation]);
+    checkSuccessfulRun(run);
+    checkPrivate(
+      jsonEncode([
+        for (final (label, value) in [
+          ...configurationFacts(run),
+          ...logicalFacts(attempt.summary!),
+        ])
+          [label, observed(value)],
+      ]),
+    );
+  }
+
+  void checkPrivate(String json, {Iterable<String> extra = const []}) =>
+      checkPrivateProjection(
+        json,
+        secrets: [..._projectionSecrets, selectionToken, ...extra],
+        privateBytes: peer.privateBytes,
+      );
+
+  void checkPersistedProjection() {
+    final database = sqlite3.open(
+      '${directory.path}/meshchan.sqlite',
+      mode: OpenMode.readOnly,
+    );
+    try {
+      for (final row in database.select(
+        'SELECT configuration_json, result_json, cleanup_json FROM stored_runs',
+      )) {
+        for (final value in row.values.whereType<String>()) {
+          checkPrivate(value);
+        }
+      }
+    } finally {
+      database.close();
+    }
+  }
+
+  Future<void> finish() async {
+    if (finished) return;
+    finished = true;
+    backend.holdDisconnect = false;
+    for (final attempt in backend.attempts) {
+      if (attempt.canceled.isCompleted &&
+          attempt.release != BleRelease.released) {
+        attempt.proveRelease();
+      }
+    }
+    try {
+      export.stop();
+      await export.drain();
+      final result = await runtime.shutdown();
+      require(
+        result.canExit && result.workerExited && result.resourcesReleased,
+        'Normal Quit released runtime and exited worker',
+      );
+      require(
+        runtime.pendingCount == 0 &&
+            runtime.openPortCount == 0 &&
+            !backend.eventsObserved &&
+            backend.attempts.every((attempt) => attempt.retired),
+        'Worker mailbox, native observers and BLE connections released',
+      );
+      receipts.addAll({
+        'released': result.resourcesReleased,
+        'exited': result.workerExited,
+        'ports': runtime.openPortCount,
+        'pending': runtime.pendingCount,
+        'peer': peer.receipts,
+      });
+      File('${directory.path}/recorded-receipt.json')
+          .writeAsStringSync(jsonEncode(receipts), flush: true);
+    } finally {
+      diagnostics.dispose();
+      device.dispose();
+      history.dispose();
+      export.dispose();
+      workerControl.close();
+      await backend.dispose();
+    }
+  }
+}

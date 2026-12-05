@@ -388,12 +388,18 @@ enum CompanionFixtureFailure {
 }
 
 final class CompanionFixtureBackend implements BleBackend {
-  CompanionFixtureBackend(this.directory, {this.sameNamePeers = false}) {
+  CompanionFixtureBackend(
+    this.directory, {
+    this.sameNamePeers = false,
+    this.onTaskCommand,
+  }) {
     _events.onCancel = () => observersRetired.complete();
   }
 
   final Directory directory;
   final bool sameNamePeers;
+  final Future<void> Function(CompanionFixtureConnection, Uint8List)?
+  onTaskCommand;
   final _events = StreamController<BleEvent>.broadcast(sync: true);
   final scanning = Completer<void>();
   final observersRetired = Completer<void>();
@@ -648,6 +654,10 @@ final class CompanionFixtureConnection implements BleConnection {
 
   void confirmSubscription() => _heldEnable.complete(true);
 
+  void notifyTaskFrame(Uint8List bytes) => _notification(bytes);
+
+  Future<void> holdTaskWriteUntilRelease() => _heldWrite.future;
+
   void _notification(Uint8List bytes, {bool notifying = true}) =>
       backend.publish(
         BleNotification(
@@ -709,6 +719,12 @@ final class CompanionFixtureConnection implements BleConnection {
       case 0x01:
         appStart.complete();
         if (!backend.holdResponses) replyToAppStart();
+      case 0x0a || 0x3e:
+        if (backend.onTaskCommand case final command?) {
+          await command(this, bytes);
+          return;
+        }
+        throw StateError('Unexpected synthetic task command');
       default:
         throw StateError('Unexpected synthetic command');
     }

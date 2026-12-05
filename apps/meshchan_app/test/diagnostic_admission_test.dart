@@ -19,7 +19,7 @@ final class ControlledStorage implements CoreStorage {
   final CoreStorage inner;
   final ControlledRecording? operation;
   Future<void> Function()? beforeResolve;
-  void Function()? beforeRecord, afterRecord;
+  void Function()? beforeRecord, afterRecord, beforeFactory;
   RecordingSubscription? subscription;
   int resolves = 0, records = 0;
   @override
@@ -55,7 +55,10 @@ final class ControlledStorage implements CoreStorage {
         inner.record(
           parameters: parameters,
           appVersion: appVersion,
-          createTransport: createTransport,
+          createTransport: () {
+            beforeFactory?.call();
+            return createTransport();
+          },
           subscriptions: [...subscriptions, ?subscription],
         );
     afterRecord?.call();
@@ -679,8 +682,13 @@ void main() {
         expect(events.whereType<RequestReply>().last.error, null);
       }
       // Scoped cancel ACK never waits for the still-pending fake logical signal.
+      if (mode == 'observerFailure') {
+        expect(dispatcher.snapshot.phase, RuntimePhase.fault);
+        expect(dispatcher.snapshot.operation!.done, isFalse);
+      }
       send(const CancelRecordedDiagnostic(1, 7));
       expect(events.whereType<RequestReply>().last.value, isA<Accepted>());
+      expect(op.cancels, 1);
       op.result.complete(
         finishedResult(
           cleanup: healthy ? CleanupState.succeeded : CleanupState.failed,

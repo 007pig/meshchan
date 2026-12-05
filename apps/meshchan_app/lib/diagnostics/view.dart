@@ -4,7 +4,7 @@ import '../widgets/selectable_label.dart';
 
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show TcpTarget, UsbSerialTarget;
+    show BleTarget, TcpTarget, UsbSerialTarget;
 
 import '../device/model.dart';
 import '../profiles/choice.dart';
@@ -47,6 +47,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
     builder: (context, _) {
       final m = widget.model;
       final a = m.attempt;
+      final current = m.matchingAttempt;
       final tcp = m.device.mode == DeviceConnectionMode.tcp;
       final usb = m.device.mode == DeviceConnectionMode.usb;
       String bytesLabel() {
@@ -77,7 +78,11 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 'Selected session port: ${m.device.selected ?? 'None'}',
               )
             else
-              const Text('Recorded diagnostics are unavailable for BLE.'),
+              Text(
+                m.device.selectedTarget == null
+                    ? 'Scan for and select a BLE Companion on Device.'
+                    : 'Selected connection: BLE',
+              ),
             if (usb && m.device.stale)
               const Text(
                 'Port metadata is stale. Refresh on Device before starting.',
@@ -98,10 +103,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                   child: const Text('Start and record'),
                 ),
                 TextButton(
-                  onPressed:
-                      m.handle != null && (m.starting || a?.done == false)
-                      ? m.cancelDiagnostic
-                      : null,
+                  onPressed: m.canCancel ? m.cancelDiagnostic : null,
                   child: const Text('Cancel'),
                 ),
                 TextButton(
@@ -110,12 +112,23 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 ),
               ],
             ),
-            if (m.starting && a?.attemptId != m.handle?.id)
-              const Text('Start requested; awaiting admission.'),
-            if (m.cancelRequested != null || a?.cancelRequested == true)
-              const Text(
-                'Cancel requested. Waiting for actual task, cleanup and save settlement.',
+            if (m.starting && current == null)
+              const Text('Start request submitted. Waiting for admission.')
+            else if (m.actionFailure case final failure?)
+              Text(_startFailure(failure, ble: m.frozenTarget is BleTarget))
+            else if (m.handle != null && current == null)
+              const Text('Start acknowledged. Waiting for its operation.'),
+            if (m.cancelFailure case final failure?)
+              Text('Cancel acknowledgment failed (${failure.code}).')
+            else if (m.cancelRequested != null ||
+                current?.cancelRequested == true)
+              Text(
+                current?.done == false || m.starting
+                    ? 'Cancel requested. Waiting for task, cleanup, and save settlement.'
+                    : 'Cancel was requested.',
               ),
+            if (a != null && current == null && m.handle != null)
+              Text('Showing previous attempt ${a.attemptId}.'),
             if (a != null)
               Text(
                 a.done
@@ -129,12 +142,6 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             if (a?.summary != null && a?.done == false)
               const Text(
                 'Logical result available; cleanup and saves settle independently.',
-              ),
-            if (m.actionFailure != null)
-              Text('Request failed: ${m.actionFailure!.code}'),
-            if (!m.starting && m.handle != null && a?.attemptId != m.handle!.id)
-              Text(
-                'Latest Start request ${m.handle!.id}: no matching operation observed.',
               ),
             if (m.notice != null) Text(m.notice!),
             GuardedChoice<DiagnosticOperation>(
@@ -263,7 +270,11 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
               ),
             ],
             if (a != null) ...[
+              Text('Device gate: ${m.runtime.snapshot.gate.name}'),
               switch (m.attemptTarget) {
+                BleTarget() => Text(
+                  'Captured connection for attempt ${a.attemptId}: BLE',
+                ),
                 TcpTarget() => Text(
                   'Captured connection for attempt ${a.attemptId}: TCP',
                 ),
@@ -284,6 +295,26 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
     },
   );
 }
+
+String _startFailure(RuntimeFault failure, {required bool ble}) =>
+    switch (failure.host) {
+      CoordinationFault.commandPathUnverified => 'Diagnostic could not start because Meshchan could not verify the Companion command path (commandPathUnverified).',
+      CoordinationFault.bleSelectionUnavailable =>
+        'The BLE selection expired. Select a Companion again on Device.',
+      CoordinationFault.bleAdmissionTimeout =>
+        'BLE Start timed out before the diagnostic was admitted.',
+      CoordinationFault.bleAdmissionInterrupted =>
+        'BLE Start preparation was interrupted before Commit.',
+      CoordinationFault.startCanceled =>
+        'The Start request was canceled before it started.',
+      CoordinationFault.requestUnknown when ble =>
+        'The BLE Commit was sent. Its acknowledgment is unknown.',
+      CoordinationFault.requestUnknown =>
+        'The Start acknowledgment is unknown.',
+      _ when failure.core == CoreErrorCode.invalidInput =>
+        'Check the syntax of the diagnostic inputs (invalid_input).',
+      _ => 'Start request failed (${failure.code}).',
+    };
 
 /// The header and accessibility actions reach this public controller before
 /// expansion changes. Read live composition here, before any editor is removed.

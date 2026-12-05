@@ -117,6 +117,7 @@ void main() {
       final fixture = _RuntimeFixture();
       final runtime = fixture.runtime;
       final device = fixture.quit.device;
+      final diagnostics = fixture.quit.diagnostics;
       expect(fixture.backend.hasWaitingRequest, isFalse);
 
       final reading = fixture.backend.snapshot();
@@ -126,6 +127,9 @@ void main() {
       expect(device.mode, DeviceConnectionMode.ble);
       expect(device.bleSnapshot!.phase, BleDiscoveryPhase.inactive);
       expect(device.bleSnapshot!.candidates, isEmpty);
+      expect(diagnostics.canStart, isFalse);
+      await diagnostics.startDiagnostic();
+      expect(diagnostics.handle, isNull);
       expect(fixture.backend.hasWaitingRequest, isFalse);
 
       final started = device.scanBle();
@@ -142,6 +146,7 @@ void main() {
       expect(row.name, _fixtureName);
       expect(row.rssi, -53);
       expect(device.bleTarget, isNull);
+      expect(diagnostics.canStart, isFalse);
       expect(device.selectBle(row.id), isNull);
       expect(device.clearBleSelection(), isFalse);
       device.selectMode(DeviceConnectionMode.tcp);
@@ -174,6 +179,7 @@ void main() {
       expect(device.bleSnapshot!.phase, BleDiscoveryPhase.stopping);
       expect(runtime.snapshot.gate, DeviceGateState.occupied);
       expect(device.selectBle(row.id), isNull);
+      expect(diagnostics.canStart, isFalse);
       await fixture.stopped(generation);
       await fixture.waitFree();
       expect(device.bleSnapshot!.phase, BleDiscoveryPhase.frozen);
@@ -188,15 +194,26 @@ void main() {
       device.stopBleScan();
       expect(device.bleTarget, selected);
       expect(runtime.resolveBleSelection(selected)?.scanGeneration, generation);
-      expect(device.selectedTarget, isNull);
-      expect(fixture.quit.diagnostics.canStart, isFalse);
-      await fixture.quit.diagnostics.startDiagnostic();
+      expect(device.selectedTarget, selected);
+      device.request.text = '-1';
+      expect(device.canCheck, isFalse);
+      expect(diagnostics.canStart, isTrue);
+      await diagnostics.startDiagnostic();
+      expect(diagnostics.handle, isNotNull);
+      expect(diagnostics.frozenTarget, selected);
+      expect(
+        diagnostics.actionFailure?.host,
+        CoordinationFault.commandPathUnverified,
+      );
+      expect(diagnostics.attempt, isNull);
+      device.request.text = '5';
       await device.check();
 
       await runtime.pauseAdmission();
       await expectLater(runtime.startBleScan(), throwsA(_runtimeFault()));
       expect(device.clearBleSelection(), isFalse);
       expect(device.bleTarget, selected);
+      expect(diagnostics.canStart, isFalse);
       await runtime.resumeAdmission();
 
       final rejected = <String>[];
@@ -241,6 +258,7 @@ void main() {
       expect(fixture.quit.diagnostics.canStart, isTrue);
       device.selectMode(DeviceConnectionMode.ble);
       expect(device.bleTarget, isNull);
+      expect(diagnostics.canStart, isFalse);
       expect(device.bleSnapshot!.candidates.single.id, row.id);
       expect(device.selectBle(row.id), isNot(selected));
       expect(fixture.backend.hasWaitingRequest, isFalse);
@@ -697,7 +715,7 @@ void main() {
   });
 
   testWidgets(
-    'visible BLE mode is passive until Scan and explains default Check refusal',
+    'BLE controls stay passive until Scan and explain default Start refusals',
     (tester) async {
       tester.view.physicalSize = const Size(560, 490);
       tester.view.devicePixelRatio = 1;
@@ -713,6 +731,8 @@ void main() {
       final scan = find.text('Scan');
       final stop = find.text('Stop scan');
       final check = find.widgetWithText(FilledButton, 'Check device');
+      final diagnostics = fixture.quit.diagnostics;
+      final start = find.widgetWithText(FilledButton, 'Start and record');
       bool enabled(String label) =>
           tester
               .widget<TextButton>(find.widgetWithText(TextButton, label))
@@ -721,6 +741,17 @@ void main() {
       Future<void> showDevice() => tester.pumpWidget(
         MaterialApp(
           home: Scaffold(body: DeviceView(model: device)),
+        ),
+      );
+      Future<void> showDiagnostics() => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiagnosticsView(
+              model: diagnostics,
+              profiles: fixture.quit.profiles,
+              chooseDevice: showDevice,
+            ),
+          ),
         ),
       );
 
@@ -737,6 +768,13 @@ void main() {
       expect(tester.widget<FilledButton>(check).onPressed, isNull);
       expect(enabled('Scan'), isTrue);
       expect(enabled('Stop scan'), isFalse);
+      await showDiagnostics();
+      expect(
+        find.text('Scan for and select a BLE Companion on Device.'),
+        findsOneWidget,
+      );
+      expect(tester.widget<FilledButton>(start).onPressed, isNull);
+      await showDevice();
       for (final (label, available) in [
         ('Scan', true),
         ('Stop scan', false),
@@ -917,37 +955,49 @@ void main() {
       expect(runtime.snapshot.operation, isNull);
       expect(fixture.backend.hasWaitingRequest, isFalse);
 
-      final diagnostics = fixture.quit.diagnostics;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: DiagnosticsView(
-              model: diagnostics,
-              profiles: fixture.quit.profiles,
-              chooseDevice: () {},
-            ),
-          ),
-        ),
-      );
-      for (final operation in [
+      await showDiagnostics();
+      for (final (index, operation) in [
         DiagnosticOperation.ping,
         DiagnosticOperation.respond,
-      ]) {
+      ].indexed) {
         diagnostics.changeOperation(operation);
         await tester.pump();
+        expect(tester.widget<FilledButton>(start).onPressed, isNotNull);
+        expect(find.text('Selected connection: BLE'), findsOneWidget);
+        await tester.ensureVisible(start);
+        await tester.pump();
+        await tester.runAsync(() async {
+          final refused = Completer<void>();
+          void observe() {
+            if (!refused.isCompleted &&
+                diagnostics.handle?.id == index + 1 &&
+                !diagnostics.starting) {
+              refused.complete();
+            }
+          }
+
+          diagnostics.addListener(observe);
+          try {
+            await tester.tap(start);
+            await refused.future.timeout(const Duration(seconds: 5));
+          } finally {
+            diagnostics.removeListener(observe);
+          }
+        });
+        await tester.pump();
         expect(
-          tester
-              .widget<FilledButton>(
-                find.widgetWithText(FilledButton, 'Start and record'),
-              )
-              .onPressed,
-          isNull,
-        );
-        expect(
-          find.text('Recorded diagnostics are unavailable for BLE.'),
+          find.textContaining('could not verify the Companion command path'),
           findsOneWidget,
         );
+        expect(diagnostics.frozenRequest!.operation, operation);
+        expect(diagnostics.attempt, isNull);
+        expect(find.textContaining(_fixtureName), findsNothing);
+        expect(
+          find.textContaining(device.bleTarget!.selectionId),
+          findsNothing,
+        );
       }
+      expect(fixture.backend.hasWaitingRequest, isFalse);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },

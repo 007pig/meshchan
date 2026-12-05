@@ -624,7 +624,7 @@ void main() {
             gate: DeviceGateState.occupied,
             deviceCheck: DeviceCheckSnapshot(
               id: model.handle!.id,
-              target: model.checkTarget!,
+              target: model.selectedTarget!,
               options: const DeviceCheckOptions(),
               cancellation: applied ? DeviceCheckCancellation.requested : null,
             ),

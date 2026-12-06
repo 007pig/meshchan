@@ -1665,6 +1665,16 @@ process, run
 `dart run tool/ble_lifecycle_gui_storage.dart reopen COLLECTED_FIXTURE`
 after `host.py settled` has verified the owners and App exit.
 
+## Signed App BLE host acceptance (2C.9)
+
+Use the [2C.9 record](validation/phase-2c9-ble-hardware-acceptance.md) for the
+ordinary Release build, authorized host discovery, Check and recorded Start
+negative controls, normal Quit during Scan, and independent SQLite reopen.
+The [first-Start decision](validation/phase-2c9-ble-hardware-acceptance.md#first-start-decision)
+defines the remaining physical prerequisite for connected cases. The
+[host receipt](validation/phase-2c9-ble-host-receipt.json) binds the
+observations to the App build and records the applicable limits.
+
 ## Recorded diagnostic checks (1D.7)
 
 Run app tests sequentially with native asset builds, and add the deterministic

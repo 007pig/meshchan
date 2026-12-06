@@ -38,8 +38,10 @@ matched byte for byte before and after resolution.
 The operator selected the previous 2C.4 A and B endpoints for this batch.
 A's product scan found the matching advertisement. The Heltec V4.3 OLED
 board and stock v1.19 BLE variant retain the operator-reported provenance
-from 2C.4. This run collected no device version response, flash log, or
-installed-image digest. Bond state was unobserved. B is the previous
+from 2C.4. In the follow-up, the operator identified the exact public
+installer asset and reported that A's TCP interface was enabled. The
+download matched the standalone v1.19.0 candidate digest below. The
+installed-image digest and bond state remain unobserved. B is the previous
 openHop deployment. No B command session or transmit process was started.
 Historical slots A 1 and B 3, routes, key equality, and radio settings
 still need fresh verification for RF. Historical `origin_tx=all` listed
@@ -190,44 +192,120 @@ in the source path.
 
 The official v1.19 OLED BLE configuration builds BLE and optional Wi-Fi,
 with USB Companion command registration under a separate build flag.
-The pin/display and BLE advertisement leave the flashed image unverified.
 BLE can accept a phone client and the Wi-Fi command interface
 starts if enabled and configured. The shared upstream dispatcher polls
-enabled interfaces for commands and mirrors writes to enabled interfaces.
-The stock BLE disconnect handling clears its local buffers when the loop
-processes the disconnect. That source result leaves firmware processing,
-the alternate interface, and re-entry ordering unverified on A.
-The current USB command, Wi-Fi/TCP, phone, and background-client states
-remain unobserved for this device.
+enabled interfaces for commands and attempts to mirror writes to each
+enabled interface. Current connected TCP and BLE clients on A have not
+been independently inventoried.
 [OLED BLE build flags](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/variants/heltec_v4/platformio.ini#L202-L233) ·
 [Interface registration](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/main.cpp#L212-L271) ·
-[Shared dispatcher](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/MultiSerialInterface.h#L145-L199) ·
-[BLE buffers](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/esp32/SerialBLEInterface.cpp#L194-L231)
+[Shared dispatcher](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/MultiSerialInterface.h#L145-L199)
 
-The candidate for a BLE-only deployment is external control of all other
-command producers across App exit and relaunch, plus an independent
-firmware observation that pending work settled and relevant reply queues
-were empty. An alternative is an independently verified destination that
-excludes retained replies. A read-only observer must operate outside the
-inbox and identify the same board, path and prior work. There is no
-qualified observation point for those predicates on this stock setup.
-The scan, App Quit, macOS consent, and earlier successful command replies
-leave these device-side predicates unverified.
+### Stock v1.19 observation limits
 
-With an authorized observer and known installed configuration, use two
-marked, non-RF controls. In one, leave a command pending before retirement.
-In the other, complete the command and leave its mirrored reply available
-on the relevant alternate path. Distinguish stale replies from new replies
-independently, bracket external exclusivity across normal Quit and
-relaunch, and show that the candidate procedure excludes both controls.
-Any reset candidate needs separate authorization and evidence for clearing
-pending work and relevant queued replies. If either marked reply reaches
-the new destination, that procedure fails on the tested path. Keep the
-first positive ordinary App Start for the subsequent signed build with
-verified evidence wiring. Scope the observation to runtime, target, path
-and purpose, with real observation and expiration times valid through the
-first native write. Retain any source-path hold when only a destination has
-been proven isolated.
+The source audit used the reported OLED BLE installer
+`heltec_v4_companion_radio_ble-v1.19.0-a292187.bin`, pinned source
+`a2921870ce519bc05db29e1a8aa6d717ba19624c`, and the retained 2C.9
+host receipts. The 1,705,264-byte installer download matched the release
+SHA-256. Current TCP enablement is operator-reported. The audit used no
+live Companion commands, resets, configuration changes, inbox reads, or
+RF. The Mac route and neighbor table showed an on-link path to the
+operator-supplied address. That cached metadata leaves the live listener
+and other clients unverified. A TCP handshake to test availability could
+replace a live client. The source findings define the observation limits
+below.
+
+| Candidate observation | Scope and limitation |
+| --- | --- |
+| BLE disconnect or resumed advertising | The disconnect callback sets a connection flag and schedules advertising. The polling loop can service a queued notification or return a queued RX command before it reaches the branch that clears local BLE buffers. The dispatcher can then execute that command. Local BLE buffer clearing leaves the shared handler and alternate interface state outside the observation. |
+| TCP disconnect or new connection | The client replacement path resets the receive header. It leaves the transmit queue intact and services queued output once the active client is connected. With A's TCP enabled, the firmware permits an earlier mirrored response to be delivered to a replacement TCP client. This is a source finding. Whether a retained response existed on A during the host run is unknown. |
+| `GET_STATS CORE`, `hasPendingWork()`, or an empty-looking display | Core stats report the mesh packet manager's outbound count. The internal pending-work predicate adds a deferred contacts save. They omit the BLE RX/TX queues, TCP reply queue and active contact iterator. The iterator can generate later replies without taking a new command. |
+| A successful query, `SYNC_NEXT`, or GATT TX Read | `DEVICE_INFO` and `SELF_INFO` are ordinary shared-path replies. `SYNC_NEXT` consumes the application inbox. TX Read returns the characteristic value, leaving queue state and command disposition unobserved. |
+| Stock USB console | The official board config enables native USB CDC, and the OLED BLE build emits BLE debug logs through `Serial`. They can corroborate disconnect handling and lengths/opcodes for some dequeued RX/TX frames. Successful RX enqueue, handler completion, reply identity and TCP queue depth have no complete record in those logs. BLE pairing debug output may contain the pairing code. Keep the capture private and retain only allowed fields. |
+
+[BLE queue and disconnect ordering](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/esp32/SerialBLEInterface.cpp#L100-L136) ·
+[BLE polling and buffer clear](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/esp32/SerialBLEInterface.cpp#L194-L245) ·
+[TCP client replacement and queue](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/wifi/SerialWifiInterface.cpp#L55-L99) ·
+[Core stats](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp#L1905-L1918) ·
+[Handler, iterator and pending-work predicate](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp#L2567-L2618) ·
+[Board USB configuration](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/boards/heltec_v4.json#L1-L28)
+
+### Minimum bench setup for a stock first-Start procedure
+
+A verified ordinary board reset with enforced command-client exclusion
+is a candidate. The pinned startup code creates empty BLE and TCP
+transport queues and initializes the shared iterator, pending requests,
+and in-memory inbox. Boot loads persistent identity, preferences, contacts,
+and channels separately. This establishes the source initialization
+behavior. Reset qualification still requires direct evidence on A about
+the old command and mirror, the new boot, and the absence of re-entry
+through other clients. An instant of zero connected clients leaves
+exclusivity across App relaunch unproven.
+[Shared state initialization](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp#L887-L898) ·
+[BLE static queue](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/esp32/SerialBLEInterface.h#L54-L68) ·
+[Wi-Fi constructor](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/src/helpers/wifi/SerialWifiInterface.h#L25-L45)
+
+1. Use A's existing USB-C data cable and built-in debug console for the
+   first capture attempt. Match the physical board and boot epoch before
+   attributing any observation. Configure passive logging with no console
+   commands or modem-control resets. If the built-in console loses the
+   boot epoch, use a receive-only, 3.3 V-compatible UART monitor on the
+   board's verified ROM log output, or an equivalent independent boot
+   capture. An ESP32-S3 reset-reason/boot-mode line can establish the reset
+   and boot mode. USB re-enumeration alone leaves the reset kind unknown.
+   [ESP32-S3 console and buffering](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/usb-serial-jtag-console.html) ·
+   [ESP32-S3 boot log](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/advanced-topics/boot-mode-selection.html#boot-log)
+2. Before the measured reset, arrange persistent network isolation for
+   A's Companion TCP listener or authorize a temporary Wi-Fi disable
+   followed by a normal boot applying that setting. Exclude phone and
+   background BLE clients throughout. Keep B idle for the no-RF controls.
+   The observed on-link route makes same-segment clients relevant to
+   any network isolation. Enforce the control at the AP or VLAN boundary
+   that covers those clients.
+   For an isolated BLE qualification, enforce these restrictions before
+   the measured boot and maintain them through App Quit, relaunch and
+   the first native write. Mixed-use qualification requires separate
+   evidence for each direction.
+3. Use a bounded engineering client and an independent observer for two
+   controls. Mark a benign getter with the firmware's reflected CLI
+   prefix so old and new replies are distinguishable. Use a no-key getter
+   such as `get wifi.enabled`. First prove a marked request is pending
+   or executing before retirement. Then separately prove that a completed
+   marked request has a copy queued for the other interface. Stock console
+   lines lack the necessary identity and queue state. Use an independently
+   decoded, target-scoped BLE trace and a passive capture of the exact
+   TCP stream for egress, plus device-side evidence for pending execution
+   and queued but unflushed replies. An approved read-only device trace
+   must expose ingress, handler disposition, and relevant queue state.
+   If a stock-image debugger is the only observer, it needs matching
+   symbols. The public v1.19.0 release lists two matching binaries.
+   An ELF or symbol map for the installed image has not been established.
+   Any halt used to create a control must be labeled as
+   engineering evidence and kept out of the ordinary timing claim.
+   A separate instrumented reference board can help qualify observations
+   but cannot certify A by itself.
+   [Reflected prefix](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp#L1107-L1120) ·
+   [Prefix and getter](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp#L2070-L2078) ·
+   [Wi-Fi enabled getter](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp#L2197-L2208)
+4. Ask the operator to perform a normal hardware reset only after
+   capture, known positive controls, and isolation are in place. The
+   operator must also approve loss of any volatile unread inbox entries
+   from the reset. The proof needs the exact boot boundary, observable
+   settlement or invalidation of the old work and its mirror, and a fresh marked
+   response on the intended path. A stale marker at the replacement
+   destination fails the procedure. A silent trace without an affirmative
+   pending or mirror control leaves the corresponding claim unverified.
+5. Once the procedure passes, provide its captured receipt to the
+   ordinary worker with runtime, target, path, purpose, real observation
+   time, and expiration valid through the first native write. A
+   destination-only isolation proof leaves source-path holds in place.
+   Rebuild and sign, then repeat default denial and the first positive
+   Check on that new build. Both proof paths remain open for A.
+
+The private follow-up archive is `build/phase-2c9-a-stock-audit-20261206`.
+It retains the public asset, pinned supplemental source, and verified
+asset and source hashes alongside the operator-supplied endpoint and
+local route metadata.
 
 ## Capacity and RF reproduction
 

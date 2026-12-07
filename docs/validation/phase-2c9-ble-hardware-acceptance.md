@@ -335,7 +335,7 @@ Apple Silicon OpenOCD and GDB archives matched the published SHA-256
 digests and their offline version commands passed. OpenOCD then observed
 both ESP32-S3 TAP IDs through A's built-in USB/JTAG interface with CPU
 targets and debug network ports excluded. This scan observed the debug
-chain. The installed-image memory and live queues remain unobserved.
+chain.
 [Stock build job](https://github.com/meshcore-dev/MeshCore/actions/runs/47077290689/job/144152205859)
 
 Two offline builds used the pinned firmware source, PlatformIO 6.2.0,
@@ -348,8 +348,27 @@ bytes and load addresses. Its 41 differing loaded data bytes were the
 date/time strings. Both image checksums and appended digests validated.
 GDB resolved the command handler, BLE queues, and TCP transmit queue
 symbols offline. This yields a layout-verified debugging candidate for
-the public release. The board memory comparison and both affirmative
-pre-reset controls are still required.
+the public release.
+
+After the operator excluded other BLE clients and approved a brief CPU
+halt, the debugger read A's 176-byte application descriptor and four
+64-byte executable samples at the shared command handler and BLE/TCP
+queue routines. All five matched the official BIN byte for byte. The
+capture executed a successful resume and shut down. The retrieved bytes
+bind those observations to the expected stock image. Full installed
+partition readback and live queue observation remain open.
+
+OpenOCD reported reset status during the initial poll. Its source reads
+and clears latched reset flags and retrieves the stored cause. This log
+by itself leaves the timing of the flagged reset unverified. Automatic
+approval denied a separate post-resume debug connection because its
+initialization could repeat a stop or reset before the planned point.
+The operator reported that the OLED stayed dark with no visible change.
+That observation leaves both a fresh boot and post-resume execution
+unverified. Both marked controls remain unarmed, and the bench issued no
+operator reset cue.
+[Xtensa reset-status polling](https://github.com/espressif/openocd-esp32/blob/v0.12.0-esp32-20260831/src/target/xtensa/xtensa.c#L2366-L2416) ·
+[Reset-cause read and resume](https://github.com/espressif/openocd-esp32/blob/v0.12.0-esp32-20260831/src/target/espressif/esp_xtensa.c#L233-L278)
 
 The private bench directory is `build/phase-2c9-a-reset-bench-20261207`.
 Use its `runbook.md` for the two separate pre-reset observation gates.

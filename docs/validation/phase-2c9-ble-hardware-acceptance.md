@@ -90,14 +90,37 @@ shasum -a 256 "$app/Contents/MacOS/Meshchan" \
 ```
 
 Use an owned, canonical, absolute data directory for each process. Before
-launch, confirm the absence of another Meshchan instance. The command
-below opens the ordinary product UI through Launch Services and captures
-stdout and stderr.
+launch, confirm the absence of another Meshchan instance and prepare a
+fresh evidence directory.
 
 ```sh
 umask 077
 evidence=$(mktemp -d /private/tmp/meshchan-2c9.XXXXXXXX)
 mkdir "$evidence/data"
+```
+
+For **START-DENIED-01**, seed the saved Responder preset in that empty data
+directory before launching the App. Use the retained `seed-negative.dart`
+from the host evidence archive. Run the copy from the Core workspace member
+with the Dart SDK and PATH above so Dart resolves the workspace packages
+and builds the SQLite native asset. The seed receipt supplies the preset ID
+and records zero prior runs.
+
+```sh
+(
+  set -e
+  seed_dir=$(mktemp -d "$PWD/packages/meshchan_core/.meshchan-2c9-seed.XXXXXXXX")
+  trap 'rm -f "$seed_dir/seed-negative.dart"; rmdir "$seed_dir"' EXIT
+  cp "$PWD/build/phase-2c9-ble-host-20261206/seed-negative.dart" "$seed_dir/"
+  cd packages/meshchan_core
+  "$dart_bin" run "$seed_dir/seed-negative.dart" "$evidence/data" > "$evidence/seed.json"
+)
+```
+
+Launch the ordinary product UI through Launch Services and capture stdout
+and stderr.
+
+```sh
 open -n -W -a "$app" --stdout "$evidence/app.stdout" \
   --stderr "$evidence/app.stderr" --args "--data-dir=$evidence/data" \
   --meshchan-ble-passive-check
@@ -111,9 +134,19 @@ worker. Use separate launches and separate owned state for each group.
    BLE, leave Scan untouched, and use normal Quit. Inspect the `registered`,
    `offlineReady`, and `beforeQuit` receipts for zero central and peripheral
    allocations. Record clock verification and the normal shutdown receipt.
-2. **SCAN-01 and CHECK-DENIED-01.** Start Scan only after authorizing
-   observation of A. Wait for the bounded timeout and select its matching
-   row. Click **Check device** once. Confirm the command-path refusal
+2. **SCAN-01 and CHECK-DENIED-01.** For the BLE-01 first-prompt case,
+   establish and record that macOS has no prior Bluetooth decision for the
+   exact signed bundle before Scan. Use a clean macOS test context or an
+   operator-authorized reset of this App's Bluetooth consent. A fresh
+   `--data-dir` isolates App storage only. Start Scan after authorizing
+   observation of A. Correlate the first request, system prompt, and grant
+   with the App's identity. Preserve the grant in the same macOS context
+   for the relaunch control. If the run starts with an existing grant,
+   record discovery and warm authorization separately from first-prompt
+   coverage.
+
+   Wait for the bounded timeout and select A's matching row.
+   Click **Check device** once. Confirm the command-path refusal
    and absence of an accepted operation in the UI. Correlate any native
    and worker counter deltas to the attempted Check. Scan can already own
    a central manager.
@@ -121,15 +154,18 @@ worker. Use separate launches and separate owned state for each group.
    The former selection clears. Click **Stop scan** while scanning, compare
    the settled list, and correlate the native stop. Start once more, confirm
    the page visibly says scanning, and use normal Quit before the deadline.
-4. **START-DENIED-01.** Launch with a fresh owned directory and a finite
-   Responder preset. The observed preset used send and receive slot 1,
-   zero-hop Direct, distinct nonzero test IDs, request/initialization/task
+4. **START-DENIED-01.** Launch with the seeded owned directory. The saved
+   Responder preset used send and receive slot 1, zero-hop Direct,
+   distinct nonzero test IDs, request/initialization/task
    budgets of 2/4/8 seconds, a two-second listen window, 16 entries, and at
    most one response if admitted. It serves only as a syntactically valid
-   negative control. Use **Refresh preset choices**, select it, and verify
-   a successful Preview. Scan again, clear and reselect A, then choose
-   **Start and record** once. Confirm `commandPathUnverified` and an empty
-   History page. No peer process participates.
+   negative control. On **Diagnostics**, open the operation selector
+   (initially **PING**) and choose **Finite Responder**. Use
+   **Refresh preset choices**, select **2C.9 denial control**, and click
+   **Preview parameters**. After a successful preview, scan again, clear
+   and reselect A, then choose **Start and record** once. Confirm
+   `commandPathUnverified` and an empty History page. No peer process
+   participates.
 5. After Quit, require `meshchan.shutdown.1d3` with resources released,
    worker exited, owner released, and zero pending requests/receive ports.
    Check that the exact PID is gone, then run the read-only SQLite check
@@ -304,8 +340,23 @@ exclusivity across App relaunch unproven.
    ordinary worker with runtime, target, path, purpose, real observation
    time, and expiration valid through the first native write. A
    destination-only isolation proof leaves source-path holds in place.
-   Rebuild and sign, then repeat default denial and the first positive
-   Check on that new build. Both proof paths remain open for A.
+   Rebuild and sign the ordinary App. Repeat default denial with evidence
+   absent, then run the first positive **Check device** in a fresh launch
+   with evidence for that Check.
+6. After normal Quit and confirmed release, launch the same signed App
+   again for the first positive **Start and record**. Use a fresh owned
+   data directory, a separately authorized finite preset and a fresh Scan
+   and selection. Repeat the qualified observation for this launch and
+   supply evidence for the new runtime, target and path through the first
+   native write. Use the recorded diagnostic's own Prepare and Commit
+   scope. Verify Session initialization, terminal task result, confirmed
+   release and final save. Read the resulting run by ID in History, then
+   verify the same saved run and cleanup in an independent SQLite reopen
+   after Quit.
+   The proof paths and first positive recorded Start remain unverified for
+   A under this batch's waiver.
+   [Bridge scopes](../../apps/meshchan_app/lib/ble/ble_bridge_protocol.dart) ·
+   [Recording and reopen evidence](phase-2c7-ble-recorded-diagnostics.md#headless-integration-and-sqlite-reopen)
 
 The private follow-up archive is `build/phase-2c9-a-stock-audit-20261206`.
 It retains the public asset, pinned supplemental source, and verified
@@ -494,16 +545,39 @@ the redacted packet correlation, and the receipt-generation script.
    the signed engineering bundle and manifest. To rebuild, copy the
    archived `build-link.py` and `link.dart` to a new private work
    directory and run the archived builder from the repository root.
-   The builder derives the separate engineering entrypoint from the
-   checked-in stock audit. It leaves the ordinary entrypoint intact.
-2. With current operator authorization, fresh exclusive queue access
-   and a new finite RF budget, run the stock channel audit first,
-   using a one-shot local relay only if reproducing the observed
-   audit topology. Confirm the intended key match privately and then
-   close both audit endpoints. Check current B modem state and radio
-   settings before each RF case. Supply new private trial directories
-   with fresh stimuli, following the retained `prepare.py` and configs.
-3. Use a fresh A engineering App process for each case. Pass
+   The builder replaces the stock audit entrypoint in the staged source
+   with the RF trial while retaining the engineering bundle name and ID.
+   The ordinary App entrypoint is outside that build.
+2. Before RF, use the separate
+   [stock channel audit build and private configuration](../../apps/meshchan_app/tool/ble_capacity/stock-channel-audit.md#prepare-a-private-run)
+   to compare A slot 1 and B slot 3. Use `build.py --channel-audit` in
+   its own build directory. Follow the audit runbook for current operator
+   authorization, independently established prior command and reply
+   settlement, exclusive command interfaces, and an identified B endpoint
+   on a protected TCP path. Verify that the audit receipt confirms equal
+   returned keys and both owners settled. The December 7 one-shot relay
+   and missing first-Start proof are specific to the recorded engineering
+   run.
+3. Before each RF case, confirm current authorization, exclusive interfaces
+   and inboxes, a finite RF budget covering the fixture and physical egress,
+   and B's modem state and radio settings. To generate fresh stimuli, copy
+   the retained `prepare.py` into a new mode `0700` work directory.
+   Create a new `audit/config.json` there as a mode `0600` file using the
+   stock audit configuration as a template. Fill it with the current
+   authorization, target identification, isolation, prior command and reply
+   disposition, and protected peer transport evidence. Set `bHost` and
+   `bPort` to the verified direct B peer endpoint for the RF process.
+   The one-shot relay endpoint belongs to the separate audit run.
+   Run `"$python_bin" "$rf_work/prepare.py"` with `rf_work` set to this
+   directory. The script creates `a-ping` and `b-ping`, each with
+   `config.json` and `trial.json`. It copies the current input fields
+   and substitutes fixed authorization and transport descriptions.
+   Replace those two descriptions in each generated `config.json` with
+   the actual current evidence. Before launch, check that each case has
+   the current isolation and prior-command evidence, that its role is
+   correct, and that both generated files specify the same verified direct
+   B endpoint.
+4. Use a fresh A engineering App process for each case. Pass
    `--config <absolute-case-dir>/config.json` through Launch Services.
    Run the retained `b.dart` using the repository's Dart package
    configuration and the matching `trial.json`. In the first case,
@@ -511,23 +585,53 @@ the redacted packet correlation, and the receipt-generation script.
    initial read. Select the reviewed A advertisement in the engineering
    window and compare both event streams, one-send markers and
    terminal receipts. Use normal Quit and independent process checks.
-4. Correlate openHop archive records against the fresh payloads without
+5. Correlate openHop archive records against the fresh payloads without
    exporting the channel key. The retained archive scripts show the
-   management query and encrypted-payload comparison. For Cancel and
-   connected Quit, start the A-only receiver with a fresh fixture,
-   confirm its first read, leave the B peer process stopped, then compare the
-   task terminal event, owner release and exact-PID exit.
+   management query and encrypted-payload comparison.
+
+### Reproduce A-only Cancel and connected Quit
+
+Use separate mode `0700` `cancel` and `connected-quit` directories and
+fresh A engineering App launches. Follow the retained lifecycle
+`config.json` files for the schema and fill in the current authorization
+and A-side evidence. Keep B's peer process stopped throughout both cases.
+Save both JSON files as mode `0600`. In each `trial.json`, set `aPings: false`,
+two distinct nonzero uint32 IDs in `aId` and `bId`, and fresh 16-byte
+values encoded in Base64 as `nonce` and `content`. The bundle selects
+A as Responder in these directories. The archived `prepare.py` generates
+the RF pair of cases.
+
+Record A's exact App PID and wait for `receiver_initial_read_complete`
+in `A.events.jsonl`. In the first case, click **Cancel** while the receiver
+is active, observe settlement, and use normal Quit. In the second, use
+normal Quit while the receiver is active. Check from a separate process
+that the recorded PID exited in each case.
+
+Expect `audit.status: FAIL` in `engineering-link-receipt.json` and
+`success: false` in the terminal event. Those fields describe the
+harness's RF-role result, which requires a completed task and a confirmed
+send. For either lifecycle case, require the initial read followed by a
+terminal event with `reason: canceled`, `stage: receiving`,
+`sendAttempted: false`, and `cleanup: succeeded`. Require no
+`A.send-owned` marker, `bluetoothOwnerSettled: true` in the engineering
+receipt, and exact-PID exit after Quit. The
+[structured receipt](phase-2c9-ble-engineering-link-receipt.json) uses
+these lifecycle criteria for its PASS verdicts.
 
 ## Capacity and RF reproduction
 
-After admission qualifies, privately verify the B endpoint, radio,
-independent observer, channel-key equality, air settings, both routes,
-sole inbox ownership, ready signal, time window, and physical RF budget.
+For an ordinary Release retest, qualify admission first. Privately verify
+the B endpoint, radio, independent observer, channel-key equality, air
+settings, both routes, sole inbox ownership, ready signal, time window,
+and physical RF budget.
 The initial candidate batch is one A Ping with one B reply and one B Ping
 with one A reply, each with a finite receiver ready first, and zero retries.
 Capacity cases have separate budgets. Count application submissions,
 Companion OK and independent peer observations separately. Record the
-actual egress attribution. No RF case ran in this batch.
+actual egress attribution. The December 6 ordinary Release run exercised
+discovery and default refusal. It ran no RF cases. The
+[December 7 engineering batch](#december-7-engineering-link-and-lifecycle)
+completed both short round trips.
 
 Use fresh case IDs, distinct nonzero test IDs, the initiating runtime's
 fresh 16-byte nonce, and independently matched content. For B-initiated
@@ -551,10 +655,12 @@ frame. The historical 33-byte raw control is a distinct case.
 signing command. It measured complete inbound 33/173 and an inbound
 174-byte frame truncated to 173 at ATT MTU 176. The missing last byte and
 Session format rejection are retained as a failed 2C.4 measurement. The
-174-byte TX Read remains unverified. Today's App provided no GATT length,
-MTU, first-write, or exact content measurement. Any future 164-byte
-application payload support statement requires enforcement across all
-applicable senders. [2C.4 capacity disposition](phase-2c4-ble-gatt-transport.md#acceptance-disposition)
+174-byte TX Read remains unverified. The December 6 ordinary Release run
+produced no GATT length, MTU, first-write, or exact content measurement.
+The December 7 engineering round trips measured 55-byte writes and 59-byte
+received frames. Any future 164-byte application payload support statement
+requires enforcement across all applicable senders.
+[2C.4 capacity disposition](phase-2c4-ble-gatt-transport.md#acceptance-disposition)
 
 ## Software controls and retained evidence
 
@@ -609,8 +715,10 @@ independent A-side observation of command settlement and stale-reply
 exclusion, alongside external control of the enabled command producers.
 The [operator-skipped reset controls](#operator-disposition-for-the-reset-controls)
 leave that prerequisite open.
-Then wire that scoped evidence to the ordinary worker and repeat the
-negative control and affected positive cases on the newly signed bundle.
+Then wire that scoped evidence to the ordinary worker. Repeat default
+denial, positive Check and the separately admitted first recorded Start
+after relaunch on the newly signed bundle.
+[First-Start qualification](#minimum-bench-setup-for-a-stock-first-start-procedure)
 For RF repeats, obtain a fresh B topology and physical egress budget.
 Keep the 174-byte failed measurement in the release acceptance ledger and
 carry the missing physical observations forward.

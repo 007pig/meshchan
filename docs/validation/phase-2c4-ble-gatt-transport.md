@@ -758,8 +758,9 @@ bytes. Since independent peers can send a 165-byte payload, the existing
 setup does not qualify for full channel-frame support. No firmware or radio
 configuration was changed in the retries.
 
-Private receipts and the cross-attempt comparison script are under
-`/Volumes/WD_BLACK_4T_1/BuildArtifacts/meshchan/build/phase-2c4-stock119-inbound-retries-20261204`.
+Find the private receipts and cross-attempt comparison script at
+`build/phase-2c4-stock119-inbound-retries-20261204` through the repository's
+[local build symlink](../development.md#local-build-and-evidence-archive).
 
 #### Negotiated ATT MTU and stock TX readback
 
@@ -811,8 +812,9 @@ notification can overwrite this characteristic before the read, and a
 complete 174-byte value via this route remains unverified. The measured stock
 support boundary for a single notification is 173 bytes.
 
-The private Mac log projection, probe receipts and source are under
-`/Volumes/WD_BLACK_4T_1/BuildArtifacts/meshchan/build/phase-2c4-stock119-att-20261204`.
+Find the private Mac log projection, probe receipts and source at
+`build/phase-2c4-stock119-att-20261204` through the repository's
+[local build symlink](../development.md#local-build-and-evidence-archive).
 
 In the authorized single retry, `89c6387b5c/raw-174`, the same stock target
 completed `DEVICE_QUERY` and `APP_START`. OpenHop's TCP client submitted one
@@ -931,12 +933,14 @@ independent ATT trace are unavailable, and the formal bidirectional 2C.4
 checkpoint remains open. The APP_START-specific qualification tool does not
 consume the separate signing receipts.
 
-The private local archive under
-`/Volumes/WD_BLACK_4T_1/BuildArtifacts/meshchan/build/phase-2c4-stock119-outbound-20261204`
-contains the six host receipts, build identities, signing harness source,
-verifier and verification receipts. All 33 files matched `SHA256SUMS` after
-copy. The staging build used Flutter 3.50.0, Dart 3.14.0, and stable Python
-3.15.2 at `/opt/homebrew/opt/python@3.15/bin/python3.15`.
+The private archive at `build/phase-2c4-stock119-outbound-20261204` is
+available through the repository's
+[local build symlink](../development.md#local-build-and-evidence-archive).
+It contains the six host receipts, build identities, signing harness
+source, verifier and verification receipts. All 33 files matched
+`SHA256SUMS` after copy. The staging build used Flutter 3.50.0,
+Dart 3.14.0, and stable Python 3.15.2 at
+`/opt/homebrew/opt/python@3.15/bin/python3.15`.
 
 ## Phase 2C.5 handoff
 

@@ -98,7 +98,8 @@ The archive parent must exist and belong to the current user. Select fresh
 work and output names when repeating the operation.
 
 ```sh
-MESHCHAN_ARCHIVE="/Volumes/WD_BLACK_4T_1/BuildArtifacts/Meshchan Engineering Archive"
+MESHCHAN_BUILD_ARTIFACTS_ROOT="${MESHCHAN_BUILD_ARTIFACTS_ROOT:-/Volumes/G1/BuildArtifacts}"
+MESHCHAN_ARCHIVE="$MESHCHAN_BUILD_ARTIFACTS_ROOT/Meshchan Engineering Archive"
 MESHCHAN_SELECTION="$HOME/Documents/my_projects/meshchan/build/phase-1e8/rc1-build8-selection.json"
 /opt/homebrew/bin/python3 -B tool/retain_release.py retain \
   --selection "$MESHCHAN_SELECTION" --selection-sha256 "$MESHCHAN_SELECTION_SHA256" \
@@ -149,8 +150,13 @@ A trusted checkout can also run `tool/retain_release.py` directly with the
 same check or restore arguments. This uses the checkout's verification fixes
 for earlier seals while preserving their recorded verifier snapshots.
 
+Set `MESHCHAN_BUILD_ARTIFACTS_ROOT` if the archive is mounted at a different
+location. The default is the
+[maintainer's current archive root](../development.md#local-build-and-evidence-archive).
+
 ```sh
-MESHCHAN_ARCHIVE="/Volumes/WD_BLACK_4T_1/BuildArtifacts/Meshchan Engineering Archive"
+MESHCHAN_BUILD_ARTIFACTS_ROOT="${MESHCHAN_BUILD_ARTIFACTS_ROOT:-/Volumes/G1/BuildArtifacts}"
+MESHCHAN_ARCHIVE="$MESHCHAN_BUILD_ARTIFACTS_ROOT/Meshchan Engineering Archive"
 MESHCHAN_SEAL="$MESHCHAN_ARCHIVE/RC1 Build 8 - 1E.8"
 # Run from the trusted checkout or set this to the independently saved copy.
 MESHCHAN_BOOTSTRAP="$PWD/tool/verify_retention_bootstrap.py"

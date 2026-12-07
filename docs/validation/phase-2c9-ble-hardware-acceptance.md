@@ -1,14 +1,16 @@
 # Phase 2C.9 signed macOS App BLE hardware acceptance
 
-On December 6, 2026, the ordinary Release App on the arm64 host found
-the selected A-side Companion advertisement. The host checks confirmed
-passive startup, explicit discovery and selection, default refusal of
-Device Check and recorded Start, and normal Quit during an active scan.
-SQLite reopened with zero recordings after refusal. A qualified first-Start
-procedure and production evidence source remain open. Pairing, a ready
-BLE Session, both RF directions, full-frame capacity, and Quit with a
-connected diagnostic remain blocked.
+**2C.9 is complete under the operator's December 7 waiver of first positive
+Start verification.** The ordinary Release App found A, refused Device
+Check and recorded Start by default, and quit during a native scan.
+Independent SQLite reopen found zero recordings. A separately signed
+engineering App then reached a ready BLE Session, completed both short RF
+round trips, and released an active connection on Cancel and normal Quit.
+The first positive ordinary Start and its production evidence source
+remain unverified. Pairing, the ordinary connected workflows, and full
+directional capacity retain their individual dispositions below.
 [Host receipt](phase-2c9-ble-host-receipt.json) ·
+[Engineering receipt](phase-2c9-ble-engineering-link-receipt.json) ·
 [Acceptance matrix](#acceptance-matrix) · [2C.10 handoff](#handoff-to-2c10)
 
 ## Source, build, and targets
@@ -42,11 +44,11 @@ from 2C.4. In the follow-up, the operator identified the exact public
 installer asset and reported that A's TCP interface was enabled. The
 download matched the standalone v1.19.0 candidate digest below. The
 installed-image digest and bond state remain unobserved. B is the previous
-openHop deployment. No B command session or transmit process was started.
-Historical slots A 1 and B 3, routes, key equality, and radio settings
-still need fresh verification for RF. Historical `origin_tx=all` listed
-two modem candidates, so a logical submission count alone cannot bound
-physical egress. [2C.4 target history](phase-2c4-ble-gatt-transport.md#stock-v119-host-observations-on-december-4-2026)
+openHop deployment. B did not participate in the December 6 ordinary App
+controls. The December 7 engineering batch freshly verified slots A 1 and
+B 3, equal returned channel keys, radio settings, zero-hop Direct in both
+directions, and the two B transmit radios.
+[2C.4 target history](phase-2c4-ble-gatt-transport.md#stock-v119-host-observations-on-december-4-2026)
 · [openHop acceptance](../openhop-acceptance.md)
 
 Public asset metadata was checked against both release tags. These are
@@ -150,9 +152,11 @@ passive run. The individual counters remain useful.
 
 ## Acceptance matrix
 
-All host rows use the ordinary Release bundle above. Times are UTC.
+The ordinary App rows use the Release bundle above. Times are UTC.
 The [structured receipt](phase-2c9-ble-host-receipt.json) provides the scan
-and process timings, shutdown fields, and evidence references.
+and process timings, shutdown fields, and evidence references. The
+[engineering follow-up](#december-7-engineering-link-and-lifecycle) supplies
+the connected root and RF evidence referenced below.
 
 | Row / case | Disposition | Observation or dependency |
 | --- | --- | --- |
@@ -162,20 +166,20 @@ and process timings, shutdown fields, and evidence references.
 | BLE-02 · SCAN-01 timeout/discovery | PASS for observed discovery and cutoff | One matching row appeared at freeze. The stop occurred about 10.04 seconds after UI Scan, including authorization. The subsequent warm scan stopped after about 10.04 seconds from UI Scan. The native scan requested duplicates, and the UI retained one matching row. Delivery of repeated callbacks for A and saturation at 64 entries were unobserved on the host. The budget and cap are fixed in the [discovery owner](../../apps/meshchan_app/lib/ble/ble_discovery.dart). |
 | BLE-02 · SCAN-STOP-01 and reselection | PASS | New Scan cleared the old selection immediately. Explicit Stop reached `bluetoothd`, the result was empty, and Scan became available again. Fresh process started with no selected device. Its completed scan supported selection, clear, and explicit reselection of A. |
 | BLE-02 / BLE-09 · CHECK-DENIED-01 and START-DENIED-01 | PASS for refusal and empty storage, partial for dispatch observations | Check displayed the command-path refusal at 06:15:04.119. Start used a successful finite Responder preview and displayed `commandPathUnverified` on the view refreshed after the 06:19:18.759 click. The latter run had zero persisted rows in any recording state and one surviving preset after exit. The App supplied manager totals and the system log supplied scan events. Live per-Start factory, Open, and native connect counts remain unverified. The software fixture independently checked zero native calls after Scan and an absent attempt. |
-| BLE-03 · first pairing, bond reuse, denial/cancel/authentication | BLOCKED | No admitted link, GATT pairing stage, or verified initial bond state. The Bluetooth TCC prompt was App privacy consent. |
-| BLE-04 · finite Check and GATT/Session readiness | BLOCKED | Need admitted Open, NUS and characteristic capabilities, TX Notify confirmation, complete DEVICE_INFO and SELF_INFO, and observed release. |
-| BLE-05 · A Ping / B Pong | BLOCKED | Need A admission and fresh B modem, route, matching keys, two-sided readiness and finite transmission budget. No local OK, exact peer receipt, RTT, or real run ID. |
-| BLE-06 · B Ping / A Responder | BLOCKED | Need the same admission and an independent B, with A online in a bounded window first. No independent Pong or real run ID. |
-| BLE-07 · complete outbound 173/174/176 | BLOCKED | Need A admission, actual route and limit, and exact independent content verification including the tail. Historical signing evidence is engineering evidence. Software oversize/pre-write guards remain available. |
-| BLE-07 · short inbound, 173, 174 | BLOCKED | Need an admitted single inbox consumer, fresh independently matched RF, and attempt-correlated native/root/worker/Session observation. The short diagnostic fixture, 130-byte and 131-byte content cases were prepared offline. Historical 174-to-173 truncation remains a separate FAIL in 2C.4. |
-| BLE-08 · active Cancel at connect/subscribe/write/receive and remote disconnect | BLOCKED | No admitted attempt or real native resources to cancel. A scan Stop exercises discovery ownership. |
+| BLE-03 · first pairing, bond reuse, denial/cancel/authentication | NOT RUN | The engineering connection reached GATT on the existing system state. Initial bond state and pairing transitions were unobserved, and the ordinary App TCC prompt was privacy consent. |
+| BLE-04 · finite Check and GATT/Session readiness | ENGINEERING PASS · ordinary Check BLOCKED | CoreBluetooth reached the NUS write-with-response and TX Notify path. Complete DEVICE_INFO and SELF_INFO reached Link, and the root released. Ordinary Device Check still refuses without evidence. |
+| BLE-05 · A Ping / B Pong | ENGINEERING PASS · ordinary recorded run BLOCKED | Exact short Ping and Pong at opposite peers, both local writes and Companion OKs, and application RTT of 2.190 s. No ordinary recorded run ID. |
+| BLE-06 · B Ping / A Responder | ENGINEERING PASS · ordinary recorded run BLOCKED | A's initial inbox read settled before B's Ping. Both peers matched the exact request and reply, and B measured 3.072 s. No ordinary recorded run ID. |
+| BLE-07 · complete outbound 173/174/176 | NOT RUN in this batch | Short zero-hop RF proved 55-byte writes only. A long-frame test needs a separate fixture and authorization, exact independent tail verification, and ordinary admission for the product-path claim. Historical signing and software oversize/pre-write guards remain available. |
+| BLE-07 · short inbound, 173, 174 | ENGINEERING PASS at 59 bytes · full retest NOT RUN | The engineering Session validated the full 59-byte received frames. The 130-byte and 131-byte content cases remain prepared offline. Historical stock 174-to-173 truncation remains a FAIL in 2C.4. Ordinary worker capacity remains unverified. |
+| BLE-08 · active Cancel and remote disconnect | ENGINEERING PASS for receive-stage Cancel · other phases NOT RUN | Cancel after A's initial inbox read stopped the live receiver and released BLE with zero sends. Connect-, subscribe-, and write-stage Cancel, remote disconnect, and ordinary connected Cancel remain unverified. |
 | BLE-09 · no evidence after restart | PASS for observed default refusal | The second process had a fresh runtime and empty selection, scanned and selected A again, and refused recorded Start. The software regression covers stale evidence reuse and scoped first-write expiry. |
 | BLE-09 · A-PENDING-01 and A-MIRROR-01 reset controls | NOT RUN · skipped at operator request | Independent boot capture is unavailable for this batch. The prepared controls remain offline. [Skip disposition](#operator-disposition-for-the-reset-controls) |
-| BLE-09 · first positive Start, same-process follow-on, post-Quit and mixed-interface admission | BLOCKED | Requires the qualified procedure and production worker source below. The skipped reset controls supply no admission evidence. |
+| BLE-09 · first positive Start, same-process follow-on, post-Quit and mixed-interface admission | FIRST POSITIVE START WAIVED FOR STEP COMPLETION · product support unverified | The production path still requires the scoped procedure and evidence source below. The reset controls and the remaining ordinary connected variants were not run. |
 | BLE-10 · controlled deadline, callback, and worker-loss exceptions | Software evidence | Use the [2C.8 lifecycle record](phase-2c8-ble-lifecycle.md). The focused software cases also ran against the current source. |
 | BLE-11 · Scan Quit and closed SQLite | PASS | Normal Quit while native Scan was still active. The OS logged the scan stop at 06:16:48.793. Shutdown reported release, worker exit, no outstanding requests/receive ports, and the exact PID was absent. Independent SQLite open gave `quick_check=ok`, zero runs, zero drafts. A prior incomplete parameter preview left `invalid_input` as the last App request error. |
 | BLE-11 · Prepare / dirty-draft decision during live work | NOT RUN | The refusal settled before an observable Prepare-Quit window. The physical dirty-draft Continue/Save/Discard cases were unobserved. |
-| BLE-11 · connected/active diagnostic Quit | BLOCKED | Requires a qualified connection. No active recording was produced to check for saved run integrity after exit. |
+| BLE-11 · connected/active diagnostic Quit | ENGINEERING PASS in active receive · ordinary recorded Quit BLOCKED | A completed a task-owned inbox read before normal Quit. The task canceled, BLE released, and the exact App PID was absent. The engineering build has no recording to reopen. |
 | BLE-12 · physical History, redacted export, exact-run reopen | BLOCKED | Zero rows independently confirmed the refusal. No real run IDs exist for History read, v1 redaction, export, or post-Quit comparison. Software and historical USB/TCP/offline coverage retain their own receipts. |
 
 ## First-Start decision
@@ -418,6 +422,102 @@ preparation evidence. A future run can reopen the controls when it
 has qualified continuous boot observation and an independent path
 for observing the marked pending command and retained reply.
 
+## December 7 engineering link and lifecycle
+
+The operator approved a maximum of one Ping and one Pong submission per
+endpoint, zero retries, both B modem outputs, and exclusive inbox access.
+The operator waived the first positive ordinary Start for this step
+because independent A boot observation was unavailable. The engineering
+tools used a separate bundle and task-owned directories. A connected
+from the host through the production root GATT and Darwin transport to
+the Heltec V4.3 OLED stock v1.19.0 BLE Companion. A separate Dart process
+connected over the selected direct TCP link to B, whose two modems were
+the independent RF endpoint. The ordinary worker, recording pipeline,
+and database did not participate. [Engineering receipt](phase-2c9-ble-engineering-link-receipt.json)
+
+The first zero-send audit initialized A, read its slot 1 and released the
+BLE owner. Opening direct TCP to B from the audit App failed. A bare
+host TCP handshake reached the same endpoint. A second audit used a
+one-shot loopback relay to the same B endpoint, initialized both
+Companions at protocol version 14, and confirmed equal 16-byte readback
+keys for A slot 1 and B slot 3. Both owners settled. The audits issued no
+inbox reads, configuration writes or application sends. The cause of
+the direct App-side TCP open failure remains unverified. The RF peer
+process used direct TCP independently of the relay.
+
+Both Companions reported 869.618 MHz, 62.5 kHz bandwidth, SF8 and CR8 in
+each RF case. Management readback confirmed matching settings and
+connected `local` and `link` B modems, with `origin_tx=all` and
+`repeat_on_ingress=true`. Both sides used a zero-hop Direct route.
+Each case used fresh test IDs, a fresh nonce and 16 bytes of random
+content. The receiver finished its initial task-owned inbox read before
+the initiator dispatched. Each sender submitted one 55-byte Companion
+command, completed the write and observed Companion OK. Each receiver
+validated a complete 59-byte datagram with the expected slot, request
+ID, endpoint IDs, nonce and content.
+
+| Case | Receiver ready (UTC) | Ping dispatch (UTC) | Exact Pong received (UTC) | Application RTT | Result |
+| --- | --- | --- | --- | --- | --- |
+| A Ping → B Pong | 13:52:20.559404 | 13:53:04.826391 | 13:53:06.925922 | 2.190 s at A | PASS |
+| B Ping → A Pong | 13:53:59.458221 | 13:53:59.559887 | 13:54:02.627921 | 3.072 s at B | PASS |
+
+Both Link sessions cleaned up in each case. The A engineering App used
+normal Quit after each round trip, and both independent B processes
+exited with status 0. Encrypted-payload matching in the openHop archive
+correlated all four datagrams to the fresh cases. For B's Pong and B's
+Ping, the matching transmitted row recorded both `local` and `link`.
+This establishes archive-attributed B egress. Exact physical frame counts
+were unmeasured.
+
+Two later A-only launches used distinct receiver fixtures with no B
+process. In each launch, the task completed its first inbox read before
+either explicit **Cancel** or normal **Quit**. It terminated as
+`canceled` in the receiving stage, with successful cleanup and BLE
+owner settlement. The OS confirmed each exact App PID absent after
+Quit. Both controls made zero application submissions. Connect-stage
+Cancel, remote disconnect and ordinary App connected shutdown still
+lack physical evidence.
+
+### Reproduce the engineering cases
+
+The [structured receipt](phase-2c9-ble-engineering-link-receipt.json)
+binds the signed bundle to its source and transport hashes. Private
+evidence is under `build/phase-2c9-ble-link-20261207` on this Mac.
+The manifest covers 111 regular files and passed an independent
+`shasum -c SHA256SUMS`. Strict signature verification passed for the
+retained engineering bundle. The archive includes the staged entrypoint,
+shared engineering fixture, independent peer source, signed build,
+both audit receipts, radio and endpoint receipts, process results,
+the redacted packet correlation, and the receipt-generation script.
+
+1. Use the source base and Python/Dart versions in the receipt. Verify
+   the signed engineering bundle and manifest. To rebuild, copy the
+   archived `build-link.py` and `link.dart` to a new private work
+   directory and run the archived builder from the repository root.
+   The builder derives the separate engineering entrypoint from the
+   checked-in stock audit. It leaves the ordinary entrypoint intact.
+2. With current operator authorization, fresh exclusive queue access
+   and a new finite RF budget, run the stock channel audit first,
+   using a one-shot local relay only if reproducing the observed
+   audit topology. Confirm the intended key match privately and then
+   close both audit endpoints. Check current B modem state and radio
+   settings before each RF case. Supply new private trial directories
+   with fresh stimuli, following the retained `prepare.py` and configs.
+3. Use a fresh A engineering App process for each case. Pass
+   `--config <absolute-case-dir>/config.json` through Launch Services.
+   Run the retained `b.dart` using the repository's Dart package
+   configuration and the matching `trial.json`. In the first case,
+   B listens first. In the reverse case, B gates its send on A's
+   initial read. Select the reviewed A advertisement in the engineering
+   window and compare both event streams, one-send markers and
+   terminal receipts. Use normal Quit and independent process checks.
+4. Correlate openHop archive records against the fresh payloads without
+   exporting the channel key. The retained archive scripts show the
+   management query and encrypted-payload comparison. For Cancel and
+   connected Quit, start the A-only receiver with a fresh fixture,
+   confirm its first read, leave the B peer process stopped, then compare the
+   task terminal event, owner release and exact-PID exit.
+
 ## Capacity and RF reproduction
 
 After admission qualifies, privately verify the B endpoint, radio,
@@ -494,12 +594,15 @@ projection and omits the private device and network identifiers.
 
 ## Handoff to 2C.10
 
-2C.10 can summarize the recorded disposition for the exact Release App
-and named host: passive startup, explicit discovery and selection, default
-refusal, and normal Quit during Scan. Device Check, pairing, active
-diagnostics, recorded RF History/export, and connected Quit remain outside
-the qualified workflows. The historical capacity evidence is directional
-and remains attached to its own firmware and engineering build.
+2C.10 can proceed under the documented first positive Start waiver. The
+ordinary Release support statement covers passive startup, explicit
+discovery and selection, default refusal, and normal Quit during Scan.
+The exact engineering build and topology support short bidirectional
+RF, ready root GATT/Link and receive-stage Cancel and Quit. Pairing,
+ordinary connected Device Check and diagnostics, recorded RF History and
+export, and ordinary connected Quit remain outside the support claim.
+The historical capacity evidence remains attached to its specific
+firmware and engineering build.
 
 The smallest remaining prerequisite for a connected support claim is an
 independent A-side observation of command settlement and stale-reply
@@ -508,6 +611,6 @@ The [operator-skipped reset controls](#operator-disposition-for-the-reset-contro
 leave that prerequisite open.
 Then wire that scoped evidence to the ordinary worker and repeat the
 negative control and affected positive cases on the newly signed bundle.
-For RF, separately confirm current B topology and physical egress budget.
+For RF repeats, obtain a fresh B topology and physical egress budget.
 Keep the 174-byte failed measurement in the release acceptance ledger and
 carry the missing physical observations forward.

@@ -1,0 +1,183 @@
+{
+  "schema": "meshchan-2c9-ble-engineering-link-receipt-v1",
+  "dateUtc": "2026-12-07",
+  "stepDisposition": "completeUnderOperatorWaiver",
+  "ordinaryFirstPositiveStart": "unverifiedOperatorWaiver",
+  "ordinaryStartQualified": false,
+  "build": {
+    "bundleId": "org.meshchan.ble.channelaudit",
+    "sourceBase": "30748a007850af9a66aa670d4340cdcda4d7ca6f",
+    "sourceManifestSha256": "a24d013a2695a2762b21a21dbac21cbaa9cf0ff1c715d26bdf9b4845306a5e03",
+    "darwinBackendSha256": "a91b30947c9deb7251a4d9e979a6b03576a2d6cd938455ccc10e38a3a0346364",
+    "executableSha256": "3db2aaf0bb0de649b2adc855ae2f1de1fee937f9448c964e3dcfb1ee72c1c781",
+    "dartAppSha256": "96525109998768e5de754e941a8ff464c975a9e9840c0185f387c34e6cdd4e68",
+    "flutter": "Flutter 3.50.0 / Dart 3.14.0 / ab2912035e160d9cad6306df307576da6128ebdb",
+    "architectures": "x86_64 arm64",
+    "signature": "ad hoc, strict/deep/all architectures verified",
+    "python": "/opt/homebrew/opt/python@3.15/bin/python3.15 (3.15.2)"
+  },
+  "target": {
+    "a": "Heltec V4.3 OLED stock v1.19.0 BLE",
+    "b": "openHop with independent local and link TCP modems",
+    "aSlot": 1,
+    "bSlot": 3,
+    "routeDescriptorBothDirections": 0,
+    "pathBytes": 0,
+    "frequencyHz": 869618000,
+    "bandwidthHz": 62500,
+    "spreadingFactor": 8,
+    "codingRate": 8,
+    "bOriginTx": "all",
+    "bRepeatOnIngress": true
+  },
+  "channelAudit": {
+    "directTcpFromAuditApp": "failedOpeningB",
+    "hostTcpHandshakeSucceeded": true,
+    "oneShotLocalRelay": "PASS",
+    "bothProtocolVersions": 14,
+    "returned16ByteKeyEqual": true,
+    "applicationSends": 0,
+    "inboxReads": 0,
+    "bothOwnersSettled": true
+  },
+  "budget": {
+    "aApplicationSubmissions": 2,
+    "bApplicationSubmissions": 2,
+    "retries": 0,
+    "bAuthorizedRadioIds": [
+      "link",
+      "local"
+    ],
+    "physicalFrameCountsMeasured": false
+  },
+  "roundTrips": [
+    {
+      "case": "a-ping",
+      "result": "PASS",
+      "initiator": "A",
+      "responder": "B",
+      "receiverReadyUtc": "2026-12-07T13:52:20.559404Z",
+      "pingDispatchUtc": "2026-12-07T13:53:04.826391Z",
+      "pingReceivedUtc": "2026-12-07T13:53:05.648402Z",
+      "pongDispatchUtc": "2026-12-07T13:53:05.654911Z",
+      "pongReceivedUtc": "2026-12-07T13:53:06.925922Z",
+      "applicationRttMicroseconds": 2189906,
+      "contentBytes": 16,
+      "pingCompanionSendBytes": 55,
+      "pongCompanionSendBytes": 55,
+      "pingCompanionReceiveBytes": 59,
+      "pongCompanionReceiveBytes": 59,
+      "localWriteAndCompanionOkOnBothEnds": true,
+      "exactPingAndPongVerified": true,
+      "bothSessionsCleanedUp": true,
+      "aBluetoothOwnerSettled": true,
+      "bPeerExitCode": 0,
+      "aLaunchServicesWaitExitCode": 0,
+      "rfArchive": [
+        {
+          "sender": "A",
+          "kind": "ping",
+          "matchingArchiveRows": 2,
+          "transmittedRows": []
+        },
+        {
+          "sender": "B",
+          "kind": "pong",
+          "matchingArchiveRows": 3,
+          "transmittedRows": [
+            {
+              "utc": "2026-12-07T13:53:07.544183+00:00",
+              "transmitted": 1,
+              "txRadioIds": [
+                "link",
+                "local"
+              ],
+              "rxRadioIds": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case": "b-ping",
+      "result": "PASS",
+      "initiator": "B",
+      "responder": "A",
+      "receiverReadyUtc": "2026-12-07T13:53:59.458221Z",
+      "pingDispatchUtc": "2026-12-07T13:53:59.559887Z",
+      "pingReceivedUtc": "2026-12-07T13:54:01.199406Z",
+      "pongDispatchUtc": "2026-12-07T13:54:01.200978Z",
+      "pongReceivedUtc": "2026-12-07T13:54:02.627921Z",
+      "applicationRttMicroseconds": 3071919,
+      "contentBytes": 16,
+      "pingCompanionSendBytes": 55,
+      "pongCompanionSendBytes": 55,
+      "pingCompanionReceiveBytes": 59,
+      "pongCompanionReceiveBytes": 59,
+      "localWriteAndCompanionOkOnBothEnds": true,
+      "exactPingAndPongVerified": true,
+      "bothSessionsCleanedUp": true,
+      "aBluetoothOwnerSettled": true,
+      "bPeerExitCode": 0,
+      "aLaunchServicesWaitExitCode": 0,
+      "rfArchive": [
+        {
+          "sender": "A",
+          "kind": "pong",
+          "matchingArchiveRows": 2,
+          "transmittedRows": []
+        },
+        {
+          "sender": "B",
+          "kind": "ping",
+          "matchingArchiveRows": 3,
+          "transmittedRows": [
+            {
+              "utc": "2026-12-07T13:54:01.813248+00:00",
+              "transmitted": 1,
+              "txRadioIds": [
+                "link",
+                "local"
+              ],
+              "rxRadioIds": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "lifecycle": [
+    {
+      "case": "cancel",
+      "action": "Cancel",
+      "result": "PASS",
+      "receiveActiveUtc": "2026-12-07T13:55:08.911783Z",
+      "terminalUtc": "2026-12-07T13:55:22.377727Z",
+      "terminalReason": "canceled",
+      "terminalStage": "receiving",
+      "applicationSends": 0,
+      "cleanupSucceeded": true,
+      "aBluetoothOwnerSettled": true,
+      "observedAppPidAbsentAfterQuit": true
+    },
+    {
+      "case": "connected-quit",
+      "action": "normal Quit",
+      "result": "PASS",
+      "receiveActiveUtc": "2026-12-07T13:55:58.503038Z",
+      "terminalUtc": "2026-12-07T13:56:08.079356Z",
+      "terminalReason": "canceled",
+      "terminalStage": "receiving",
+      "applicationSends": 0,
+      "cleanupSucceeded": true,
+      "aBluetoothOwnerSettled": true,
+      "observedAppPidAbsentAfterQuit": true
+    }
+  ],
+  "evidenceArchive": {
+    "directory": "build/phase-2c9-ble-link-20261207",
+    "manifest": "SHA256SUMS",
+    "fileCount": 111,
+    "manifestSha256": "d830ed7814f7773872a54eb6b363981491ca90a3e0f7cf15bf18becd49924df2"
+  }
+}

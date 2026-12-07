@@ -170,7 +170,8 @@ and process timings, shutdown fields, and evidence references.
 | BLE-07 · short inbound, 173, 174 | BLOCKED | Need an admitted single inbox consumer, fresh independently matched RF, and attempt-correlated native/root/worker/Session observation. The short diagnostic fixture, 130-byte and 131-byte content cases were prepared offline. Historical 174-to-173 truncation remains a separate FAIL in 2C.4. |
 | BLE-08 · active Cancel at connect/subscribe/write/receive and remote disconnect | BLOCKED | No admitted attempt or real native resources to cancel. A scan Stop exercises discovery ownership. |
 | BLE-09 · no evidence after restart | PASS for observed default refusal | The second process had a fresh runtime and empty selection, scanned and selected A again, and refused recorded Start. The software regression covers stale evidence reuse and scoped first-write expiry. |
-| BLE-09 · first positive Start, same-process follow-on, post-Quit and mixed-interface admission | BLOCKED | Requires the qualified procedure and production worker source below. No unresolved physical command or mirrored reply control was executed. |
+| BLE-09 · A-PENDING-01 and A-MIRROR-01 reset controls | NOT RUN · skipped at operator request | Independent boot capture is unavailable for this batch. The prepared controls remain offline. [Skip disposition](#operator-disposition-for-the-reset-controls) |
+| BLE-09 · first positive Start, same-process follow-on, post-Quit and mixed-interface admission | BLOCKED | Requires the qualified procedure and production worker source below. The skipped reset controls supply no admission evidence. |
 | BLE-10 · controlled deadline, callback, and worker-loss exceptions | Software evidence | Use the [2C.8 lifecycle record](phase-2c8-ble-lifecycle.md). The focused software cases also ran against the current source. |
 | BLE-11 · Scan Quit and closed SQLite | PASS | Normal Quit while native Scan was still active. The OS logged the scan stop at 06:16:48.793. Shutdown reported release, worker exit, no outstanding requests/receive ports, and the exact PID was absent. Independent SQLite open gave `quick_check=ok`, zero runs, zero drafts. A prior incomplete parameter preview left `invalid_input` as the last App request error. |
 | BLE-11 · Prepare / dirty-draft decision during live work | NOT RUN | The refusal settled before an observable Prepare-Quit window. The physical dirty-draft Continue/Save/Discard cases were unobserved. |
@@ -405,6 +406,18 @@ controls before issuing their respective reset cues.
 The prepared scripts and dry-run receipts are under
 `build/phase-2c9-a-continuity-20261207`.
 
+### Operator disposition for the reset controls
+
+On December 7, 2026, the operator asked to skip the A-side reset
+qualification for this batch because a separate receive-only observer
+was unavailable in the near term. Record both `A-PENDING-01` and
+`A-MIRROR-01` as `NOT RUN`. The two marked commands remained offline,
+and no planned board reset was invoked. Retain the stock image
+comparison, USB/JTAG observations, and offline capture dry runs as
+preparation evidence. A future run can reopen the controls when it
+has qualified continuous boot observation and an independent path
+for observing the marked pending command and retained reply.
+
 ## Capacity and RF reproduction
 
 After admission qualifies, privately verify the B endpoint, radio,
@@ -491,6 +504,8 @@ and remains attached to its own firmware and engineering build.
 The smallest remaining prerequisite for a connected support claim is an
 independent A-side observation of command settlement and stale-reply
 exclusion, alongside external control of the enabled command producers.
+The [operator-skipped reset controls](#operator-disposition-for-the-reset-controls)
+leave that prerequisite open.
 Then wire that scoped evidence to the ordinary worker and repeat the
 negative control and affected positive cases on the newly signed bundle.
 For RF, separately confirm current B topology and physical egress budget.

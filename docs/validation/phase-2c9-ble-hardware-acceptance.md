@@ -373,6 +373,38 @@ operator reset cue.
 The private bench directory is `build/phase-2c9-a-reset-bench-20261207`.
 Use its `runbook.md` for the two separate pre-reset observation gates.
 
+### Continuous boot observation preflight
+
+The operator confirmed the board's built-in USB-C is the only available
+connection. The host still reported the same Espressif registry entry.
+The native CDC and JTAG interfaces share the USB controller. Espressif
+documents CDC line-state combinations that can reset the chip. This
+preflight left the CDC port closed and its first-open and last-close
+behavior on this Mac unverified. USB registry continuity alone leaves
+the chip boot epoch unknown.
+
+The private continuity bundle includes a bounded boot-log projector and
+a one-initialization JTAG script. The projector passed synthetic split
+boot-line, PIN redaction, input loss, and framing checks. The debugger
+script's dry runs verified one resume after both an ordinary sample and
+a failed read. An unverified post-resume state failed the dry run.
+Its read list is limited to five field ranges confirmed against the
+candidate ELF. The debugger script and boot capture remain unarmed on A.
+
+Use an independent receive-only observation if the native CDC attach
+and continuous coverage cannot be qualified. A 3.3 V-compatible UART
+receiver or logic analyzer can monitor the verified board revision's
+ROM log output and ground with the debugger USB cable left in place.
+Verify that this board actually emits the 115200 baud ROM reset and
+boot-mode output there. Preserve any observation gap. After that path
+is ready, separately establish the marked pending and mirrored-reply
+controls before issuing their respective reset cues.
+[ESP32-S3 USB Serial/JTAG chapter](https://documentation.espressif.com/esp32-s3_technical_reference_manual_en.pdf#page=1248) ·
+[Reset and boot-mode logs](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/advanced-topics/boot-mode-selection.html#boot-log)
+
+The prepared scripts and dry-run receipts are under
+`build/phase-2c9-a-continuity-20261207`.
+
 ## Capacity and RF reproduction
 
 After admission qualifies, privately verify the B endpoint, radio,

@@ -307,6 +307,53 @@ It retains the public asset, pinned supplemental source, and verified
 asset and source hashes alongside the operator-supplied endpoint and
 local route metadata.
 
+### December 7 bench preparation
+
+The host registry associated A's console with the Espressif USB
+Serial/JTAG device. A separate enumerated serial device stayed outside
+the bench. The operator approved temporary Wi-Fi disable and loss of
+volatile unread entries from a deliberate reset, and agreed to exclude
+other BLE clients. The reset remains an operator action after the
+pre-reset control is positively observed.
+
+The private bench contains two sets of distinct marked getter inputs,
+a console projector, and a TCP filter tested against an offline packet
+fixture. The console projector retained synthetic ROM boot and BLE
+queue-related events and omitted pairing text. The TCP filter retained
+both relevant directions and excluded unrelated ports and endpoints.
+These checks qualify the prepared tools on software inputs. The Mac's
+live BPF path still requires capture permission or an independent
+capture point with equivalent coverage. A Linux capture process in an
+isolated container observed both directions of a synthetic loopback
+exchange with the container network disabled. Its coverage of a live
+A-side TCP test connection remains unverified.
+
+The exact v1.19.0 CI artifact, ID `15707004878`, contains two BIN files.
+The standalone BIN matched the documented asset hash. Its build job
+created an ELF during linking and uploaded the BIN outputs. Vendor
+Apple Silicon OpenOCD and GDB archives matched the published SHA-256
+digests and their offline version commands passed. OpenOCD then observed
+both ESP32-S3 TAP IDs through A's built-in USB/JTAG interface with CPU
+targets and debug network ports excluded. This scan observed the debug
+chain. The installed-image memory and live queues remain unobserved.
+[Stock build job](https://github.com/meshcore-dev/MeshCore/actions/runs/47077290689/job/144152205859)
+
+Two offline builds used the pinned firmware source, PlatformIO 6.2.0,
+and the 31 dependency versions recorded in the release build. The first
+build embedded the container home directory in 25 package paths and
+produced a different segment layout. Matching the CI path resolved the
+layout discrepancy. The second build had identical executable segment
+bytes and load addresses. Its 41 differing loaded data bytes were the
+32-byte application descriptor ELF SHA-256 and nine bytes across build
+date/time strings. Both image checksums and appended digests validated.
+GDB resolved the command handler, BLE queues, and TCP transmit queue
+symbols offline. This yields a layout-verified debugging candidate for
+the public release. The board memory comparison and both affirmative
+pre-reset controls are still required.
+
+The private bench directory is `build/phase-2c9-a-reset-bench-20261207`.
+Use its `runbook.md` for the two separate pre-reset observation gates.
+
 ## Capacity and RF reproduction
 
 After admission qualifies, privately verify the B endpoint, radio,

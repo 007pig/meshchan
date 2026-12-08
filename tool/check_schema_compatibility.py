@@ -16,6 +16,7 @@ from candidate_common import ROOT, digest, product_inputs, write_json, versions
 from smoke_cli import Checks, executable, nonempty_history_checks
 
 BASELINE = 'e237be5c2fb9e4fd1cf2f2c26717582f34a5e757'
+LEGACY_HARNESS = 'd70585f3b913967f3d4d98d0930486f88b678183'
 
 
 def database_files(directory):
@@ -46,15 +47,14 @@ def main():
     folder.mkdir(exist_ok=False)
     old = folder / 'dev2-source'
     old.mkdir()
-    archived = subprocess.check_output(['git', 'archive', BASELINE], cwd=ROOT)
-    with tarfile.open(fileobj=io.BytesIO(archived)) as tar:
-        tar.extractall(old, filter='data')
-    # Only the new development harness is overlaid. Old production source and
-    # its version stay exactly at the named baseline; no private SQL seeding.
+    # Keep the producer's development harness compatible with dev.2's
+    # path-based transport factory. Only these two files overlay old source.
     overlays = ['apps/meshctl/tool/datagram_acceptance.dart',
                 'apps/meshctl/test/support/datagram_acceptance_scenarios.dart']
-    for name in overlays:
-        shutil.copy2(ROOT / name, old / name)
+    for commit, paths in ((BASELINE, []), (LEGACY_HARNESS, overlays)):
+        archived = subprocess.check_output(['git', 'archive', commit, *paths], cwd=ROOT)
+        with tarfile.open(fileobj=io.BytesIO(archived)) as tar:
+            tar.extractall(old, filter='data')
     env = {**os.environ, 'PATH': '/usr/bin:/bin:/opt/homebrew/bin:' + os.environ.get('PATH', '')}
     checks = Checks(env=env)
     checks.check('legacy locked resolution', [str(args.dart), 'pub', 'get', '--enforce-lockfile'], old, out='')
@@ -108,7 +108,8 @@ def main():
     write_json(base / 'schema-compatibility.json', {'status': 'PASS',
         'processPath': env['PATH'], 'dartExecutable': str(args.dart),
         'baselineCommit': BASELINE, 'baselineProductionSource': 'git archive; no production overlay',
-        'harnessOverlays': {p: digest(ROOT / p) for p in overlays},
+        'legacyHarnessCommit': LEGACY_HARNESS,
+        'harnessOverlays': {p: digest(old / p) for p in overlays},
         'productCompilationInputHashes': product_inputs(), 'oldDatabaseSha256': old_hash,
         'originalClosedFixture': str(folder / 'original closed fixture'),
         'newDatabaseSha256': digest(legacy / 'meshchan.sqlite'),

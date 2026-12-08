@@ -24,7 +24,10 @@ deployment with an exclusive, known-quiescent start.
 [TCP guide](docs/protocol/tcp-transport.md) ·
 [2A delivery](docs/releases/phase-2a-delivery.md)
 
-Phase 2C.1 defines the macOS App BLE contract and acceptance scope.
+Phase 2C source adds explicit BLE Scan and selection to the macOS App.
+The ordinary App requires verified command-path evidence for BLE Check or
+recorded Start and declines both when that evidence is absent.
+[BLE support by build](docs/releases/phase-2c-delivery.md) ·
 [2C development plan](docs/releases/phase-2c-plan.md)
 
 The [Build 9 user guide](docs/releases/rc1-engineering-guide.md),
@@ -112,7 +115,7 @@ A subsequent [independent POSIX control](docs/hardware-validation.md#step-7-inde
 | `packages/meshcore_link` | Flutter-independent Dart core with typed targets, a shared USB/direct TCP factory, single-use Companion sessions, serialized commands, bounded shared-inbox reception, binary channel codecs, finite diagnostic PING/responder tasks, and serial diagnostics. |
 | `packages/meshchan_core` | Persistent drafts/profiles/settings and parameter resolution; finite diagnostic recording with separate logical/cleanup/persistence results and exclusive startup recovery; bounded history queries, guarded deletion, automatic retention and safe JSON summary export (1C.7). SQLite schema 1 remains unchanged. The public host API is now wired into meshctl (1C.8). See the [offline history API and example](packages/meshchan_core/README.md#diagnostic-history-retention-and-safe-export-1c7). |
 | `apps/meshctl` | Offline draft/profile/settings/history commands, USB `ports`/`port-check`, and explicit USB or TCP for `info`, `watch` and finite `datagram send/listen/ping/respond`, with text/JSON/NDJSON output and awaited cleanup. Separate development-only source/AOT acceptance probe. |
-| `apps/meshchan_app` | Flutter macOS host, source version `0.1.0-rc.1+10`, with offline saves, explicit USB or TCP Check and recorded Ping/Responder, History/export, and coordinated Quit. Normal startup opens offline storage without device access. |
+| `apps/meshchan_app` | Flutter macOS host, source version `0.1.0-rc.1+10`, with offline saves, explicit USB or TCP Check and recorded Ping/Responder, BLE discovery and selection, History/export, and coordinated Quit. Normal startup opens offline storage without device access. |
 
 Local Python scripts and tests use the latest installed stable Python **3.15 or
 newer**. On this Mac, `/opt/homebrew/bin/python3` is the verified 3.15.2 entry;

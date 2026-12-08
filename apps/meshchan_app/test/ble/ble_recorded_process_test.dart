@@ -23,6 +23,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../../tool/ble_bridge_process.dart';
 import '../../tool/ble_recorded_peer.dart';
 import '../../tool/ble_recorded_storage.dart';
+import '../../tool/ble_recorded_storage.dart' as recorded_storage show main;
 import '../../tool/device_scenario.dart' show deviceState, require;
 
 part 'ble_recorded_lifecycle_cases.dart';
@@ -45,6 +46,101 @@ const _projectionSecrets = [
 
 void main() {
   _lifecycleCases();
+  test('first-start-reopen rejects a missing or replaced database', () async {
+    final root = await Directory.systemTemp.createTemp('ble-reopen-');
+    addTearDown(() => root.delete(recursive: true));
+    final seed = await root.createTemp('original-');
+    final ids = await seedRecordedPresets(seed);
+    final directory = await root.createTemp('reopen-');
+    final database = File('${directory.path}/meshchan.sqlite');
+    File('${directory.path}/recorded-receipt.json').writeAsStringSync(
+      jsonEncode({
+        'released': true,
+        'exited': true,
+        'runs': <String, String>{},
+        'presetIds': {
+          for (final entry in ids.entries) entry.key.name: entry.value,
+        },
+      }),
+    );
+    final arguments = ['reopen', directory.path];
+
+    await expectLater(
+      recorded_storage.main(arguments),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Existing recorded fixture database',
+        ),
+      ),
+    );
+    expect(database.existsSync(), isFalse);
+
+    final replacement = await seedRecordedPresets(directory);
+    expect(replacement, isNot(ids));
+    await expectLater(
+      recorded_storage.main(arguments),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Seeded ping preset survived normal Quit',
+        ),
+      ),
+    );
+  });
+
+  test(
+    'first-start-check completes finite Check and quits without recording',
+    () async {
+      final fixture = await _Fixture.open('first-start-check', [
+        RecordedPeerMode.check,
+      ]);
+      await fixture.device.check();
+      await fixture.state(
+        (s) =>
+            s.deviceCheck?.released == true && s.gate == DeviceGateState.free,
+      );
+      final check = fixture.runtime.snapshot.deviceCheck!;
+      expect(check.failure, isNull);
+      expect(check.info?.nodeName, 'PROTOCOL_ONLY_FIXTURE');
+      final native = fixture.backend.attempts.single;
+      expect(native.writeCount, 2);
+      expect(native.registeredRunsAtCreate, 0);
+      await fixture.history.apply();
+      expect(fixture.history.page?.items, isEmpty);
+      fixture.receipts['runs'] = <String, String>{};
+      fixture.receipts['checkReleased'] = check.released;
+      await fixture.finish();
+    },
+  );
+
+  test('first-start-ping records directly in a fresh runtime', () async {
+    final fixture = await _Fixture.open('first-start-ping', [
+      RecordedPeerMode.ping,
+    ]);
+    final attempt = await fixture.start(DiagnosticOperation.ping);
+    final settled = await fixture.settled(attempt);
+    await fixture.readExact(settled, DiagnosticOperation.ping);
+    expect(fixture.runtime.snapshot.deviceCheck, isNull);
+    expect(fixture.peer.attempts.single.receivedPing, 1);
+    expect(fixture.backend.attempts.single.registeredRunsAtCreate, 1);
+
+    final runs = {settled.runId!: 'ping'};
+    await fixture.history.apply();
+    expect(fixture.history.page!.items.single.runId.value, settled.runId);
+    await fixture.export.start(fixture.history.selection!);
+    expect(fixture.export.job?.published, isTrue);
+    final exported = File(fixture.platform.target).readAsStringSync();
+    checkExport(jsonDecode(exported) as Map<String, dynamic>, runs);
+    fixture.checkPrivate(exported, extra: fixture.profileIds.values);
+
+    fixture.receipts['runs'] = runs;
+    fixture.receipts['startedWithoutCheck'] = true;
+    await fixture.finish();
+  });
+
   test(
     'selected BLE runs both directions, reads exact History and exports',
     () async {
@@ -264,6 +360,12 @@ void main() {
   test('ordinary worker rejects selected BLE before any recording or native connection', () async {
     final fixture = await _Fixture.open('default-denied', [], production: true);
     final afterScan = fixture.backend.nativeCalls;
+    await fixture.device.check();
+    expect(
+      fixture.device.checkRequestFailure?.host,
+      CoordinationFault.commandPathUnverified,
+    );
+    expect(fixture.runtime.snapshot.deviceCheck, isNull);
     for (final operation in [
       DiagnosticOperation.ping,
       DiagnosticOperation.respond,
@@ -284,6 +386,7 @@ void main() {
     expect(fixture.backend.attempts, isEmpty);
     expect(fixture.backend.nativeCalls, afterScan);
     fixture.receipts['runs'] = <String, String>{};
+    fixture.receipts['checkRefused'] = true;
     fixture.receipts['defaultRefused'] = true;
     fixture.receipts['nativeConnectionAttempts'] = 0;
     await fixture.finish();
@@ -492,6 +595,10 @@ final class _Fixture {
       }
     });
     fixture.profileIds = await seedRecordedPresets(directory);
+    fixture.receipts['presetIds'] = {
+      for (final entry in fixture.profileIds.entries)
+        entry.key.name: entry.value,
+    };
     await fixture.runtime.start();
     expect(fixture.runtime.snapshot.phase, RuntimePhase.ready);
     fixture.device.selectMode(DeviceConnectionMode.ble);

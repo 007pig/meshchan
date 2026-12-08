@@ -86,11 +86,16 @@ class DeliveryEnvironmentTest(unittest.TestCase):
         argv = ['compatibility', '--expected-version', '0.1.0-rc.1', '--build-directory', str(self.root), '--dart', sys.executable]
         with patch.object(sys, 'argv', argv), \
                 patch.dict(os.environ, {'PATH': '/synthetic/homebrew-compiler:/usr/bin'}), \
-                patch.object(compatibility.subprocess, 'check_output', return_value=archive.getvalue()), \
-                patch.object(compatibility.shutil, 'copy2'), \
+                patch.object(compatibility.subprocess, 'check_output', return_value=archive.getvalue()) as git, \
                 patch.object(compatibility, 'Checks', side_effect=ReachedChecks) as checks:
             with self.assertRaises(ReachedChecks):
                 compatibility.main()
+        self.assertEqual([call.args[0] for call in git.call_args_list], [
+            ['git', 'archive', compatibility.BASELINE],
+            ['git', 'archive', compatibility.LEGACY_HARNESS,
+             'apps/meshctl/tool/datagram_acceptance.dart',
+             'apps/meshctl/test/support/datagram_acceptance_scenarios.dart'],
+        ])
         prepared = checks.call_args.kwargs['env']
         self.assertEqual(prepared['PATH'].split(':')[:3], ['/usr/bin', '/bin', '/opt/homebrew/bin'])
         self.assertIn('/synthetic/homebrew-compiler', prepared['PATH'])
@@ -167,7 +172,7 @@ class DeliveryEnvironmentTest(unittest.TestCase):
         argv = ['compatibility', '--expected-version', '0.1.0-rc.1', '--build-directory', str(self.root), '--dart', relative]
         with patch.object(sys, 'argv', argv), \
                 patch.object(compatibility.subprocess, 'check_output', return_value=archive.getvalue()), \
-                patch.object(compatibility.shutil, 'copy2'), patch.object(compatibility, 'Checks', ProbeChecks):
+                patch.object(compatibility, 'Checks', ProbeChecks):
             with self.assertRaises(ReachedProbes):
                 compatibility.main()
         self.assertEqual([path for path, _ in calls], [Path(sys.executable).resolve()] * 2)

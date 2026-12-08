@@ -161,10 +161,12 @@ Use this value for `MESHCHAN_SELECTION_SHA256` in the
 
 ## Sealed local object
 
-The `RC1 Build 8 - 1E.8` seal now lives under
-`/Volumes/WD_BLACK_4T_1/BuildArtifacts/Meshchan Engineering Archive`. It finished sealing
-at 15:39:02 UTC on November 21, 2026, after archive-only verification
-and rechecking the original input identities and bytes. The tar inventory
+On the maintainer's Mac, the seal is at
+`Meshchan Engineering Archive/RC1 Build 8 - 1E.8` under the
+[current archive root](../development.md#local-build-and-evidence-archive).
+It finished sealing at 15:39:02 UTC on November 21, 2026, on the original
+archive volume, after archive-only verification and rechecking the original
+input identities and bytes. The tar inventory
 has 8,170 members across 1,130 mapped roots. The verifier has 73 separately
 inventoried entries. The sealed directory has mode `0500` and its tar,
 manifest, and receipt have mode `0400`. The original checksum stays in
@@ -201,9 +203,8 @@ respectively. The restore used CPython 3.15.2, invoked via
 `/opt/homebrew/bin/python3`. It reported its resolved executable as
 `/opt/homebrew/opt/python@3.15/bin/python3.15`.
 
-The following command uses the historical restore arguments with the current
-archive location.
-For a new run, follow the
+The following command records the restore arguments and the original archive
+location from November 21, 2026. For a new run on the relocated archive, use the
 [authenticated bootstrap procedure](../releases/phase-1e8-ci-retention.md#check-and-restore-from-the-sealed-object)
 and choose fresh output names.
 
@@ -238,9 +239,16 @@ the original external pins. The corresponding materials accompany the
 App and CLI inside the image. The pinned independent DMG and signing
 receipts and their upstream evidence are available from the private seal.
 
+Run the checksum check against the
+[current archive root](../development.md#local-build-and-evidence-archive).
+
 ```sh
-cd "/Volumes/WD_BLACK_4T_1/BuildArtifacts/Meshchan Engineering Archive/RC1 Build 8 - engineering assets"
-shasum -a 256 -c SHA256SUMS
+MESHCHAN_BUILD_ARTIFACTS_ROOT="${MESHCHAN_BUILD_ARTIFACTS_ROOT:-/Volumes/G1/BuildArtifacts}"
+MESHCHAN_ARCHIVE="$MESHCHAN_BUILD_ARTIFACTS_ROOT/Meshchan Engineering Archive"
+(
+  cd "$MESHCHAN_ARCHIVE/RC1 Build 8 - engineering assets" &&
+    shasum -a 256 -c SHA256SUMS
+)
 ```
 
 The transfer record `handoff-assets.json` in the restore evidence

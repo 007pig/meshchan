@@ -1,0 +1,291 @@
+{
+  "source": {
+    "commit": "3639c4429d26a4bbec9477d364f4bb86df4f2087",
+    "tree": "1aee4896e7fdce1755177f3d33c519bb5c0c5e0c",
+    "pr77Head": "2ccdf253bf5fe986e24bd9b6551238f2b420e78c",
+    "cleanAtBuild": true,
+    "gitTreeInventorySha256": "66108c0a485dede45bb25eb0f60cd4613358afb757f3d994afa73a58498b86a4",
+    "lockfileSha256": "95be15849240b38cd2ebcd7611e432e8ba8c3c8d5a92968b3532848439d2b286"
+  },
+  "build": {
+    "mode": "Release",
+    "entryPoint": "apps/meshchan_app/lib/main.dart",
+    "bundlePathFromRepo": "apps/meshchan_app/build/macos/Build/Products/Release/Meshchan.app",
+    "bundleId": "org.meshchan.meshchan",
+    "productVersion": "0.1.0-rc.1",
+    "shortBundleVersion": "0.1.0",
+    "buildNumber": 10,
+    "signature": "adHoc",
+    "teamIdentifier": null,
+    "signedEntitlements": {},
+    "nativeExecutableSha256": "6eb4214df3bbb8b92424662bd85f97e9b7725d532773ec712fc5432d21e82399",
+    "dartAotSha256": "1db0fae390f1454e2cf6697909bee4f50286197d48378dbe663e13b426069a9b"
+  },
+  "a": {
+    "operatorSelectedHistoricalTarget": true,
+    "matchingAdvertisementObserved": true,
+    "priorOperatorReportedBoard": "Heltec V4.3 OLED",
+    "priorOperatorReportedFirmware": "stock Companion v1.19 OLED BLE",
+    "currentInstalledImageSha256": null,
+    "currentDeviceReportedVersion": null,
+    "currentBondState": null
+  },
+  "b": {
+    "operatorSelectedHistoricalTarget": true,
+    "role": "openHop",
+    "commandProcessStarted": false
+  },
+  "bluetoothTcc": {
+    "service": "kTCCServiceBluetoothAlways",
+    "requestingPid": 59784,
+    "requestingBundleId": "org.meshchan.meshchan",
+    "requestUtc": "2026-12-06T06:14:44.131606Z",
+    "promptUtc": "2026-12-06T06:14:44.147473Z",
+    "allowedUtc": "2026-12-06T06:14:46.684451Z",
+    "promptInteractionObservedDirectly": false,
+    "consentReusedBySecondProcess": true
+  },
+  "scans": [
+    {
+      "case": "SCAN-01",
+      "pid": 59784,
+      "scanClickedUtc": "2026-12-06T06:14:44.082Z",
+      "nativeScanStartedUtc": "2026-12-06T06:14:46.707493Z",
+      "nativeScanStoppedUtc": "2026-12-06T06:14:54.121482Z",
+      "endCause": "timeout",
+      "matchingRowsObservedAtFreeze": 1
+    },
+    {
+      "case": "SCAN-STOP-01",
+      "pid": 59784,
+      "scanClickedUtc": "2026-12-06T06:16:40.787Z",
+      "nativeScanStartedUtc": "2026-12-06T06:16:40.825007Z",
+      "nativeScanStoppedUtc": "2026-12-06T06:16:41.339072Z",
+      "endCause": "userStop",
+      "matchingRowsObservedAtFreeze": 0
+    },
+    {
+      "case": "SCAN-QUIT-01",
+      "pid": 59784,
+      "scanClickedUtc": "2026-12-06T06:16:48.324Z",
+      "nativeScanStartedUtc": "2026-12-06T06:16:48.341540Z",
+      "nativeScanStoppedUtc": "2026-12-06T06:16:48.793196Z",
+      "endCause": "normalQuit",
+      "matchingRowsObservedAtFreeze": null
+    },
+    {
+      "case": "SCAN-RELAUNCH-01",
+      "pid": 63167,
+      "scanClickedUtc": "2026-12-06T06:18:28.969Z",
+      "nativeScanStartedUtc": "2026-12-06T06:18:29.037034Z",
+      "nativeScanStoppedUtc": "2026-12-06T06:18:39.012507Z",
+      "endCause": "timeout",
+      "matchingRowsObservedAtFreeze": 1
+    }
+  ],
+  "admission": {
+    "physicalQuiescenceOrIsolationQualified": false,
+    "productionEvidenceProviderWired": false,
+    "negativeControls": [
+      {
+        "case": "CHECK-DENIED-01",
+        "pid": 59784,
+        "clickedUtc": "2026-12-06T06:15:04.048Z",
+        "observedUtc": "2026-12-06T06:15:04.119163Z",
+        "fault": "commandPathUnverified"
+      },
+      {
+        "case": "START-DENIED-01",
+        "pid": 63167,
+        "clickedUtc": "2026-12-06T06:19:18.759Z",
+        "validResponderPreview": true,
+        "fault": "commandPathUnverified",
+        "historyRows": 0,
+        "persistedRunRowsBefore": 0,
+        "persistedRunRowsAfter": 0
+      }
+    ],
+    "livePerStartFactoryCalls": null,
+    "livePerStartOpenCalls": null,
+    "livePerStartNativeConnectCalls": null
+  },
+  "processClosure": [
+    {
+      "case": "PASSIVE-01",
+      "pid": null,
+      "launchUtc": "2026-12-06T06:13:32Z",
+      "launchServicesWaitReturnedUtc": "2026-12-06T06:13:56Z",
+      "exactPidAbsentObservedUtc": null,
+      "snapshots": [
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "registered",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0
+        },
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "offlineReady",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0,
+          "clockDomainVerified": true
+        },
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "beforeQuit",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0
+        }
+      ],
+      "shutdown": {
+        "runtime": "meshchan.shutdown.1d3",
+        "quitPhase": "ready",
+        "resourcesReleased": true,
+        "workerExited": true,
+        "workerWasSpawned": true,
+        "owner": "released",
+        "error": null,
+        "maintenanceFailureCount": 0,
+        "pendingRequests": 0,
+        "receivePorts": 0
+      },
+      "independentSqlite": {
+        "quick_check": "ok",
+        "stored_runs": 0,
+        "stored_drafts": 0
+      },
+      "appStdoutSha256": "f109e492cd6d61173ea553dd7de31c2ddfa27c8cdbcc1c6602ae8bd0c11af4fb"
+    },
+    {
+      "case": "SCAN-QUIT-01",
+      "pid": 59784,
+      "launchUtc": "2026-12-06T06:14:10Z",
+      "launchServicesWaitReturnedUtc": "2026-12-06T06:16:48Z",
+      "exactPidAbsentObservedUtc": "2026-12-06T06:17:03Z",
+      "snapshots": [
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "registered",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0
+        },
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "offlineReady",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0,
+          "clockDomainVerified": true
+        },
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "beforeQuit",
+          "passed": false,
+          "state": "poweredOn",
+          "authorization": "allowedAlways",
+          "centralAllocations": 3,
+          "peripheralAllocations": 0
+        }
+      ],
+      "shutdown": {
+        "runtime": "meshchan.shutdown.1d3",
+        "quitPhase": "ready",
+        "resourcesReleased": true,
+        "workerExited": true,
+        "workerWasSpawned": true,
+        "owner": "released",
+        "error": "invalid_input",
+        "maintenanceFailureCount": 0,
+        "pendingRequests": 0,
+        "receivePorts": 0
+      },
+      "independentSqlite": {
+        "quick_check": "ok",
+        "stored_runs": 0,
+        "stored_drafts": 0
+      },
+      "appStdoutSha256": "8c5ba11f4253ad163c324997d9f2b8a031770da36636e22136dda0959709e3a1"
+    },
+    {
+      "case": "START-DENIED-01",
+      "pid": 63167,
+      "launchUtc": "2026-12-06T06:17:31Z",
+      "launchServicesWaitReturnedUtc": "2026-12-06T06:19:30Z",
+      "exactPidAbsentObservedUtc": "2026-12-06T06:19:45Z",
+      "snapshots": [
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "registered",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0
+        },
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "offlineReady",
+          "passed": true,
+          "state": "uninitialized",
+          "authorization": "unknown",
+          "centralAllocations": 0,
+          "peripheralAllocations": 0,
+          "clockDomainVerified": true
+        },
+        {
+          "verification": "meshchan.ble.passive.2c2",
+          "stage": "beforeQuit",
+          "passed": false,
+          "state": "poweredOn",
+          "authorization": "allowedAlways",
+          "centralAllocations": 1,
+          "peripheralAllocations": 0
+        }
+      ],
+      "shutdown": {
+        "runtime": "meshchan.shutdown.1d3",
+        "quitPhase": "ready",
+        "resourcesReleased": true,
+        "workerExited": true,
+        "workerWasSpawned": true,
+        "owner": "released",
+        "error": null,
+        "maintenanceFailureCount": 0,
+        "pendingRequests": 0,
+        "receivePorts": 0
+      },
+      "independentSqlite": {
+        "quick_check": "ok",
+        "stored_runs": 0,
+        "stored_drafts": 0,
+        "stored_profiles": 1
+      },
+      "appStdoutSha256": "3d1e0c8b9318dbbb7408e748410362091bd627db19133195e120ad8d8fc99885"
+    }
+  ],
+  "physicalMeasurements": {
+    "aToBRfRun": null,
+    "bToARfRun": null,
+    "outboundCapacity": null,
+    "inboundCapacity": null,
+    "connectedQuit": null
+  },
+  "hardwareFree": {
+    "focusedTestsPassed": 228,
+    "recordedProcessGatePassed": true
+  }
+}

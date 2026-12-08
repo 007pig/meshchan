@@ -89,7 +89,7 @@ contracts. Use each historical checkout and its recorded inputs. See the
 
 ### Local build and evidence archive
 
-On the maintainer's Mac, `/Volumes/WD_BLACK_4T_1/BuildArtifacts` is the
+On the maintainer's Mac, `/Volumes/G1/BuildArtifacts` is the
 external-volume root for local Meshchan build outputs, release retention,
 and historical validation evidence. Check that the volume is mounted before
 looking up a saved run. Quote the path `Meshchan Engineering Archive` in

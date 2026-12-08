@@ -14,7 +14,9 @@ installation, normal macOS approvals, Quit, and backup. [Engineering guide](http
 [Download Build 10](https://github.com/007pig/meshchan/releases/tag/v0.1.0-rc.1)
 
 Current source keeps `0.1.0-rc.1+10` and adds direct TCP to Device Check and
-recorded Ping/Responder. [Phase 2B source delivery](../../docs/releases/phase-2b-delivery.md)
+recorded Ping/Responder, along with explicit BLE discovery and selection.
+[Phase 2B source delivery](../../docs/releases/phase-2b-delivery.md) ·
+[BLE support by build](../../docs/releases/phase-2c-delivery.md)
 
 The [release handoff](../../docs/releases/phase-1e11-release-materials.md#build-10-replacement-candidate)
 identifies the frozen candidate and the scope of its VM acceptance.
@@ -468,9 +470,10 @@ or choose **Stop scan**, and select a Companion from the results. The selection
 belongs to this App session and scan. Device Check and Diagnostics use the
 selected Companion. Both require current command-path evidence before opening
 a connection. The ordinary App currently declines those requests with
-`commandPathUnverified`. A successful Check or local release does not establish
-that a remote command or reply is gone. See the
-[BLE transport contract](../../docs/protocol/ble-transport.md#root-and-worker-bridge).
+`commandPathUnverified`. Any subsequent BLE attempt still requires current
+evidence about prior commands and replies.
+[User steps and tested build scope](../../docs/releases/phase-2c-delivery.md#what-you-can-do-with-your-build) ·
+[BLE transport contract](../../docs/protocol/ble-transport.md#root-and-worker-bridge)
 
 Use a controlled endpoint with exclusive access and known server quiescence
 before each attempt. A TCP Check can finish locally while the server still
@@ -486,8 +489,8 @@ freezes the selected USB, TCP, or BLE target together with the options.
 Edits and selection changes affect only the next check.
 These values are neither profile fields nor settings and require no final Save.
 
-Each Check constructs a fresh `MeshCoreSession` and opens the worker-owned
-transport once after subscribing to session events. The session requests
+Each admitted Check constructs a fresh `MeshCoreSession` and opens the
+worker-owned transport once after subscribing to session events. The session requests
 DEVICE_QUERY (app target 3) and APP_START (`Meshchan`). TCP sends this pair
 once. The App's USB transport adds a completion query after each command.
 On macOS, the shared USB transport
@@ -542,10 +545,10 @@ a fresh USB path, a valid TCP target, or a BLE Companion on Device. In
 presence-sensitive overrides, and PING content when applicable. No successful
 device check is required. Preview resolves saved parameters without accessing hardware. Click
 **Start and record** to capture the parameter request and the current typed
-target. Device Check options apply only to Check. The worker resolves again,
-freezes the effective parameters, and calls public `CoreStorage.record()`.
-Core commits registration and checks cancellation before invoking the worker's
-factory for that target.
+target. Device Check options apply only to Check. For an admitted Start, the
+worker resolves again, freezes the effective parameters, and calls public
+`CoreStorage.record()`. Core commits registration and checks cancellation
+before invoking the worker's factory for that target.
 The current source records `0.1.0-rc.1+10`, using the source identity checked
 against manifests and raw native build inputs, including direct Dart processes.
 Historical runs retain their original app/build version.
@@ -563,8 +566,9 @@ parameters, History, and safe export.
 BLE diagnostics display the connection kind and captured attempt ID. Discovery
 names stay on Device. Without qualified command-path evidence, BLE Start
 returns `commandPathUnverified` before record registration or connection.
-History and one-page redacted export remain available offline. See the
-[2C.7 validation record](../../docs/validation/phase-2c7-ble-recorded-diagnostics.md).
+History and one-page redacted export remain available offline.
+[BLE support by build](../../docs/releases/phase-2c-delivery.md) ·
+[2C.7 validation record](../../docs/validation/phase-2c7-ble-recorded-diagnostics.md)
 
 Finite receive operations can consume the Companion's shared inbox, including
 entries outside the diagnostic's filter. Establish sole inbox access for the

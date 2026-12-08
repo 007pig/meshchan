@@ -1678,6 +1678,19 @@ The [host receipt](validation/phase-2c9-ble-host-receipt.json) and
 [engineering receipt](validation/phase-2c9-ble-engineering-link-receipt.json)
 bind each result to the corresponding signed build and record its limits.
 
+## BLE integration and source handoff (2C.10)
+
+Use the [2C.10 integration record](validation/phase-2c10-integration-regression.md)
+to rerun the locked workspace suites, the Darwin native gate, the owned
+process checks, and the signed VM scenarios on the integrated checkout.
+Its BLE-01 through BLE-12 ledger links each software, archive, and physical
+result to its build and records the remaining acceptance conditions.
+Use the [first-Start software sequence](validation/phase-2c10-integration-regression.md#first-start-software-sequence-under-the-hardware-skip)
+for separate processes that exercise default refusal, finite Check, and
+first recorded Ping with independent SQLite reopen after each stage.
+See the [2C delivery statement](releases/phase-2c-delivery.md) for user-facing
+support, build identities, and handoff to 2D–2F.
+
 ## Recorded diagnostic checks (1D.7)
 
 Run app tests sequentially with native asset builds, and add the deterministic

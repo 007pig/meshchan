@@ -10,6 +10,12 @@ import subprocess
 import sys
 import tempfile
 
+PRIVATE_FIXTURE_MARKERS = (
+    'DISCOVERY_ONLY_FIXTURE',
+    'PROTOCOL_ONLY_FIXTURE',
+    '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
+)
+
 
 def run(command, *, cwd, log, env=None):
     with log.open('w', encoding='utf-8') as output:
@@ -28,7 +34,11 @@ def run(command, *, cwd, log, env=None):
                 raise
     if result:
         raise RuntimeError(f'Command failed ({result}). See {log}')
-    return log.read_text(encoding='utf-8')
+    output = log.read_text(encoding='utf-8')
+    folded_output = output.lower()
+    if any(marker.lower() in folded_output for marker in PRIVATE_FIXTURE_MARKERS):
+        raise RuntimeError(f'Private fixture data in diagnostic process output. See {log}')
+    return output
 
 
 def closed_fixture(evidence, mode):
@@ -47,11 +57,59 @@ def closed_fixture(evidence, mode):
     raise RuntimeError(f'The {mode} fixture process is still present. See {evidence}')
 
 
+def reopen_runs(dart, evidence, mode, fixture, receipt, *, app):
+    if not isinstance(receipt.get('presetIds'), dict):
+        raise RuntimeError(f'Missing seeded preset IDs for {mode}. See {evidence}')
+    output = run(
+        [dart, 'run', 'tool/ble_recorded_storage.dart', 'reopen', str(fixture)],
+        cwd=app, log=evidence / f'{mode}-reopen.log',
+    )
+    result = json.loads(output.strip().splitlines()[-1])
+    if result != {'passed': True, 'runs': receipt['runs'], 'storageClosed': True}:
+        raise RuntimeError(f'Independent reopen returned unexpected facts. See {evidence}')
+    return result['runs']
+
+
+def first_start_sequence(flutter, dart, app, evidence, env):
+    steps = (
+        ('default-denied', 'ordinary worker rejects selected BLE', 'checkRefused', []),
+        ('first-start-check', 'first-start-check', 'checkReleased', []),
+        ('first-start-ping', 'first-start-ping', 'startedWithoutCheck', ['ping']),
+    )
+    reopened = {}
+    pids = set()
+    for mode, name, fact, expected in steps:
+        run([*flutter, '--plain-name', name], cwd=app, env=env,
+            log=evidence / f'{mode}.log')
+        fixture, receipt = closed_fixture(evidence, mode)
+        pid = receipt['fixturePid']
+        if (pid in pids or receipt.get(fact) is not True
+                or receipt.get('pending') != 0 or receipt.get('ports') != 0):
+            raise RuntimeError(f'Missing independent {mode} completion facts. See {evidence}')
+        pids.add(pid)
+        runs = reopen_runs(dart, evidence, mode, fixture, receipt, app=app)
+        if sorted(runs.values()) != expected:
+            raise RuntimeError(f'Unexpected reopened {mode} recordings. See {evidence}')
+        reopened[mode] = runs
+    print(json.dumps({
+        'passed': True,
+        'evidence': str(evidence),
+        'python': sys.executable,
+        'reopened': reopened,
+        'separateProcesses': len(pids),
+        'hardware': False,
+    }))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--flutter', required=True)
     parser.add_argument('--dart', required=True)
     parser.add_argument('--evidence-root', type=Path)
+    parser.add_argument(
+        '--first-start-sequence', action='store_true',
+        help='Run default refusal, fixture Check and fixture recorded Ping in separate processes.',
+    )
     args = parser.parse_args()
     evidence = (
         args.evidence_root or Path(tempfile.mkdtemp(prefix='meshchan-ble-recorded-'))
@@ -64,16 +122,15 @@ def main():
     flutter = [args.flutter, 'test', '--no-pub', '--concurrency=1',
                '--reporter', 'expanded', 'test/ble/ble_recorded_process_test.dart']
     env = {**os.environ, 'MESHCHAN_BLE_RECORDED_EVIDENCE': str(evidence)}
-    fixture_output = run(
-        [*flutter, '--name', r'^(?!.*-worker-loss)'],
+    if args.first_start_sequence:
+        first_start_sequence(flutter, args.dart, app, evidence, env)
+        return
+    run(
+        [*flutter, '--name', r'^(?!.*(?:-worker-loss|first-start-))'],
         cwd=app,
         log=evidence / 'round-trips-and-controls.log',
         env=env,
     )
-    for marker in ('DISCOVERY_ONLY_FIXTURE', 'PROTOCOL_ONLY_FIXTURE', '79EAA38B-0CD2-4F81-A478-DF9789FD378D'):
-        if marker.lower() in fixture_output.lower():
-            raise RuntimeError(f'Private fixture data in diagnostic process output. See {evidence}')
-
     reopened = {}
     for mode in ('round-trips', 'default-denied'):
         fixture, receipt = closed_fixture(evidence, mode)
@@ -84,14 +141,7 @@ def main():
                     or runs.get(receipt.get('boundedNextRun')) != 'ping'
                     or receipt.get('boundedNextRun') == receipt.get('boundedExportRun')):
                 raise RuntimeError(f'Missing bounded export evidence. See {evidence}')
-        output = run(
-            [args.dart, 'run', 'tool/ble_recorded_storage.dart', 'reopen', str(fixture)],
-            cwd=app, log=evidence / f'{mode}-reopen.log',
-        )
-        result = json.loads(output.strip().splitlines()[-1])
-        if result != {'passed': True, 'runs': receipt['runs'], 'storageClosed': True}:
-            raise RuntimeError(f'Independent reopen returned unexpected facts. See {evidence}')
-        reopened[mode] = result['runs']
+        reopened[mode] = reopen_runs(args.dart, evidence, mode, fixture, receipt, app=app)
     if sorted(reopened['round-trips'].values()) != ['ping', 'ping', 'ping', 'respond'] or reopened['default-denied']:
         raise RuntimeError(f'Unexpected recordings in the reopened fixtures. See {evidence}')
 

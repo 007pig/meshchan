@@ -10,6 +10,10 @@ import 'device_scenario.dart' show require;
 
 const lifecycleDraftTitle = 'BLE lifecycle fixture';
 const lifecycleDraftBody = 'Committed draft survives the owned process';
+const _recordedOperations = [
+  DiagnosticOperation.ping,
+  DiagnosticOperation.respond,
+];
 
 Future<Map<DiagnosticOperation, String>> seedRecordedPresets(
   Directory directory,
@@ -17,10 +21,7 @@ Future<Map<DiagnosticOperation, String>> seedRecordedPresets(
   final storage = await CoreStorage.open(dataDirectory: directory);
   try {
     return {
-      for (final operation in [
-        DiagnosticOperation.ping,
-        DiagnosticOperation.respond,
-      ])
+      for (final operation in _recordedOperations)
         operation: (await storage.profiles.save(recordedPreset(operation)))
             .id
             .value,
@@ -54,9 +55,34 @@ Future<void> main(List<String> args) async {
         receipt['exited'] == true && receipt['released'] == true,
         'Previous normal Quit',
       );
+      require(
+        FileSystemEntity.typeSync(
+              '${directory.path}/meshchan.sqlite',
+              followLinks: false,
+            ) ==
+            FileSystemEntityType.file,
+        'Existing recorded fixture database',
+      );
       final expected = receipt['runs'] as Map<String, dynamic>;
+      final presetIds = receipt['presetIds'] as Map<String, dynamic>?;
       final storage = await CoreStorage.open(dataDirectory: directory);
       try {
+        if (expected.isEmpty || presetIds != null) {
+          final profiles = (await storage.profiles.list()).items;
+          for (final operation in _recordedOperations) {
+            final name = recordedPreset(operation).name;
+            require(
+              profiles.any(
+                (profile) =>
+                    profile.operation == operation &&
+                    profile.name == name &&
+                    (presetIds == null ||
+                        profile.id.value == presetIds[operation.name]),
+              ),
+              'Seeded ${operation.name} preset survived normal Quit',
+            );
+          }
+        }
         final page = await storage.history.query(size: PageSize(20));
         require(
           page.items.length == expected.length && page.nextCursor == null,

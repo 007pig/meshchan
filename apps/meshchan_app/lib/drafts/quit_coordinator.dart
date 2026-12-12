@@ -49,6 +49,13 @@ final class DraftQuitCoordinator {
         preview.composing) {
       return false;
     }
+    final connection = device.connectionEditor;
+    if (connection.editing ||
+        connection.pending ||
+        connection.confirming ||
+        connection.deciding) {
+      return connection.leave(show);
+    }
     return auxiliaryActive ? profiles.leave(show) : editor.leave(show);
   }
 
@@ -84,7 +91,10 @@ final class DraftQuitCoordinator {
       return _verifyExit(result);
     }
     final quitPhase = runtime.snapshot.phase;
-    if (history.confirming ||
+    final connection = device.connectionEditor;
+    if (connection.confirming ||
+        connection.deciding ||
+        history.confirming ||
         profiles.deciding ||
         profiles.deleting ||
         profiles.confirming ||
@@ -108,9 +118,16 @@ final class DraftQuitCoordinator {
     output.cancel();
     editor.setQuitting(true);
     profiles.setQuitting(true);
+    connection.quitting = true;
     DraftDecision? decision;
     var allowed = false;
     try {
+      // Connection writes use ordinary admission. Resolve this editor before
+      // the draft decision pauses it, keeping the shared Quit attempt active.
+      if (connection.editing || connection.pending) {
+        final show = prompt;
+        if (show == null || !await connection.leave(show)) return false;
+      }
       // Early startup has no document/context to wait for and owns no edits.
       final state = runtime.snapshot;
       if (state.phase == RuntimePhase.ready ||
@@ -159,6 +176,7 @@ final class DraftQuitCoordinator {
       }
       editor.setQuitting(_closing);
       profiles.setQuitting(_closing);
+      connection.quitting = _closing;
       if (!_closing) output.paused = false;
       history.setBlocked(_closing);
       if (!_closing &&

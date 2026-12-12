@@ -9,9 +9,13 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
     this.beforeCommit,
     this.afterGate,
     this.beforeMutation,
+    this.beforeCreate,
   });
   final CoreStorage inner;
-  final Future<void> Function()? beforeCommit, afterGate, beforeMutation;
+  final Future<void> Function()? beforeCommit,
+      afterGate,
+      beforeMutation,
+      beforeCreate;
 
   @override
   ConnectionRepository get connections => this;
@@ -54,7 +58,7 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
 
   @override
   Future<SavedConnection> save(ConnectionContent content, {LocalId? id}) async {
-    if (id != null) await beforeMutation?.call();
+    await (id == null ? beforeCreate : beforeMutation)?.call();
     return inner.connections.save(content, id: id);
   }
 

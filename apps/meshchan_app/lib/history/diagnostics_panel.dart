@@ -38,7 +38,7 @@ class DiagnosticsPanel extends StatelessWidget {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Wrap(
             children: [
               TextButton(
                 onPressed: () => show(false),

@@ -36,6 +36,12 @@ final class ConnectionSession {
   int get usbRefreshGeneration => _usbRefreshGeneration;
   String? _usbPath;
   int? _scan;
+  BleCandidateId? _bleRow;
+
+  /// Only discovery for the current candidate can offer confirmation.
+  bool get currentScan =>
+      _scan != null && _scan == _runtime.bleSnapshot?.scanNumber;
+  BleCandidateId? get selectedBleRow => target is BleTarget ? _bleRow : null;
   final _writes = <LocalId>{};
   // Restore only identifies its row in the reply. Track mutations for the
   // current load so an unrelated write cannot suppress that reply.
@@ -109,6 +115,11 @@ final class ConnectionSession {
         return;
       }
       _install(result);
+      // A normal empty launch has no displaced choice to reactivate. Do
+      // this under the load token so late restores cannot reset newer input.
+      if (request is RestoreConnection && result.record == null) {
+        _phase = ConnectionPhase.manual;
+      }
     } catch (error) {
       if (token == _load) {
         _failure = RuntimeFault.from(error);
@@ -217,18 +228,20 @@ final class ConnectionSession {
   Future<void> confirmBle(BleCandidateId row) async {
     _require(
       candidate?.content is BleConnectionContent &&
-          _scan != null &&
-          _scan == _runtime.bleSnapshot?.scanNumber &&
+          currentScan &&
           _runtime.deviceMutationOpen &&
           _runtime.bleSnapshot?.phase == BleDiscoveryPhase.frozen &&
           !_writes.contains(candidate?.id),
     );
     final selected = _runtime.selectBle(row);
     _require(selected != null);
-    await _confirm(selected!);
+    await _confirm(selected!, bleRow: row);
   }
 
-  Future<void> _confirm(ConnectionTarget selected) async {
+  Future<void> _confirm(
+    ConnectionTarget selected, {
+    BleCandidateId? bleRow,
+  }) async {
     final row = candidate;
     _require(
       row != null &&
@@ -239,6 +252,7 @@ final class ConnectionSession {
     _phase = ConnectionPhase.confirming;
     _failure = null;
     _selection = selected;
+    _bleRow = bleRow;
     final choice = _source = (
       generation: _runtime.generation,
       id: row!.id,
@@ -290,6 +304,7 @@ final class ConnectionSession {
     final selected = _selection;
     _source = null;
     _selection = null;
+    _bleRow = null;
     if (selected is BleTarget) {
       _runtime._bleBroker?.retireSelection(selected);
     }

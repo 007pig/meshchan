@@ -11,6 +11,7 @@ import '../profiles/choice.dart';
 import '../profiles/editor.dart';
 import '../profiles/parameter_form.dart';
 import '../profiles/preview.dart';
+import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 import 'model.dart';
 import 'outcomes.dart';
@@ -48,6 +49,8 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
       final m = widget.model;
       final a = m.attempt;
       final current = m.matchingAttempt;
+      final session = m.device.connections;
+      final target = m.device.selectedTarget;
       final tcp = m.device.mode == DeviceConnectionMode.tcp;
       final usb = m.device.mode == DeviceConnectionMode.usb;
       String bytesLabel() {
@@ -67,23 +70,46 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             const Text(
               'PING sends diagnostic data and waits for a response. Responder receives within a finite window and may send PONG. Both save safe diagnostic summaries.',
             ),
-            if (tcp)
+            if (session?.phase == ConnectionPhase.unknown)
+              const Text(
+                'Connection status unknown. After release, reopen Meshchan and review saved connections.',
+              )
+            else if (session?.phase == ConnectionPhase.loading)
+              const Text('Loading saved connection…')
+            else if (session?.candidate != null && target == null)
+              Text(switch (session!.phase) {
+                ConnectionPhase.confirming => 'Confirming selection on Device…',
+                ConnectionPhase.changing =>
+                  'Updating saved connection on Device…',
+                ConnectionPhase.invalidated =>
+                  'Selection expired. Choose a device again on Device.',
+                _ => 'Pending confirmation. Confirm the saved connection on Device.',
+              })
+            else if (session?.phase == ConnectionPhase.invalidated)
+              const Text('No target selected. Choose a connection on Device.')
+            else if (tcp)
               Text(
-                m.device.selectedTarget == null
+                target == null
                     ? 'Selected connection: TCP (enter a valid target on Device)'
                     : 'Selected connection: TCP',
               )
             else if (usb)
               SelectableLabel(
-                'Selected session port: ${m.device.selected ?? 'None'}',
+                'Selected session port: ${target is UsbSerialTarget ? target.portPath : 'None'}',
               )
             else
               Text(
-                m.device.selectedTarget == null
+                target == null
                     ? 'Scan for and select a BLE Companion on Device.'
                     : 'Selected connection: BLE',
               ),
-            if (usb && m.device.stale)
+            if (target != null && session != null)
+              Text(
+                m.device.selectedSource == null
+                    ? 'Manual input'
+                    : 'Saved connection · Selected for this session',
+              ),
+            if (usb && m.device.stale && session?.candidate == null)
               const Text(
                 'Port metadata is stale. Refresh on Device before starting.',
               ),

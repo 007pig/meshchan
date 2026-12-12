@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/services.dart'
+    show TextEditingValue, TextRange, TextSelection;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/diagnostics/model.dart';
@@ -201,6 +203,17 @@ class _Fixture {
     expect(session.phase, ConnectionPhase.pending);
   }
 
+  Future<void> configurePing() async {
+    final parameters = await runtime.resolveParameters(diagnosticRequest());
+    final profile = await runtime.saveProfile(
+      ProfileContent(name: 'Preset', parameters: parameters.parameters),
+      session: 1,
+    );
+    await diagnostics.select(profile.id.value);
+    diagnostics.mode = ContentMode.hex;
+    diagnostics.content.text = '0080ff';
+  }
+
   Future<void> blocked() async {
     expect(device.canCheck, isFalse);
     expect(diagnostics.canStart, isFalse);
@@ -238,6 +251,89 @@ class _Fixture {
 }
 
 void main() {
+  test('TCP edits respect saved candidates and composing text', () async {
+    final f = _Fixture();
+    await f.start();
+    f.device.selectMode(DeviceConnectionMode.usb);
+    f.device.selectMode(DeviceConnectionMode.tcp);
+    await f.session.read(f.b);
+    f.device.host.text = 'manual.example';
+    f.device.port.text = '1234';
+    f.device.selectMode(DeviceConnectionMode.tcp);
+    expect(f.session.phase, ConnectionPhase.pending);
+    await f.session.confirmTcp();
+    final source = f.session.source!;
+    f.device.port.text = '2345';
+    expect(f.device.selectedSource, source);
+    await f.session.delete(f.b);
+    f.device.host.value = const TextEditingValue(
+      text: 'next.example',
+      composing: TextRange(start: 0, end: 4),
+    );
+    expect(f.session.phase, ConnectionPhase.invalidated);
+    expect(f.device.selectedTarget, isNull);
+    f.device.host.clearComposing();
+    expect(f.session.phase, ConnectionPhase.manual);
+    expect(
+      f.device.selectedTarget,
+      TcpTarget(host: 'next.example', port: 2345),
+    );
+    await f.verify(null);
+  });
+
+  for (final action in ['host', 'port', 'reselect']) {
+    test('Manual TCP after deleting a saved connection: $action', () async {
+      final f = _Fixture();
+      await f.start();
+      f.device.selectMode(DeviceConnectionMode.usb);
+      f.device.selectMode(DeviceConnectionMode.tcp);
+      f.device.host.text = 'manual.example';
+      f.device.port.text = '1234';
+      await f.session.read(f.b);
+      await f.session.confirmTcp();
+      expect(f.device.selectedSource?.id, f.b);
+      await f.session.delete(f.b);
+      expect(f.device.mode, DeviceConnectionMode.tcp);
+      f.device.request.text = '6';
+      f.device.host.selection = const TextSelection.collapsed(offset: 1);
+      expect(f.session.phase, ConnectionPhase.invalidated);
+      await f.blocked();
+
+      switch (action) {
+        case 'host':
+          f.device.host.text = 'new.example';
+        case 'port':
+          f.device.port.text = '4567';
+        case 'reselect':
+          f.device.selectMode(DeviceConnectionMode.tcp);
+      }
+      expect(f.session.phase, ConnectionPhase.manual);
+      expect(f.device.selectedSource, isNull);
+      expect(
+        f.device.selectedTarget,
+        TcpTarget(
+          host: f.device.host.text,
+          port: int.parse(f.device.port.text),
+        ),
+      );
+      expect(f.device.canCheck, isTrue);
+      expect(f.diagnostics.canStart, isTrue);
+      await f.device.check();
+      expect(f.device.checkRequestFailure, isNull);
+      await deviceState(
+        f.runtime,
+        (s) => s.deviceCheck?.settled == true && s.gate == DeviceGateState.free,
+      );
+      expect(f.diagnostics.canStart, isTrue);
+      await f.configurePing();
+      await f.diagnostics.startDiagnostic();
+      expect(f.diagnostics.actionFailure, isNull);
+      expect(f.diagnostics.frozenTarget, f.device.selectedTarget);
+      await deviceState(f.runtime, (s) => s.operation?.done == true);
+      await f.verify(null, counts: [0, 2, 1, 1, 1, 1], runs: 1);
+    });
+  }
+
   for (final result in [_Action.emptyPorts, _Action.failPorts, null]) {
     test(
       'Superseded manual USB Refresh cannot revive a port after ${result?.name ?? 'manual reentry'}',
@@ -429,15 +525,8 @@ void main() {
     () async {
       final f = _Fixture();
       await f.start();
-      final parameters = await f.runtime.resolveParameters(diagnosticRequest());
-      final profile = await f.runtime.saveProfile(
-        ProfileContent(name: 'Preset', parameters: parameters.parameters),
-        session: 1,
-      );
+      await f.configurePing();
       await f.session.confirmTcp();
-      await f.diagnostics.select(profile.id.value);
-      f.diagnostics.mode = ContentMode.hex;
-      f.diagnostics.content.text = '0080ff';
       f.control.send(_Action.holdOpen);
       await f.diagnostics.startDiagnostic();
       expect(f.diagnostics.actionFailure, isNull);

@@ -236,10 +236,29 @@ final class DeviceModel extends ChangeNotifier {
   String? get inputError => options == null
       ? 'Use decimal integers: request and initialization 1–86400 seconds; startup 0–86399999 ms and less than initialization × 1000.'
       : null;
-  void _changed() => _notify();
+  bool get _canResumeManualTcp =>
+      mode == DeviceConnectionMode.tcp &&
+      connections?.phase == ConnectionPhase.invalidated &&
+      connections?.candidate == null;
+
+  // Controller notifications also include cursor moves and IME updates.
+  // Only a committed endpoint edit can reactivate the manual form.
+  var _lastEndpoint = ('', '');
+  void _changed() {
+    if (!composing) {
+      final endpoint = (host.text, port.text);
+      if (endpoint != _lastEndpoint) {
+        _lastEndpoint = endpoint;
+        if (_canResumeManualTcp) connections?.useManual();
+      }
+    }
+    _notify();
+  }
+
   bool allowAction() => !composing;
   void selectMode(DeviceConnectionMode value) {
-    if (!canAccess || !allowAction() || value == mode) return;
+    if (!canAccess || !allowAction()) return;
+    if (value == mode && !_canResumeManualTcp) return;
     if (value == DeviceConnectionMode.ble && !supportsBleDiscovery) {
       return;
     }

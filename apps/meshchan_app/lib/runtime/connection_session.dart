@@ -85,6 +85,12 @@ final class ConnectionSession {
     // A manual BLE token belongs to the root, not to the saved choice
     // dropped by _reset. Displace it even when a device lease is active.
     if (_runtime.bleTarget case final manual?) {
+      // Manual starts have no saved source to withdraw. Retire a matching
+      // Prepare before a delayed reply can trigger Commit. Once Commit is
+      // dispatched, the broker must preserve the attempt's mapping.
+      if (_runtime._preparingStart?.start.target == manual) {
+        _runtime._retirePreparingStart(CoordinationFault.staleRequest);
+      }
       _runtime._bleBroker?.retireSelection(manual);
     }
     final token = _load;

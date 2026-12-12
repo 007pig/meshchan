@@ -20,7 +20,7 @@ import '../../tool/device_scenario.dart' show deviceState;
 const _name = 'SAVED_BLE_NAME_ONLY';
 const _hint = 'LOCAL_HINT_ONLY';
 
-enum _Hold { workerCommit, rootCommitAndOpen, rootOpen }
+enum _Hold { prepareReply, workerCommit, rootCommitAndOpen, rootOpen }
 
 void main() {
   test(
@@ -91,7 +91,135 @@ void main() {
     },
   );
 
-  for (final hold in _Hold.values) {
+  for (final record in [false, true]) {
+    for (final restore in [false, true]) {
+      for (final hold in [_Hold.prepareReply, _Hold.rootCommitAndOpen]) {
+        test(
+          'Manual BLE replacement at ${hold.name}, recording=$record, restore=$restore',
+          () async {
+            final directory = await _directory();
+            final profiles = await seedRecordedPresets(directory);
+            final profile = LocalId(profiles[DiagnosticOperation.ping]!);
+            final beforeCommit = hold == _Hold.prepareReply;
+            final backend = recordedBackend(
+              directory,
+              BleRecordedPeer([
+                record && !beforeCommit
+                    ? RecordedPeerMode.ping
+                    : RecordedPeerMode.check,
+              ]),
+            );
+            final events = ReceivePort();
+            final messages = StreamIterator(events);
+            final runtime = RuntimeController(
+              resolveDirectory: () async => directory.path,
+              bleDiscovery: BleDiscoveryOwner(backend),
+              entry: _relay(events.sendPort, hold),
+            );
+            SendPort? control;
+            late final LocalId id;
+            late final BleTarget target;
+            try {
+              await runtime.start();
+              expect(await messages.moveNext(), isTrue);
+              control = messages.current as SendPort;
+              final connections = runtime.connections;
+              id = (await connections.save(
+                TcpConnectionContent(
+                  name: _name,
+                  host: 'saved.invalid',
+                  port: 1234,
+                ),
+              )).id;
+              await connections.read(id);
+              await connections.confirmTcp();
+              await connections.useManual();
+              await _scan(runtime);
+              final row = runtime.bleSnapshot!.candidates.single.id;
+              target = runtime.selectBle(row)!;
+              final count = backend.nativeCalls;
+              final accepted = record
+                  ? runtime
+                        .startRecordedDiagnostic(
+                          target,
+                          PingParameterRequest(
+                            profileId: profile,
+                            content: fixturePingBytes,
+                          ),
+                        )
+                        .accepted
+                  : runtime
+                        .startDeviceCheck(target, const DeviceCheckOptions())
+                        .accepted;
+              final outcome = accepted.then<RuntimeFault?>(
+                (_) => null,
+                onError: (Object error) => RuntimeFault.from(error),
+              );
+              expect(await messages.moveNext(), isTrue);
+              final cutoff = messages.current as Duration;
+              if (!beforeCommit) expect(await outcome, isNull);
+              expect(runtime.snapshot.gate, DeviceGateState.occupied);
+              if (restore) {
+                await connections.restore();
+              } else {
+                await connections.read(id);
+              }
+              expect(connections.candidate?.id, id);
+              expect(connections.target, isNull);
+              expect(runtime.resolveBleSelection(target), isNull);
+              final gateAtReplacement = runtime.snapshot.gate;
+              control.send(_Release.resume);
+              if (beforeCommit) {
+                expect((await outcome)?.host, CoordinationFault.staleRequest);
+                expect(gateAtReplacement, DeviceGateState.free);
+                // The delayed Prepared reply precedes this round trip.
+                await runtime.request(const GetStatus());
+                expect(runtime.bleClock.now(), lessThan(cutoff));
+                expect(backend.nativeCalls, count);
+                expect(backend.attempts, isEmpty);
+                expect(runtime.snapshot.operation, isNull);
+                expect(runtime.snapshot.deviceCheck, isNull);
+                expect(_runs(directory), isEmpty);
+                await connections.useManual();
+                final fresh = runtime.selectBle(row)!;
+                expect(fresh, isNot(target));
+                await runtime
+                    .startDeviceCheck(fresh, const DeviceCheckOptions())
+                    .accepted;
+              } else {
+                expect(gateAtReplacement, DeviceGateState.occupied);
+              }
+              await deviceState(runtime, (s) => s.gate == DeviceGateState.free);
+              expect(backend.attempts.single.retired, isTrue);
+              if (record && !beforeCommit) {
+                expect(runtime.snapshot.operation!.resourcesReleased, isTrue);
+                expect(backend.attempts.single.registeredRunsAtCreate, 1);
+              } else {
+                expect(runtime.snapshot.deviceCheck!.failure, isNull);
+                expect(runtime.snapshot.deviceCheck!.released, isTrue);
+              }
+            } finally {
+              control?.send(_Release.resume);
+              expect((await runtime.shutdown()).canExit, isTrue);
+              await messages.cancel();
+              events.close();
+              await backend.dispose();
+            }
+            await _verify(directory, id, [
+              id.value,
+              target.selectionId,
+            ], profile: record && !beforeCommit ? profile : null);
+          },
+        );
+      }
+    }
+  }
+
+  for (final hold in [
+    _Hold.workerCommit,
+    _Hold.rootCommitAndOpen,
+    _Hold.rootOpen,
+  ]) {
     for (final record in [false, true]) {
       for (final delete in [false, true]) {
         test(
@@ -246,7 +374,7 @@ Future<Directory> _directory() async {
   return directory;
 }
 
-Future<void> _select(RuntimeController runtime) async {
+Future<void> _scan(RuntimeController runtime) async {
   final previous = runtime.bleSnapshot!.scanNumber;
   final next = runtime.bleChanges!.firstWhere(
     (s) => s.scanNumber != previous && s.candidates.isNotEmpty,
@@ -255,6 +383,10 @@ Future<void> _select(RuntimeController runtime) async {
   await next;
   runtime.stopBleScan();
   await deviceState(runtime, (s) => s.gate == DeviceGateState.free);
+}
+
+Future<void> _select(RuntimeController runtime) async {
+  await _scan(runtime);
   await runtime.connections.confirmBle(
     runtime.bleSnapshot!.candidates.single.id,
   );
@@ -317,6 +449,7 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
       final root = bootstrap.bleBridge!;
       final resume = Completer<void>();
       RequestEnvelope? held;
+      RequestReply? prepared;
       BleBridgeCommit? pending;
       ordered
           .asyncMap((message) async {
@@ -363,7 +496,17 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
             control: root.control,
           ),
         ),
-        send: bootstrap.events.send,
+        send: (event) {
+          if (hold == _Hold.prepareReply &&
+              !resume.isCompleted &&
+              event is RequestReply &&
+              event.value is BleStartPrepared) {
+            prepared = event;
+            observer.send((event.value as BleStartPrepared).cutoff);
+          } else {
+            bootstrap.events.send(event);
+          }
+        },
         bleEvidence: const _Evidence(),
         finish: () {
           ordered.close();
@@ -373,6 +516,8 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
       commands.listen((message) {
         if (message == _Release.resume) {
           if (!resume.isCompleted) resume.complete();
+          if (prepared != null) bootstrap.events.send(prepared);
+          prepared = null;
           if (held != null) dispatcher.receive(held);
           held = null;
         } else if (hold == _Hold.workerCommit &&

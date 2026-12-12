@@ -53,10 +53,14 @@ final class DraftQuitCoordinator {
     if (connection.needsDepartureDecision ||
         connection.confirming ||
         connection.deciding) {
-      return connection.leave(show);
+      return _leaveConnection(show);
     }
     return auxiliaryActive ? profiles.leave(show) : editor.leave(show);
   }
+
+  // Manual Device fields remain editable while a connection write settles.
+  Future<bool> _leaveConnection(LeavePrompt show) async =>
+      await device.connectionEditor.leave(show) && !device.composing;
 
   void disposeEditors() {
     editor.dispose();
@@ -125,7 +129,7 @@ final class DraftQuitCoordinator {
       // the draft decision pauses it, keeping the shared Quit attempt active.
       if (connection.needsDepartureDecision) {
         final show = prompt;
-        if (show == null || !await connection.leave(show)) return false;
+        if (show == null || !await _leaveConnection(show)) return false;
       }
       // Early startup has no document/context to wait for and owns no edits.
       final state = runtime.snapshot;
@@ -156,6 +160,7 @@ final class DraftQuitCoordinator {
           return false;
         }
       }
+      if (device.composing) return false;
       _closing = true;
       _quitPhase = quitPhase;
       output.stop();

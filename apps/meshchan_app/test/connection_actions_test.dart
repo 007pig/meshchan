@@ -354,6 +354,55 @@ void main() {
     },
   );
 
+  for (final quit in [false, true]) {
+    testWidgets(
+      'Device composition during a save defers ${quit ? "Quit" : "navigation"}',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start();
+        f.send(ConnectionAction.holdChange);
+        await f.mutate(delete: false);
+        await f.receive('waiting');
+        bool? allowed;
+        if (quit) {
+          f.ui.quit.requestQuit().then((result) => allowed = result);
+        } else {
+          await f.ui.click(find.text('Diagnostics').first);
+        }
+        expect(f.editor.deciding, isTrue);
+        final request = f.ui.quit.device.request;
+        final field = find.byWidgetPredicate(
+          (widget) => widget is EditableText && widget.controller == request,
+        );
+        await tester.ensureVisible(field);
+        await tester.showKeyboard(field);
+        const marked = TextEditingValue(
+          text: 'wu',
+          selection: TextSelection.collapsed(offset: 2),
+          composing: TextRange(start: 0, end: 2),
+        );
+        tester.testTextInput.updateEditingValue(marked);
+        await tester.pump();
+        expect(f.ui.quit.device.composing, isTrue);
+        f.send(ConnectionAction.proceed);
+        await f.ui.until(() => quit ? allowed != null : !f.editor.deciding);
+        await tester.pumpAndSettle();
+        if (quit) expect(allowed, isFalse);
+        expect(field, findsOneWidget);
+        expect(request.value, marked);
+        expect(f.editor.editing, isFalse);
+        tester.testTextInput.enterText('5');
+        await tester.pump();
+        if (!quit) {
+          await f.ui.click(find.text('Diagnostics').first);
+          await tester.pumpAndSettle();
+          expect(find.text('Start and record'), findsOneWidget);
+        }
+        await f.finish(f.a);
+      },
+    );
+  }
+
   for (final fromQuit in [false, true]) {
     testWidgets('Quit waits for the connection save, from dialog=$fromQuit', (
       tester,

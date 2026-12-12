@@ -13,6 +13,7 @@ import '../../../packages/meshchan_core/test/history/support.dart'
 import '../tool/device_fixture.dart';
 import '../tool/diagnostic_fixture.dart';
 import 'recording_adapter_test.dart' show ControlledRecording, finishedResult;
+import 'support/connection_barrier.dart';
 
 final class ControlledStorage implements CoreStorage {
   ControlledStorage(this.inner, [this.operation]);
@@ -83,7 +84,10 @@ final class _AdmissionDispatcher {
       WorkerBootstrap(1, path, _port.sendPort),
       send: (event) {
         if (event is SnapshotEvent) _snapshots.add(event.snapshot);
-        if (event is RequestReply) _reply = event;
+        if (event is RequestReply) {
+          _reply = event;
+          _pending.remove(event.id)?.complete(event);
+        }
         if (event is ReleaseReport) _release.complete(event);
       },
       finish: () {},
@@ -103,7 +107,15 @@ final class _AdmissionDispatcher {
   final _release = Completer<ReleaseReport>();
   late final WorkerDispatcher worker;
   RequestReply? _reply;
+  final _pending = <int, Completer<RequestReply>>{};
   int _lastId = 0;
+
+  Future<RequestReply> connection(ConnectionRequest request) {
+    final id = ++_lastId;
+    final reply = _pending[id] = Completer<RequestReply>();
+    worker.receive(RequestEnvelope(1, id, request));
+    return reply.future.timeout(const Duration(seconds: 10));
+  }
 
   RequestReply send(RuntimeRequest request, {int generation = 1, int? id}) {
     _reply = null;
@@ -136,6 +148,134 @@ final class _AdmissionDispatcher {
 }
 
 void main() {
+  for (final delete in [false, true]) {
+    test(
+      'Worker fences saved starts during and after ${delete ? "delete" : "edit"}',
+      () async {
+        final fixture = Fixture();
+        addTearDown(fixture.close);
+        final inner = await fixture.open();
+        final entered = Completer<void>();
+        final resume = Completer<void>();
+        final storage = ControlledStorage(
+          BarrierStorage(
+            inner,
+            beforeMutation: () {
+              entered.complete();
+              return resume.future;
+            },
+          ),
+        );
+        var factories = 0;
+        final dispatcher = _AdmissionDispatcher(
+          storage,
+          fixture.directory.path,
+          enumeratePorts: () => [],
+          createCheckTransport: (_) {
+            factories++;
+            return DeviceFixtureTransport();
+          },
+          createDiagnosticTransport: (_) {
+            factories++;
+            return DiagnosticFixtureTransport();
+          },
+        );
+        await dispatcher.start();
+        addTearDown(dispatcher.shutdown);
+        final target = TcpTarget(host: 'relay.example', port: 5000);
+        final content = TcpConnectionContent(
+          name: 'Relay',
+          host: target.host,
+          port: target.port,
+        );
+        final saved =
+            (await dispatcher.connection(WriteConnection(content))).value
+                as ConnectionValue;
+        final row = saved.record!;
+        final confirmed = await dispatcher.connection(
+          ConfirmConnection(row, saved.revision, target),
+        );
+        expect(confirmed.value, isA<LastUsedValue>());
+        final source = (
+          generation: confirmed.generation,
+          id: row.id,
+          request: confirmed.id,
+        );
+        const options = DeviceCheckOptions();
+        expect(
+          dispatcher
+              .send(StartDeviceCheck(1, target, options, source: source))
+              .value,
+          isA<Accepted>(),
+        );
+        await dispatcher.when(
+          (s) =>
+              s.deviceCheck?.settled == true && s.gate == DeviceGateState.free,
+        );
+        expect(factories, 1);
+
+        // Each send allocates a fresh envelope ID, even while the write awaits
+        // storage. Only the saved choice is stale, never the envelope.
+        final gate = dispatcher.worker.gate;
+        final generation = gate.generation;
+        void rejectsSavedStarts() {
+          for (final request in [
+            StartDeviceCheck(2, target, options, source: source),
+            StartRecordedDiagnostic(
+              1,
+              target,
+              diagnosticRequest(),
+              source: source,
+            ),
+          ]) {
+            expect(
+              dispatcher.send(request).error?.host,
+              CoordinationFault.staleRequest,
+            );
+          }
+          expect(gate.generation, generation);
+          expect((factories, storage.resolves, storage.records), (1, 0, 0));
+        }
+
+        final change = dispatcher.connection(
+          delete
+              ? DeleteConnection(row.id)
+              : WriteConnection(content, id: row.id),
+        );
+        try {
+          await entered.future.timeout(const Duration(seconds: 10));
+          rejectsSavedStarts();
+        } finally {
+          resume.complete();
+        }
+        expect((await change).value, isA<ConnectionValue>());
+        rejectsSavedStarts();
+        expect(await fixture.count(inner), 0);
+
+        // The same endpoint and unadmitted command IDs remain valid manually.
+        expect(
+          dispatcher.send(StartDeviceCheck(2, target, options)).value,
+          isA<Accepted>(),
+        );
+        await dispatcher.when(
+          (s) =>
+              s.deviceCheck?.settled == true && s.gate == DeviceGateState.free,
+        );
+        expect(
+          dispatcher
+              .send(StartRecordedDiagnostic(1, target, diagnosticRequest()))
+              .value,
+          isA<Accepted>(),
+        );
+        await dispatcher.when(
+          (s) => s.operation?.done == true && s.gate == DeviceGateState.free,
+        );
+        expect((factories, storage.records), (3, 1));
+        expect(await fixture.count(inner), 1);
+      },
+    );
+  }
+
   test('raw requests reject unsupported targets before taking a lease', () async {
     final fixture = Fixture();
     addTearDown(fixture.close);

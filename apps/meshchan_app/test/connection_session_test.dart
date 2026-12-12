@@ -541,7 +541,7 @@ void main() {
   for (final delete in [false, true]) {
     for (final recording in [false, true]) {
       test(
-        'Forwarded start arrives after mutation recording=$recording delete=$delete',
+        'Out-of-order start envelope is rejected recording=$recording delete=$delete',
         () async {
           final f = _Fixture();
           await f.start();
@@ -600,7 +600,7 @@ void main() {
       );
     }
     test(
-      'Worker fences Check and Start while mutation waits and after commit delete=$delete',
+      'Controller rejects cached starts during and after mutation delete=$delete',
       () async {
         final f = _Fixture();
         await f.start();

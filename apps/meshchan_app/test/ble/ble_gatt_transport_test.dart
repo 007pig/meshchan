@@ -39,7 +39,7 @@ void main() {
         addTearDown(bridge.dispose);
         final grant = await bridge.prepare(1);
         final scope = fixture.discovery.resolve(grant.target)!;
-        bridge.broker.retireSavedSelection(grant.target);
+        bridge.broker.retireSelection(grant.target);
         expect(fixture.discovery.currentTarget, isNull);
         fixture.discovery.invalidateMapping(scope.scanGeneration);
         bridge.commit(grant);
@@ -71,7 +71,7 @@ void main() {
         bridge.commit(grant);
         bridge.open(grant, attempt: 1);
         final enable = await fixture.enable();
-        bridge.broker.retireSavedSelection(grant.target);
+        bridge.broker.retireSelection(grant.target);
         expect(fixture.discovery.currentTarget, isNull);
         enable.reply(true);
         await bridge.next<BleBridgeReady>();

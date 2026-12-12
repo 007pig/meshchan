@@ -782,9 +782,11 @@ final class RuntimeController implements AppRuntime {
       );
     }
     if (deviceRequest) _deviceRequestPending = true;
-    final reply = request is DeviceStartRequest && request.target is BleTarget
-        ? _prepareBleStart(request)
-        : _sendRequest(request);
+    final reply = switch (request) {
+      RefreshDevicePorts() => _refreshPorts(request),
+      DeviceStartRequest(target: BleTarget()) => _prepareBleStart(request),
+      _ => _sendRequest(request),
+    };
     return deviceRequest
         ? reply.whenComplete(() {
             _deviceRequestPending = false;
@@ -949,11 +951,16 @@ final class RuntimeController implements AppRuntime {
   }
 
   @override
-  Future<DevicePortsValue> refreshDevicePorts(int generation) async {
-    final row = deviceMutationOpen ? connections._refreshing() : null;
-    final result =
-        await request(RefreshDevicePorts(generation)) as DevicePortsValue;
-    if (result.generation == generation) connections._refreshed(row, result);
+  Future<DevicePortsValue> refreshDevicePorts(int generation) async =>
+      await request(RefreshDevicePorts(generation)) as DevicePortsValue;
+
+  // Both entry points reach this only after the admission checks above.
+  Future<DevicePortsValue> _refreshPorts(RefreshDevicePorts request) async {
+    final row = connections._refreshing();
+    final result = await _sendRequest(request) as DevicePortsValue;
+    if (result.generation == request.generation) {
+      connections._refreshed(row, result);
+    }
     return result;
   }
 

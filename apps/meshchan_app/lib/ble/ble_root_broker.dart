@@ -41,9 +41,9 @@ final class BleRootBroker {
   Future<void> get settled => _settled.future;
 
   /// The worker may have committed before its notification reaches this
-  /// port. Only the matching preflight may carry the mapping across a saved
-  /// edit or deletion. Open still needs its ordered Commit and a live scan.
-  void retireSavedSelection(BleTarget target) {
+  /// port. Only the matching preflight may carry the mapping across a
+  /// selection change. Open still needs its ordered Commit and a live scan.
+  void retireSelection(BleTarget target) {
     final selection = _binding.resolve(target);
     if (selection == null) return;
     final pending = _preflight;

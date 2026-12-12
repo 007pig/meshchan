@@ -25,6 +25,8 @@ final _tcp = TcpConnectionContent(
 );
 
 enum _Action {
+  emptyPorts,
+  failPorts,
   holdReply,
   holdStart,
   forward,
@@ -42,6 +44,7 @@ void Function(WorkerBootstrap) _entry(SendPort observer) => (bootstrap) {
   final port = ReceivePort();
   final transports = <DeviceFixtureTransport>[];
   int enumerations = 0;
+  _Action? portResult;
   bool holdNext = false, holdStart = false;
   RequestEnvelope? forwarded;
   int? heldId;
@@ -75,6 +78,10 @@ void Function(WorkerBootstrap) _entry(SendPort observer) => (bootstrap) {
     ),
     enumeratePorts: () {
       enumerations++;
+      if (portResult == _Action.emptyPorts) return const [];
+      if (portResult == _Action.failPorts) {
+        throw const SerialPortFailure('fixture');
+      }
       return const [SerialPortDescription(path: _path)];
     },
     createCheckTransport: (target) {
@@ -96,6 +103,8 @@ void Function(WorkerBootstrap) _entry(SendPort observer) => (bootstrap) {
   );
   port.listen((message) {
     switch (message) {
+      case _Action.emptyPorts || _Action.failPorts:
+        portResult = message as _Action;
       case _Action.holdStart:
         holdStart = true;
       case _Action.forward:
@@ -229,6 +238,99 @@ class _Fixture {
 }
 
 void main() {
+  test('Raw Refresh withdraws a saved USB choice before the reply', () async {
+    final f = _Fixture();
+    await f.start();
+    await f.session.save(
+      UsbConnectionContent(name: 'USB', portPath: _path),
+      id: f.b,
+    );
+    await f.device.refresh();
+    await f.session.confirmUsb(_path);
+    final old = f.session.source!;
+    f.control.send(_Action.holdReply);
+    final refresh = f.runtime.request(const RefreshDevicePorts(2));
+    expect(await f.next(), 'held');
+    final suspended = f.session.target == null;
+    f.control.send(_Action.deliver);
+    await refresh;
+    expect(suspended, isTrue);
+    await f.blocked();
+    await f.session.confirmUsb(_path);
+    expect(f.session.source, isNot(old));
+    f.control.send(_Action.emptyPorts);
+    final empty = await f.runtime.request(
+      const RefreshDevicePorts(3),
+    ) as DevicePortsValue;
+    expect(empty.ports, isEmpty);
+    expect(empty.failure, isNull);
+    await f.blocked();
+    await expectLater(
+      f.session.confirmUsb(_path),
+      throwsA(isA<RuntimeFault>()),
+    );
+    await f.verify(f.b, counts: [3, 0]);
+  });
+
+  test('Failed raw Refresh cannot reuse the previous USB list', () async {
+    final f = _Fixture();
+    await f.start();
+    await f.session.save(
+      UsbConnectionContent(name: 'USB', portPath: _path),
+      id: f.b,
+    );
+    await f.device.refresh();
+    await f.session.confirmUsb(_path);
+    f.control.send(_Action.failPorts);
+    final result = await f.runtime.request(
+      const RefreshDevicePorts(2),
+    ) as DevicePortsValue;
+    expect(result.failure?.kind, 'enumerationFailed');
+    await f.blocked();
+    await expectLater(
+      f.session.confirmUsb(_path),
+      throwsA(isA<RuntimeFault>()),
+    );
+    await f.verify(f.b, counts: [2, 0]);
+  });
+
+  for (final restore in [false, true]) {
+    for (final action in ['edit', 'delete', 'failed edit', 'delete loaded']) {
+      test(
+        'Loading restore=$restore across $action respects the affected ID',
+        () async {
+          final f = _Fixture();
+          await f.start();
+          f.control.send(_Action.holdReply);
+          final loading = restore ? f.session.restore() : f.session.read(f.a);
+          expect(await f.next(), 'held');
+          final matching = action == 'delete loaded';
+          switch (action) {
+            case 'edit':
+              await f.session.save(_tcp, id: f.b);
+            case 'failed edit':
+              f.control.send(_Action.holdChange);
+              final edit = f.session.save(_tcp, id: f.b);
+              expect(await f.next(), 'waiting');
+              f.control.send(_Action.fail);
+              await expectLater(edit, throwsA(isA<RuntimeFault>()));
+            default:
+              await f.session.delete(matching ? f.a : f.b);
+          }
+          f.control.send(_Action.deliver);
+          await loading;
+          expect(f.session.candidate?.id, matching ? null : f.a);
+          expect(
+            f.session.phase,
+            matching ? ConnectionPhase.invalidated : ConnectionPhase.pending,
+          );
+          await f.blocked();
+          await f.verify(matching ? null : f.a);
+        },
+      );
+    }
+  }
+
   test(
     'A delayed enumeration cannot authorize a replacement USB candidate',
     () async {

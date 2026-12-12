@@ -30,6 +30,9 @@ final class ConnectionSession {
   String? _usbPath;
   int? _scan;
   final _writes = <LocalId>{};
+  // Restore only identifies its row in the reply. Track mutations for the
+  // current load so an unrelated write cannot suppress that reply.
+  final _changedDuringLoad = <LocalId>{};
   bool changing(LocalId id) => _writes.contains(id);
   int _creating = 0;
   bool get creating => _creating != 0;
@@ -79,10 +82,19 @@ final class ConnectionSession {
   Future<void> _open(ConnectionRequest request) async {
     _requireAdmission();
     _reset(ConnectionPhase.loading);
+    // A manual BLE token belongs to the root, not to the saved choice
+    // dropped by _reset. Displace it even when a device lease is active.
+    if (_runtime.bleTarget case final manual?) {
+      _runtime._bleBroker?.retireSelection(manual);
+    }
     final token = _load;
     try {
       final result = await _runtime._request(request) as ConnectionValue;
       if (token != _load) return;
+      if (_changedDuringLoad.contains(result.record?.id)) {
+        _phase = ConnectionPhase.invalidated;
+        return;
+      }
       _install(result);
     } catch (error) {
       if (token == _load) {
@@ -91,6 +103,7 @@ final class ConnectionSession {
       }
       rethrow;
     } finally {
+      if (token == _load) _changedDuringLoad.clear();
       _notify();
     }
   }
@@ -126,7 +139,7 @@ final class ConnectionSession {
     ++_list;
     _page = null;
     if (_phase == ConnectionPhase.loading && id != null) {
-      _reset(ConnectionPhase.invalidated);
+      _changedDuringLoad.add(id);
     }
     final matching = id != null && id == candidate?.id;
     final token = _load;
@@ -257,7 +270,7 @@ final class ConnectionSession {
     _source = null;
     _selection = null;
     if (selected is BleTarget) {
-      _runtime._bleBroker?.retireSavedSelection(selected);
+      _runtime._bleBroker?.retireSelection(selected);
     }
     if (old == null ||
         !_runtime.acceptsControlRequests ||
@@ -273,6 +286,7 @@ final class ConnectionSession {
 
   Future<WithdrawalOrder>? _reset(ConnectionPhase next) {
     ++_load;
+    _changedDuringLoad.clear();
     _candidate = null;
     _failure = null;
     _phase = next;

@@ -20,6 +20,53 @@ enum _Race { beforeCommit, afterCommit, delayedWithdrawal }
 enum _Signal { boundary, resume, heldWithdrawal, deliverWithdrawal }
 
 void main() {
+  test(
+    'Opening saved TCP retires a manual BLE token before returning to BLE',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('ble-manual-');
+      final backend = CompanionFixtureBackend(directory);
+      final runtime = RuntimeController(
+        resolveDirectory: () async => directory.path,
+        bleDiscovery: BleDiscoveryOwner(backend),
+      );
+      final device = DeviceModel(runtime);
+      addTearDown(() async {
+        device.dispose();
+        await runtime.shutdown();
+        await backend.dispose();
+        await directory.delete(recursive: true);
+      });
+      await runtime.start();
+      final tcp = await runtime.connections.save(
+        TcpConnectionContent(
+          name: 'Saved',
+          host: 'fixture.invalid',
+          port: 4321,
+        ),
+      );
+      device.selectMode(DeviceConnectionMode.ble);
+      await device.scanBle();
+      await backend.scanning.future;
+      device.stopBleScan();
+      await deviceState(runtime, (s) => s.gate == DeviceGateState.free);
+      final row = device.bleSnapshot!.candidates.single.id;
+      final manual = device.selectBle(row)!;
+      expect(device.selectedTarget, manual);
+      await runtime.connections.read(tcp.id);
+      expect(device.mode, DeviceConnectionMode.tcp);
+      device.selectMode(DeviceConnectionMode.ble);
+      expect(device.mode, DeviceConnectionMode.ble);
+      expect(device.selectedTarget, isNull);
+      expect(runtime.resolveBleSelection(manual), isNull);
+      expect(device.selectedBleCandidate, isNull);
+      final fresh = device.selectBle(row)!;
+      expect(fresh, isNot(manual));
+      expect(device.selectedTarget, fresh);
+      expect((await runtime.connections.lastUsed()).id, isNull);
+      expect(backend.attempts, isEmpty);
+    },
+  );
+
   for (final race in _Race.values) {
     test('BLE invalidation during saved confirmation: ${race.name}', () async {
       final directory = await Directory.systemTemp.createTemp('ble-withdraw-');

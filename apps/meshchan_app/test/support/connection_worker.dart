@@ -13,6 +13,7 @@ import 'connection_barrier.dart';
 const fixturePath = ' private-USB-marker ';
 
 enum ConnectionAction {
+  delayPauseSnapshot,
   holdRestore,
   holdList,
   failList,
@@ -41,6 +42,8 @@ void Function(WorkerBootstrap) connectionWorker(
   ConnectionAction? portResult;
   bool holdRestore = false, holdList = false;
   bool failList = false, holdNext = false, holdStart = false;
+  bool delayPause = false;
+  SnapshotEvent? pauseSnapshot;
   RequestEnvelope? forwarded;
   int? heldId;
   RequestReply? reply;
@@ -58,7 +61,11 @@ void Function(WorkerBootstrap) connectionWorker(
     bootstrap,
     finish: port.close,
     send: (event) {
-      if (event is RequestReply && event.id == heldId) {
+      if (delayPause &&
+          event is SnapshotEvent &&
+          event.snapshot.admissionPaused) {
+        pauseSnapshot = event;
+      } else if (event is RequestReply && event.id == heldId) {
         reply = event;
         observer.send('held');
       } else {
@@ -99,6 +106,8 @@ void Function(WorkerBootstrap) connectionWorker(
   );
   port.listen((message) {
     switch (message) {
+      case ConnectionAction.delayPauseSnapshot:
+        delayPause = true;
       case ConnectionAction.holdRestore:
         holdRestore = true;
       case ConnectionAction.holdList:
@@ -149,6 +158,15 @@ void Function(WorkerBootstrap) connectionWorker(
           for (final t in transports) ...[t.opens, t.closes],
         ]);
       default:
+        // The host dispatched a write before seeing the worker close admission.
+        if (pauseSnapshot != null &&
+            message is RequestEnvelope &&
+            (message.request is WriteConnection ||
+                message.request is DeleteConnection)) {
+          delayPause = false;
+          bootstrap.events.send(pauseSnapshot);
+          pauseSnapshot = null;
+        }
         if (failList &&
             message is RequestEnvelope &&
             message.request is ListConnections) {

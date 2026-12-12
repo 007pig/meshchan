@@ -1,5 +1,12 @@
 part of 'controller.dart';
 
+extension ConnectionWriteFailure on RuntimeFault {
+  // For saved connection mutations, stopped is an admission rejection.
+  // Once enqueued, a write drains even if admission closes before its reply.
+  bool get connectionWriteOutcomeUnknown =>
+      cleanupUnconfirmed || (core == null && host != CoordinationFault.stopped);
+}
+
 enum ConnectionPhase {
   manual,
   loading,
@@ -192,7 +199,7 @@ final class ConnectionSession {
     } catch (error) {
       if (matching && token == _load) {
         final fault = _failure = RuntimeFault.from(error);
-        if (fault.core == null || fault.cleanupUnconfirmed) {
+        if (fault.connectionWriteOutcomeUnknown) {
           _phase = ConnectionPhase.unknown;
           _drop();
         } else {

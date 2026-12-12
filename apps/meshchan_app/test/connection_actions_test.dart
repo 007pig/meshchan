@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
 import '../tool/diagnostic_fixture.dart';
@@ -97,6 +98,13 @@ class _Actions {
   Future<void> idle() => ui.until(
     () => !editor.pending && !editor.loading && runtime.pendingCount == 0,
   );
+
+  Future<void> pauseWorkerOnly() async {
+    send(ConnectionAction.delayPauseSnapshot);
+    await tester.runAsync(() => runtime.request(const PauseAdmission()));
+    expect(runtime.ordinaryAdmissionOpen, isTrue);
+  }
+
   Future<void> finish(
     LocalId? pointer, {
     bool opened = false,
@@ -119,6 +127,37 @@ class _Actions {
 }
 
 void main() {
+  test('Unconfirmed cleanup takes precedence over admission rejection', () {
+    const fault = RuntimeFault(
+      host: CoordinationFault.stopped,
+      cleanupUnconfirmed: true,
+    );
+    expect(fault.connectionWriteOutcomeUnknown, isTrue);
+  });
+
+  testWidgets('A stopped create keeps the form until explicit retry', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.ui.tap('new');
+    await f.ui.enter('name', 'Offline');
+    await f.ui.enter('path', ' /local ');
+    await f.pauseWorkerOnly();
+    await f.ui.tap('save');
+    await f.idle();
+    expect(f.editor.unknown, isFalse);
+    expect(f.editor.canSave, isFalse);
+    await tester.runAsync(f.runtime.resumeAdmission);
+    await tester.pump();
+    expect(f.editor.canSave, isTrue);
+    expect(f.editor.path.text, ' /local ');
+    await f.ui.tap('save');
+    await f.idle();
+    expect(f.session.page!.items, hasLength(3));
+    await f.finish(f.a);
+  });
+
   testWidgets(
     'A rejected create keeps input and a committed retry survives list failure',
     (tester) async {
@@ -175,6 +214,45 @@ void main() {
   });
 
   for (final delete in [false, true]) {
+    testWidgets(
+      'Worker admission rejection permits explicit retry, delete=$delete',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start();
+        await f.open(f.b);
+        await f.select();
+        final source = f.session.source;
+        await f.pauseWorkerOnly();
+        await f.mutate(delete: delete);
+        await f.idle();
+        expect(f.session.failure?.host, CoordinationFault.stopped);
+        expect(f.runtime.ordinaryAdmissionOpen, isFalse);
+        expect(f.editor.available, isFalse);
+        expect(f.editor.unknown, isFalse);
+        expect(f.session.phase, ConnectionPhase.confirmed);
+        await tester.runAsync(f.runtime.resumeAdmission);
+        await tester.pump();
+        expect(f.session.source, source);
+        expect(f.ui.quit.device.canCheck, isTrue);
+        expect(f.ui.quit.diagnostics.canStart, isTrue);
+        expect(f.editor.notice, contains('Try again'));
+        expect(f.session.candidate?.content.name, _endpoint.name);
+        if (delete) {
+          await f.ui.tap('retry');
+          await f.idle();
+          await f.mutate(delete: true);
+        } else {
+          expect(f.editor.name.text, 'Renamed');
+          expect(f.editor.canSave, isTrue);
+          await f.ui.tap('save');
+        }
+        await f.idle();
+        f.blocked();
+        expect(f.session.candidate?.content.name, delete ? null : 'Renamed');
+        await f.finish(delete ? null : f.b);
+      },
+    );
+
     testWidgets(
       'Known failure restores a published choice until retry, delete=$delete',
       (tester) async {

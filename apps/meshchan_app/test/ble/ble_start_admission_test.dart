@@ -1615,6 +1615,9 @@ final class _CloseFailingStorage implements CoreStorage {
   final CoreStorage inner;
 
   @override
+  ConnectionRepository get connections => inner.connections;
+
+  @override
   DiagnosticHistory get history => inner.history;
 
   @override

@@ -42,8 +42,9 @@ class DeviceRuntime implements AppRuntime {
   @override
   DeviceCheckHandle startDeviceCheck(
     ConnectionTarget target,
-    DeviceCheckOptions options,
-  ) {
+    DeviceCheckOptions options, {
+    SavedSource? source,
+  }) {
     starts++;
     capturedTarget = target;
     capturedOptions = options;

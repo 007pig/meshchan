@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_core/meshchan_core.dart'
+    show UsbConnectionContent, TcpConnectionContent, BleConnectionContent;
 import 'package:meshcore_link/meshcore_link.dart'
     show
         BleTarget,
@@ -51,7 +53,13 @@ final class DeviceModel extends ChangeNotifier {
   List<SerialPortDescription> ports = const [];
   String? selected;
   DeviceConnectionMode _mode = DeviceConnectionMode.usb;
-  DeviceConnectionMode get mode => _mode;
+  ConnectionSession? get connections => _controller?.connections;
+  DeviceConnectionMode get mode => switch (connections?.candidate?.content) {
+    UsbConnectionContent() => DeviceConnectionMode.usb,
+    TcpConnectionContent() => DeviceConnectionMode.tcp,
+    BleConnectionContent() => DeviceConnectionMode.ble,
+    null => _mode,
+  };
   DeviceFailure? refreshFailure;
   RuntimeFault? actionFailure;
   bool refreshing = false, listed = false, stale = false, starting = false;
@@ -133,7 +141,13 @@ final class DeviceModel extends ChangeNotifier {
   bool get usbReady => listed && available && !stale;
 
   /// Current typed target shared by Device Check and recorded diagnostics.
+  SavedSource? get selectedSource => connections?.source;
+
   ConnectionTarget? get selectedTarget {
+    final session = connections;
+    if (session != null && session.phase != ConnectionPhase.manual) {
+      return session.target;
+    }
     if (mode == DeviceConnectionMode.tcp) return tcpInput.target;
     if (mode == DeviceConnectionMode.ble) return bleTarget;
     if (!usbReady) return null;
@@ -226,6 +240,7 @@ final class DeviceModel extends ChangeNotifier {
       return;
     }
     if (mode == DeviceConnectionMode.ble) clearBleSelection();
+    connections?.useManual();
     actionFailure = null;
     _mode = value;
     _notify();
@@ -235,6 +250,8 @@ final class DeviceModel extends ChangeNotifier {
     if (!canAccess || !allowAction() || !ports.any((p) => p.path == path)) {
       return;
     }
+    connections?.useManual();
+    _mode = DeviceConnectionMode.usb;
     selected = path;
     _notify();
   }
@@ -260,6 +277,8 @@ final class DeviceModel extends ChangeNotifier {
     if (!canSelectBle) return null;
     final target = _controller?.selectBle(candidate);
     if (target != null) {
+      connections?.useManual();
+      _mode = DeviceConnectionMode.ble;
       _bleSelection = (candidate: candidate, target: target);
       _notify();
     }
@@ -280,13 +299,17 @@ final class DeviceModel extends ChangeNotifier {
 
   Future<void> refresh() async {
     if (!canAccess || !allowAction()) return;
+    final candidate = connections?.candidate;
     final generation = ++listGeneration;
     refreshing = true;
     actionFailure = null;
     _notify();
     try {
       final result = await runtime.refreshDevicePorts(generation);
-      if (result.generation != listGeneration) return;
+      if (!identical(candidate, connections?.candidate) ||
+          result.generation != listGeneration) {
+        return;
+      }
       refreshFailure = result.failure;
       stale = result.failure != null && listed;
       if (result.failure == null) {
@@ -295,6 +318,7 @@ final class DeviceModel extends ChangeNotifier {
         if (!available) selected = null;
       }
     } catch (e) {
+      if (!identical(candidate, connections?.candidate)) return;
       actionFailure = RuntimeFault.from(e);
       stale = listed;
     } finally {
@@ -327,7 +351,11 @@ final class DeviceModel extends ChangeNotifier {
     checkRequestedAt = DateTime.now();
     checkRequestResolvedAt = null;
     try {
-      final next = handle = runtime.startDeviceCheck(target, checkOptions);
+      final next = handle = runtime.startDeviceCheck(
+        target,
+        checkOptions,
+        source: selectedSource,
+      );
       _observeRuntimeState(snapshot);
       await next.accepted;
     } catch (e) {

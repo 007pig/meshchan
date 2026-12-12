@@ -44,8 +44,9 @@ class DiagnosticRuntime extends DeviceRuntime {
   @override
   DiagnosticHandle startRecordedDiagnostic(
     ConnectionTarget target,
-    EffectiveParameterRequest parameters,
-  ) {
+    EffectiveParameterRequest parameters, {
+    SavedSource? source,
+  }) {
     diagnosticStarts++;
     capturedTarget = target;
     request = parameters;

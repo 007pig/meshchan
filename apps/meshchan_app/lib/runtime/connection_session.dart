@@ -1,0 +1,307 @@
+part of 'controller.dart';
+
+enum ConnectionPhase {
+  manual,
+  loading,
+  pending,
+  confirming,
+  confirmed,
+  invalidated,
+  changing,
+  unknown,
+}
+
+/// Session-local selection. Only a successful current confirmation may
+/// publish a (target, source) pair to Device and Diagnostics.
+final class ConnectionSession {
+  ConnectionSession._(this._runtime);
+  final RuntimeController _runtime;
+  int _load = 0, _list = 0, _revision = 0;
+  SavedConnection? _candidate;
+  SavedConnection? get candidate => _candidate;
+  ConnectionPage? _page;
+  ConnectionPage? get page => _page;
+  ConnectionPhase _phase = ConnectionPhase.manual;
+  ConnectionPhase get phase => _phase;
+  RuntimeFault? _failure;
+  RuntimeFault? get failure => _failure;
+  ConnectionTarget? _selection;
+  SavedSource? _source;
+  String? _usbPath;
+  int? _scan;
+  final _writes = <LocalId>{};
+  bool changing(LocalId id) => _writes.contains(id);
+  int _creating = 0;
+  bool get creating => _creating != 0;
+
+  ConnectionTarget? get target {
+    final current = _selection;
+    if (_phase != ConnectionPhase.confirmed ||
+        !_runtime.acceptsControlRequests ||
+        _runtime.stopIntent ||
+        current is BleTarget && _runtime.resolveBleSelection(current) == null) {
+      return null;
+    }
+    return current;
+  }
+
+  SavedSource? get source => target == null ? null : _source;
+
+  void _notify() => _runtime._notifySession();
+  void _requireAdmission() {
+    if (!_runtime.ordinaryAdmissionOpen) {
+      throw const RuntimeFault(host: CoordinationFault.stopped);
+    }
+  }
+
+  void _require(bool valid) {
+    _requireAdmission();
+    if (!valid) throw const RuntimeFault(host: CoordinationFault.invalidState);
+  }
+
+  Future<ConnectionPage> list({int size = 20, LocalId? after}) async {
+    final token = ++_list;
+    final result =
+        await _runtime._request(ListConnections(size, after)) as ConnectionPage;
+    if (token == _list) {
+      _page = result;
+      _notify();
+    }
+    return result;
+  }
+
+  Future<LastUsedConnection> lastUsed() async =>
+      (await _runtime.request(const ReadLastUsed()) as LastUsedValue).selection;
+
+  Future<void> read(LocalId id) => _open(ReadConnection(id));
+  Future<void> restore() => _open(const RestoreConnection());
+
+  Future<void> _open(ConnectionRequest request) async {
+    _requireAdmission();
+    _reset(ConnectionPhase.loading);
+    final token = _load;
+    try {
+      final result = await _runtime._request(request) as ConnectionValue;
+      if (token != _load) return;
+      _install(result);
+    } catch (error) {
+      if (token == _load) {
+        _failure = RuntimeFault.from(error);
+        _phase = ConnectionPhase.invalidated;
+      }
+      rethrow;
+    } finally {
+      _notify();
+    }
+  }
+
+  void _install(ConnectionValue value) {
+    _candidate = value.record;
+    _revision = value.revision;
+    _usbPath = null;
+    _scan = null;
+    _phase = candidate == null
+        ? ConnectionPhase.invalidated
+        : ConnectionPhase.pending;
+  }
+
+  Future<SavedConnection> save(
+    ConnectionContent content, {
+    LocalId? id,
+  }) async => (await _change(WriteConnection(content, id: id), id)).record!;
+  Future<void> delete(LocalId id) async {
+    await _change(DeleteConnection(id), id);
+  }
+
+  Future<ConnectionValue> _change(
+    ConnectionRequest request,
+    LocalId? id,
+  ) async {
+    _require(id == null || !_writes.contains(id));
+    if (id == null) {
+      ++_creating;
+    } else {
+      _writes.add(id);
+    }
+    ++_list;
+    _page = null;
+    if (_phase == ConnectionPhase.loading && id != null) {
+      _reset(ConnectionPhase.invalidated);
+    }
+    final matching = id != null && id == candidate?.id;
+    final token = _load;
+    final previous = _phase;
+    if (matching) {
+      _phase = ConnectionPhase.changing;
+      _failure = null;
+      if (previous != ConnectionPhase.confirmed) _drop();
+    }
+    _notify();
+    try {
+      final value = await _runtime._request(request) as ConnectionValue;
+      if (matching && token == _load) {
+        _drop();
+        _install(value);
+      }
+      return value;
+    } catch (error) {
+      if (matching && token == _load) {
+        final fault = _failure = RuntimeFault.from(error);
+        if (fault.core == null || fault.cleanupUnconfirmed) {
+          _phase = ConnectionPhase.unknown;
+          _drop();
+        } else {
+          _phase = previous == ConnectionPhase.confirmed && _selection != null
+              ? ConnectionPhase.confirmed
+              : ConnectionPhase.pending;
+          _checkBle();
+        }
+      }
+      rethrow;
+    } finally {
+      if (id == null) {
+        --_creating;
+      } else {
+        _writes.remove(id);
+      }
+      _notify();
+    }
+  }
+
+  Future<void> confirmTcp() async {
+    final content = candidate?.content;
+    _require(content is TcpConnectionContent);
+    final tcp = content as TcpConnectionContent;
+    await _confirm(TcpTarget(host: tcp.host, port: tcp.port));
+  }
+
+  Future<void> confirmUsb(String path) async {
+    _require(_usbPath == path);
+    await _confirm(UsbSerialTarget(portPath: path));
+  }
+
+  Future<void> confirmBle(BleCandidateId row) async {
+    _require(
+      candidate?.content is BleConnectionContent &&
+          _scan != null &&
+          _scan == _runtime.bleSnapshot?.scanNumber &&
+          _runtime.deviceMutationOpen &&
+          _runtime.bleSnapshot?.phase == BleDiscoveryPhase.frozen &&
+          !_writes.contains(candidate?.id),
+    );
+    final selected = _runtime.selectBle(row);
+    _require(selected != null);
+    await _confirm(selected!);
+  }
+
+  Future<void> _confirm(ConnectionTarget selected) async {
+    final row = candidate;
+    _require(
+      row != null &&
+          !_writes.contains(row.id) &&
+          phase != ConnectionPhase.unknown,
+    );
+    _drop();
+    _phase = ConnectionPhase.confirming;
+    _failure = null;
+    _selection = selected;
+    final choice = _source = (
+      generation: _runtime.generation,
+      id: row!.id,
+      request: _runtime._nextId + 1,
+    );
+    _notify();
+    try {
+      final reply = await _runtime._request(
+        ConfirmConnection(row, _revision, selected),
+      ) as LastUsedValue;
+      _checkBle();
+      if (_source != choice) return;
+      if (reply.selection.id != row.id) {
+        throw const RuntimeFault(host: CoordinationFault.requestUnknown);
+      }
+      _phase = ConnectionPhase.confirmed;
+    } catch (error) {
+      if (_source == choice) {
+        final fault = _failure = RuntimeFault.from(error);
+        _phase =
+            fault.cleanupUnconfirmed ||
+                fault.host == CoordinationFault.requestUnknown ||
+                !_runtime.acceptsControlRequests
+            ? ConnectionPhase.unknown
+            : ConnectionPhase.pending;
+        _drop();
+      }
+      rethrow;
+    } finally {
+      _notify();
+    }
+  }
+
+  void _checkBle() {
+    final selected = _selection;
+    if (selected is BleTarget &&
+        _runtime.resolveBleSelection(selected) == null) {
+      if (_phase != ConnectionPhase.changing) {
+        _phase = ConnectionPhase.invalidated;
+      }
+      _drop();
+      _notify();
+    }
+  }
+
+  /// Invalidate immediately, even when the worker has not seen withdrawal.
+  Future<WithdrawalOrder>? _drop() {
+    final old = _source;
+    final selected = _selection;
+    _source = null;
+    _selection = null;
+    if (selected is BleTarget) {
+      _runtime._bleBroker?.retireSavedSelection(selected);
+    }
+    if (old == null ||
+        !_runtime.acceptsControlRequests ||
+        _runtime._shutdownSent) {
+      return null;
+    }
+    final result = _runtime
+        ._request(WithdrawConnection(old))
+        .then((reply) => (reply as WithdrawalValue).order);
+    unawaited(result.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
+    return result;
+  }
+
+  Future<WithdrawalOrder>? _reset(ConnectionPhase next) {
+    ++_load;
+    _candidate = null;
+    _failure = null;
+    _phase = next;
+    _usbPath = null;
+    _scan = null;
+    _notify();
+    return _drop();
+  }
+
+  Future<WithdrawalOrder>? useManual() => _reset(ConnectionPhase.manual);
+
+  SavedConnection? _refreshing() {
+    final row = candidate;
+    if (row?.content is! UsbConnectionContent) return null;
+    _usbPath = null;
+    _drop();
+    if (_phase != ConnectionPhase.changing &&
+        _phase != ConnectionPhase.unknown) {
+      _phase = ConnectionPhase.pending;
+    }
+    _notify();
+    return row;
+  }
+
+  void _refreshed(SavedConnection? row, DevicePortsValue result) {
+    if (row == null || !identical(candidate, row) || result.failure != null) {
+      return;
+    }
+    final path = (row.content as UsbConnectionContent).portPath;
+    if (result.ports.any((port) => port.path == path)) _usbPath = path;
+  }
+}

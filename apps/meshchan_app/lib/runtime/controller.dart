@@ -7,12 +7,16 @@ import 'package:meshcore_link/meshcore_link.dart'
         BleTarget,
         CompanionDeadlineClock,
         ConnectionTarget,
+        TcpTarget,
+        UsbSerialTarget,
         ProcessCompanionDeadlineClock;
 
 import '../ble/ble_bridge_protocol.dart';
 import '../ble/ble_discovery.dart';
 import 'protocol.dart';
 import 'worker.dart';
+
+part 'connection_session.dart';
 
 final class ShutdownOutcome {
   const ShutdownOutcome(
@@ -27,6 +31,7 @@ final class ShutdownOutcome {
 /// Application owner, independent of Widget lifetime. It never holds core or
 /// native resources. Deadlines conclude uncertainty; they never kill/reopen.
 abstract interface class AppRuntime {
+  ConnectionSession get connections;
   RuntimeSnapshot get snapshot;
   Stream<RuntimeSnapshot> get changes;
   Stream<OfflineSnapshot> get offlineChanges;
@@ -36,13 +41,15 @@ abstract interface class AppRuntime {
   Future<DevicePortsValue> refreshDevicePorts(int generation);
   DeviceCheckHandle startDeviceCheck(
     ConnectionTarget target,
-    DeviceCheckOptions options,
-  );
+    DeviceCheckOptions options, {
+    SavedSource? source,
+  });
   Future<void> cancelDeviceCheck(int id);
   DiagnosticHandle startRecordedDiagnostic(
     ConnectionTarget target,
-    EffectiveParameterRequest parameters,
-  );
+    EffectiveParameterRequest parameters, {
+    SavedSource? source,
+  });
   Future<void> cancelRecordedDiagnostic(DiagnosticHandle handle);
   Future<OfflineSnapshot> refresh({int pageSize = 20, DraftCursor? after});
   Future<DraftPage> listDrafts({int size = 20, DraftCursor? after});
@@ -96,7 +103,14 @@ final class RuntimeController implements AppRuntime {
     _ble = bleDiscovery?.bind(generation);
     final binding = _ble;
     _bleBroker = binding == null ? null : BleRootBroker(binding);
+    if (binding != null) {
+      _subscriptions.add(
+        binding.changes.listen((_) => connections._checkBle()),
+      );
+    }
   }
+  @override
+  late final connections = ConnectionSession._(this);
   static int _nextGeneration = 0;
   final int generation;
   final Future<String> Function() resolveDirectory;
@@ -149,7 +163,7 @@ final class RuntimeController implements AppRuntime {
   _PreparingStart? _preparingStart;
   _BleScanRequest? _bleRequest;
   int _lastBleGrant = 0;
-  bool _bleRetired = false, _bleNoticeQueued = false;
+  bool _bleRetired = false, _sessionNoticeQueued = false;
   int _decisionGeneration = 0;
   DraftDecision? _decision;
   bool _hostSaveUsed = false, _hostPaused = false;
@@ -233,6 +247,7 @@ final class RuntimeController implements AppRuntime {
     final scan = _bleRequest = _BleScanRequest(
       _nextId + 1,
       binding.newCutoff(),
+      connections.candidate,
     );
     scan.timer = binding.scheduleCutoff(scan.cutoff, () {
       if (identical(_bleRequest, scan) && scan.lease == null) {
@@ -246,11 +261,11 @@ final class RuntimeController implements AppRuntime {
           if (!identical(_bleRequest, scan) || scan.lease != null) return;
           _bleRequest = null;
           scan.reject(RuntimeFault.from(error));
-          _noticeBle();
+          _notifySession();
         },
       ),
     );
-    _noticeBle();
+    _notifySession();
     return scan.admitted.future;
   }
 
@@ -263,14 +278,14 @@ final class RuntimeController implements AppRuntime {
     final scan = _bleRequest;
     if (scan == null || scan.lease != null || scan.done) return;
     scan.reject(RuntimeFault(host: fault));
-    _noticeBle();
+    _notifySession();
   }
 
-  void _noticeBle() {
-    if (_bleNoticeQueued || _disposed) return;
-    _bleNoticeQueued = true;
+  void _notifySession() {
+    if (_sessionNoticeQueued || _disposed) return;
+    _sessionNoticeQueued = true;
     scheduleMicrotask(() {
-      _bleNoticeQueued = false;
+      _sessionNoticeQueued = false;
       if (!_disposed) _changes.add(_snapshot);
     });
   }
@@ -313,7 +328,7 @@ final class RuntimeController implements AppRuntime {
           scan?.requestId == grant.requestId &&
           identical(_bleRequest, scan)) {
         _bleRequest = null;
-        _noticeBle();
+        _notifySession();
       }
     }
 
@@ -338,8 +353,11 @@ final class RuntimeController implements AppRuntime {
           },
         );
         if (nativeScan != null) {
+          if (identical(scan.candidate, connections.candidate)) {
+            connections._scan = nativeScan;
+          }
           scan.admitted.complete();
-          _noticeBle();
+          _notifySession();
           return;
         }
       }
@@ -499,7 +517,7 @@ final class RuntimeController implements AppRuntime {
                   (error.host == CoordinationFault.invalidState ||
                       error.host == CoordinationFault.staleRequest)) {
             _decision = null;
-            _noticeBle();
+            _notifySession();
           }
           pending.completer.completeError(error);
         } else if (event.value != null) {
@@ -621,6 +639,20 @@ final class RuntimeController implements AppRuntime {
   }
 
   Future<ReplyValue> request(RuntimeRequest request) {
+    // Only the session can pair a confirmation with current discovery and
+    // suspend the matching choice before sending a mutation.
+    if (request is WriteConnection ||
+        request is DeleteConnection ||
+        request is ConfirmConnection ||
+        request is WithdrawConnection) {
+      return Future.error(
+        const RuntimeFault(host: CoordinationFault.invalidState),
+      );
+    }
+    return _request(request);
+  }
+
+  Future<ReplyValue> _request(RuntimeRequest request) {
     if (request is PrepareBleStart || request is CommitBleStart) {
       return Future.error(
         const RuntimeFault(host: CoordinationFault.invalidState),
@@ -637,7 +669,8 @@ final class RuntimeController implements AppRuntime {
         const RuntimeFault(host: CoordinationFault.invalidState),
       );
     }
-    if (request is HistoryRequest && !ordinaryAdmissionOpen) {
+    if ((request is HistoryRequest || request is ConnectionRequest) &&
+        !ordinaryAdmissionOpen) {
       return Future.error(const RuntimeFault(host: CoordinationFault.stopped));
     }
     if (request is StopRuntime || request is ShutdownRuntime) {
@@ -755,7 +788,7 @@ final class RuntimeController implements AppRuntime {
     return deviceRequest
         ? reply.whenComplete(() {
             _deviceRequestPending = false;
-            _noticeBle();
+            _notifySession();
           })
         : reply;
   }
@@ -865,8 +898,9 @@ final class RuntimeController implements AppRuntime {
   @override
   DiagnosticHandle startRecordedDiagnostic(
     ConnectionTarget target,
-    EffectiveParameterRequest parameters,
-  ) {
+    EffectiveParameterRequest parameters, {
+    SavedSource? source,
+  }) {
     final id = ++_nextDiagnostic;
     if (_diagnosticStarting) {
       return _diagnosticHandle(
@@ -874,7 +908,12 @@ final class RuntimeController implements AppRuntime {
         Future.error(const RuntimeFault(host: CoordinationFault.deviceBusy)),
       );
     }
-    final start = StartRecordedDiagnostic(id, target, parameters);
+    final start = StartRecordedDiagnostic(
+      id,
+      target,
+      parameters,
+      source: source,
+    );
     if (!start.validInputs) {
       return _diagnosticHandle(
         id,
@@ -910,14 +949,20 @@ final class RuntimeController implements AppRuntime {
   }
 
   @override
-  Future<DevicePortsValue> refreshDevicePorts(int generation) async =>
-      await request(RefreshDevicePorts(generation)) as DevicePortsValue;
+  Future<DevicePortsValue> refreshDevicePorts(int generation) async {
+    final row = deviceMutationOpen ? connections._refreshing() : null;
+    final result =
+        await request(RefreshDevicePorts(generation)) as DevicePortsValue;
+    if (result.generation == generation) connections._refreshed(row, result);
+    return result;
+  }
 
   @override
   DeviceCheckHandle startDeviceCheck(
     ConnectionTarget target,
-    DeviceCheckOptions options,
-  ) {
+    DeviceCheckOptions options, {
+    SavedSource? source,
+  }) {
     final id = ++_nextCheck;
     if (_checkStarting) {
       final rejected = Future<void>.error(
@@ -928,7 +973,9 @@ final class RuntimeController implements AppRuntime {
       );
       return DeviceCheckHandle(id, rejected);
     }
-    final reply = request(StartDeviceCheck(id, target, options));
+    final reply = request(
+      StartDeviceCheck(id, target, options, source: source),
+    );
     _checkStarting = true;
     final accepted = reply
         .then<void>((_) {})
@@ -1109,7 +1156,7 @@ final class RuntimeController implements AppRuntime {
     await request(EndDraftDecision(decision));
     // The worker confirmed abandonment. Resource gates still apply.
     _decision = null;
-    _noticeBle();
+    _notifySession();
   }
 
   // An explicit pre-close decision boundary for 1D.9. Cancellation already sent
@@ -1122,7 +1169,7 @@ final class RuntimeController implements AppRuntime {
   Future<ReplyValue> resumeAdmission() async {
     final reply = await request(const ResumeAdmission());
     _hostPaused = false;
-    _noticeBle();
+    _notifySession();
     return reply;
   }
 
@@ -1281,7 +1328,8 @@ final class _PreparingStart {
 }
 
 final class _BleScanRequest {
-  _BleScanRequest(this.requestId, this.cutoff);
+  _BleScanRequest(this.requestId, this.cutoff, this.candidate);
+  final SavedConnection? candidate;
   final int requestId;
   final Duration cutoff;
   final admitted = Completer<void>();

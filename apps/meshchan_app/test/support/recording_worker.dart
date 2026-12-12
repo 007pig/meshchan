@@ -110,6 +110,8 @@ void recordingWorker(WorkerBootstrap bootstrap) {
 final class _Storage implements CoreStorage {
   _Storage(this.inner);
   final CoreStorage inner;
+  @override
+  ConnectionRepository get connections => inner.connections;
   bool cancelBeforePrepared = false;
   @override
   StorageState get state => inner.state;

@@ -17,6 +17,8 @@ import 'recording_adapter_test.dart' show ControlledRecording, finishedResult;
 final class ControlledStorage implements CoreStorage {
   ControlledStorage(this.inner, [this.operation]);
   final CoreStorage inner;
+  @override
+  ConnectionRepository get connections => inner.connections;
   final ControlledRecording? operation;
   Future<void> Function()? beforeResolve;
   void Function()? beforeRecord, afterRecord, beforeFactory;

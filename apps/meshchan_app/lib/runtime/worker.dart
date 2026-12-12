@@ -15,6 +15,7 @@ import 'recording_adapter.dart';
 import 'device_check.dart';
 
 part 'ble_start_admission.dart';
+part 'connection_worker.dart';
 
 /// Production entry deliberately captures no host resources or closures.
 void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
@@ -111,6 +112,10 @@ final class WorkerDispatcher {
   bool _permanentStop = false;
   final gate = DeviceGate();
   CoreStorage? _storage;
+  final _revisions = <LocalId, int>{};
+  final _mutating = <LocalId>{};
+  _Confirmation? _choice;
+  final _pendingChoices = <SavedSource, _Confirmation>{};
   DiagnosticHistory? _history;
   RuntimePhase _phase = RuntimePhase.opening;
   OwnerFact _owner = OwnerFact.none;
@@ -256,6 +261,10 @@ final class WorkerDispatcher {
     _lastId = id;
     final request = message.request;
     switch (request) {
+      case ConnectionRequest():
+        _connectionRequest(id, request);
+      case WithdrawConnection():
+        _withdraw(id, request.source);
       case QueryHistory():
         _enqueue(
           id,
@@ -739,6 +748,23 @@ final class WorkerDispatcher {
   }
 
   void _validateStart(DeviceStartRequest start, {required bool ble}) {
+    // A BLE token is minted for one choice. A manual click always mints
+    // another token, unlike a manually entered wired endpoint.
+    if (start.source == null &&
+        start.target is BleTarget &&
+        _choice?.target == start.target) {
+      throw const RuntimeFault(host: CoordinationFault.staleRequest);
+    }
+    if (start.source case final source?) {
+      final choice = _choice;
+      if (choice == null ||
+          choice.source != source ||
+          !choice.authorized ||
+          choice.target != start.target ||
+          _mutating.contains(source.id)) {
+        throw const RuntimeFault(host: CoordinationFault.staleRequest);
+      }
+    }
     final lastId = switch (start) {
       StartDeviceCheck() => _lastCheckId,
       StartRecordedDiagnostic() => _lastAttemptId,
@@ -1082,6 +1108,7 @@ final class WorkerDispatcher {
     int id,
     Future<ReplyValue> Function() action, {
     bool decisionSave = false,
+    bool reportFailure = true,
   }) {
     if (!_canAdmit && !decisionSave) {
       _reply(id, error: const RuntimeFault(host: CoordinationFault.stopped));
@@ -1092,8 +1119,10 @@ final class WorkerDispatcher {
       try {
         _reply(id, value: await action());
       } catch (e) {
-        _error = RuntimeFault.from(e);
-        _emit();
+        if (reportFailure) {
+          _error = RuntimeFault.from(e);
+          _emit();
+        }
         _reply(id, error: e);
       }
     });

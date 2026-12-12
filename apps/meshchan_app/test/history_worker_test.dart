@@ -36,6 +36,8 @@ class HistoryControl implements DiagnosticHistory {
 }
 
 class StorageControl implements CoreStorage {
+  @override
+  ConnectionRepository get connections => inner.connections;
   StorageControl(this.inner) : history = HistoryControl(inner.history);
   final CoreStorage inner;
   @override

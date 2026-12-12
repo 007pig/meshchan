@@ -57,6 +57,8 @@ final class StorageGates implements CoreStorage {
   @override
   ProfileRepository get profiles => inner.profiles;
   @override
+  ConnectionRepository get connections => inner.connections;
+  @override
   SettingsRepository get settings => inner.settings;
   @override
   DiagnosticHistory get history => inner.history;

@@ -40,6 +40,20 @@ final class BleRootBroker {
   /// Waits for attempt, scan, and observer release, and endpoint retirement.
   Future<void> get settled => _settled.future;
 
+  /// The worker may have committed before its notification reaches this
+  /// port. Only the matching preflight may carry the mapping across a saved
+  /// edit or deletion. Open still needs its ordered Commit and a live scan.
+  void retireSavedSelection(BleTarget target) {
+    final selection = _binding.resolve(target);
+    if (selection == null) return;
+    final pending = _preflight;
+    if (pending != null && pending.grant.target == target) {
+      pending.retained = selection;
+    }
+    _binding._clearSelection();
+    _binding._publish();
+  }
+
   /// Normal retirement fences new work but waits for worker cancellation
   /// (the attempt-scoped Close) before starting active GATT teardown.
   Future<void> retire({required bool peerLost}) {
@@ -191,6 +205,7 @@ final class BleRootBroker {
     } else {
       final transport = _binding._claimWorkerConnection(
         grant.target,
+        retained: approved.retained,
         path: grant.path,
         cutoff: open.cutoff,
         evidenceCutoff: open.evidenceCutoff,
@@ -288,6 +303,7 @@ final class _RootPreflight {
 
   final BleBridgeGrant grant;
   final Duration issuedAt;
+  BleSelectionScope? retained;
   bool committed = false;
 }
 

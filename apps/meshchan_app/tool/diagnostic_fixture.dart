@@ -134,6 +134,8 @@ final class _Storage implements CoreStorage {
   @override
   DraftRepository get drafts => inner.drafts;
   @override
+  ConnectionRepository get connections => inner.connections;
+  @override
   ProfileRepository get profiles => inner.profiles;
   @override
   SettingsRepository get settings => inner.settings;

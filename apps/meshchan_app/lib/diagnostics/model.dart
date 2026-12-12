@@ -85,6 +85,7 @@ final class DiagnosticsModel extends ParameterPreview {
       return;
     }
     final target = device.selectedTarget;
+    final source = device.selectedSource;
     if (target == null) {
       if (device.mode == DeviceConnectionMode.usb && device.usbReady) {
         actionFailure = const RuntimeFault(
@@ -114,6 +115,7 @@ final class DiagnosticsModel extends ParameterPreview {
       final current = _handle = runtime.startRecordedDiagnostic(
         target,
         request,
+        source: source,
       );
       frozenTarget = target;
       frozenRequest = request;

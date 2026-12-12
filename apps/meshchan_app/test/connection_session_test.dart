@@ -683,6 +683,77 @@ void main() {
       },
     );
   }
+  for (final recording in [false, true]) {
+    test(
+      'Reject cached start until edit failure arrives recording=$recording',
+      () async {
+        final f = _Fixture();
+        await f.start();
+        await f.session.confirmTcp();
+        final source = f.session.source!;
+        final target = f.session.target!;
+        f.control.send(_Action.holdChange);
+        f.control.send(_Action.holdReply);
+        final change = expectLater(
+          f.session.save(_tcp, id: f.b),
+          throwsA(
+            isA<RuntimeFault>().having(
+              (e) => e.core,
+              'reason',
+              CoreErrorCode.storageWriteFailed,
+            ),
+          ),
+        );
+        expect(await f.next(), 'waiting');
+        f.control.send(_Action.fail);
+        expect(await f.next(), 'held');
+        Future<void> start() => recording
+            ? f.runtime
+                  .startRecordedDiagnostic(
+                    target,
+                    diagnosticRequest(),
+                    source: source,
+                  )
+                  .accepted
+            : f.runtime
+                  .startDeviceCheck(
+                    target,
+                    const DeviceCheckOptions(),
+                    source: source,
+                  )
+                  .accepted;
+        try {
+          expect(f.session.phase, ConnectionPhase.changing);
+          await expectLater(
+            start(),
+            throwsA(
+              isA<RuntimeFault>().having(
+                (e) => e.host,
+                'reason',
+                CoordinationFault.staleRequest,
+              ),
+            ),
+          );
+        } finally {
+          f.control.send(_Action.deliver);
+          await change;
+        }
+        expect(f.session.source, source);
+        expect(f.session.target, target);
+        f.control.send(_Action.counts);
+        expect(await f.next(), [0, 0]);
+        await start();
+        await deviceState(
+          f.runtime,
+          (s) => recording
+              ? s.operation?.done == true
+              : s.deviceCheck?.settled == true,
+        );
+        await f.verify(f.b, counts: [0, 1, 1, 1], runs: recording ? 1 : 0);
+      },
+    );
+  }
+
   test('Known edit failure resumes only an already published choice', () async {
     final f = _Fixture();
     await f.start();

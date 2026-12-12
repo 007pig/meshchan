@@ -784,6 +784,16 @@ final class RuntimeController implements AppRuntime {
         const RuntimeFault(host: CoordinationFault.staleRequest),
       );
     }
+    // The worker can finish a failed edit before its reply restores the
+    // session's selection. Cached credentials cannot bridge that gap.
+    if (request is DeviceStartRequest &&
+        request.source != null &&
+        (request.source != connections.source ||
+            request.target != connections.target)) {
+      return Future.error(
+        const RuntimeFault(host: CoordinationFault.staleRequest),
+      );
+    }
     if (deviceRequest) _deviceRequestPending = true;
     final reply = switch (request) {
       RefreshDevicePorts() => _refreshPorts(request),

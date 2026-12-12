@@ -268,6 +268,61 @@ void main() {
     },
   );
 
+  test(
+    'Switching to TCP retires an admitted BLE scan awaiting activation',
+    () async {
+      final fixture = _RuntimeFixture();
+      await fixture.start();
+      final runtime = fixture.runtime;
+      final device = fixture.quit.device;
+      final connections = runtime.connections;
+      final tcp = await connections.save(
+        TcpConnectionContent(name: 'TCP', host: 'fixture.invalid', port: 1234),
+      );
+      final ble = await connections.save(BleConnectionContent(name: 'BLE'));
+      await connections.read(ble.id);
+      await device.scanBle();
+      final activation = await fixture.request('activate');
+      expect(device.bleSnapshot!.phase, BleDiscoveryPhase.waitingForAdapter);
+      await connections.read(tcp.id);
+      expect(device.mode, DeviceConnectionMode.tcp);
+      // Releasing an unsubmitted scan must not wait for the adapter reply.
+      await fixture.waitFree();
+      await connections.confirmTcp();
+      expect(device.canCheck, isTrue);
+      activation.reply(_ready);
+      await runtime.request(const GetStatus());
+      if (fixture.backend.hasWaitingRequest) {
+        final start = await fixture.request('scanStart');
+        final generation = (start.call.arguments as Map)['generation'] as int;
+        start.reply();
+        runtime.stopBleScan();
+        (await fixture.stopAtChannel(generation)).reply(_released);
+        fail('Superseded activation started a native scan');
+      }
+      expect(runtime.deviceMutationOpen, isTrue);
+    },
+  );
+
+  test('Deleting the BLE candidate stops an active native scan', () async {
+    final fixture = _RuntimeFixture();
+    await fixture.start();
+    final runtime = fixture.runtime;
+    final connections = runtime.connections;
+    final ble = await connections.save(BleConnectionContent(name: 'BLE'));
+    await connections.read(ble.id);
+    await fixture.quit.device.scanBle();
+    final generation = await fixture.startAtChannel();
+    await connections.delete(ble.id);
+    final stop = await fixture.stopAtChannel(generation);
+    expect(runtime.snapshot.gate, DeviceGateState.occupied);
+    expect(runtime.deviceMutationOpen, isFalse);
+    stop.reply(_released);
+    await fixture.waitFree();
+    expect(runtime.deviceMutationOpen, isTrue);
+    expect(fixture.backend.hasWaitingRequest, isFalse);
+  });
+
   for (final manual in [false, true]) {
     test(
       'Superseded BLE scan grant returns the lease before activation, manual=$manual',

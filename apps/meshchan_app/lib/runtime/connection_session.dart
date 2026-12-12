@@ -121,12 +121,19 @@ final class ConnectionSession {
     }
   }
 
-  void _install(ConnectionValue value) {
+  void _invalidateDiscovery() {
     ++_discoveryGeneration;
+    _usbPath = null;
+    // The generation check fences pending grants. An admitted scan also
+    // needs to stop, even if adapter activation has not returned yet.
+    _runtime._ble?.stop();
+    _scan = null;
+  }
+
+  void _install(ConnectionValue value) {
+    _invalidateDiscovery();
     _candidate = value.record;
     _revision = value.revision;
-    _usbPath = null;
-    _scan = null;
     _phase = candidate == null
         ? ConnectionPhase.invalidated
         : ConnectionPhase.pending;
@@ -300,13 +307,11 @@ final class ConnectionSession {
 
   Future<WithdrawalOrder>? _reset(ConnectionPhase next) {
     ++_load;
-    ++_discoveryGeneration;
+    _invalidateDiscovery();
     _changedDuringLoad.clear();
     _candidate = null;
     _failure = null;
     _phase = next;
-    _usbPath = null;
-    _scan = null;
     _notify();
     return _drop();
   }

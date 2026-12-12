@@ -305,6 +305,10 @@ void main() {
       f.session.confirmUsb(_path),
       throwsA(isA<RuntimeFault>()),
     );
+    f.device.select(_path);
+    await f.blocked();
+    expect(f.device.stale, isTrue);
+    expect(f.session.candidate?.id, f.b);
     await f.verify(f.b, counts: [3, 0]);
   });
 
@@ -327,7 +331,36 @@ void main() {
       f.session.confirmUsb(_path),
       throwsA(isA<RuntimeFault>()),
     );
+    f.device.select(_path);
+    await f.blocked();
+    expect(f.device.stale, isTrue);
+    expect(f.session.candidate?.id, f.b);
     await f.verify(f.b, counts: [2, 0]);
+  });
+
+  test('Direct Refresh supersedes manual USB metadata even with the same request generation', () async {
+    final f = _Fixture();
+    await f.start();
+    f.device.selectMode(DeviceConnectionMode.usb);
+    await f.device.refresh();
+    f.device.select(_path);
+    expect(f.device.canCheck, isTrue);
+    f.control.send(_Action.holdReply);
+    final pending = f.runtime.refreshDevicePorts(f.device.listGeneration);
+    expect(await f.next(), 'held');
+    final suspended = f.device.selectedTarget == null;
+    f.control.send(_Action.deliver);
+    final result = await pending;
+    expect(result.ports.single.path, _path);
+    expect(suspended, isTrue);
+    f.device.select(_path);
+    await f.blocked();
+    await f.device.refresh();
+    expect(f.device.stale, isFalse);
+    f.device.select(_path);
+    expect(f.device.canCheck, isTrue);
+    expect(f.diagnostics.canStart, isTrue);
+    await f.verify(f.a, counts: [3, 0]);
   });
 
   for (final restore in [false, true]) {

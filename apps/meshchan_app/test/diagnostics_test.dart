@@ -137,10 +137,15 @@ void main() {
     expect(m.canStart, false);
     select();
     expect(m.canStart, true);
-    d.stale = true;
+    r.failure = const DeviceFailure('enumerationFailed');
+    await d.refresh();
+    expect(d.stale, isTrue);
     await m.startDiagnostic();
     expect(r.diagnosticStarts, 0);
-    d.stale = false;
+    r.failure = null;
+    r.ports = d.ports;
+    await d.refresh();
+    expect(d.stale, isFalse);
     m.mode = ContentMode.text;
     m.content.text = '';
     final start = m.startDiagnostic();

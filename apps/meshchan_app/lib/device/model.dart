@@ -62,8 +62,12 @@ final class DeviceModel extends ChangeNotifier {
   };
   DeviceFailure? refreshFailure;
   RuntimeFault? actionFailure;
-  bool refreshing = false, listed = false, stale = false, starting = false;
+  bool refreshing = false, listed = false, starting = false;
   int listGeneration = 0;
+  int? _listedRefresh = 0;
+  int get _currentRefresh =>
+      connections?.usbRefreshGeneration ?? listGeneration;
+  bool get stale => listed && _listedRefresh != _currentRefresh;
   DeviceCheckHandle? handle;
   int? cancelRequested;
   RuntimeFault? checkRequestFailure, cancelFailure;
@@ -247,7 +251,10 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   void select(String path) {
-    if (!canAccess || !allowAction() || !ports.any((p) => p.path == path)) {
+    if (stale ||
+        !canAccess ||
+        !allowAction() ||
+        !ports.any((p) => p.path == path)) {
       return;
     }
     connections?.useManual();
@@ -306,18 +313,23 @@ final class DeviceModel extends ChangeNotifier {
     refreshing = true;
     // Keep old metadata for display, but only a current successful Refresh
     // can authorize it again, including after a switch back to manual USB.
-    stale = listed;
+    _listedRefresh = null;
     actionFailure = null;
     _notify();
     try {
-      final result = await runtime.refreshDevicePorts(generation);
-      if (discovery != connections?.discoveryGeneration ||
+      final pending = runtime.refreshDevicePorts(generation);
+      // Admission advances the shared counter synchronously. A later direct
+      // request must never confer its authority on this model's older list.
+      final refresh = _currentRefresh;
+      final result = await pending;
+      if (refresh != _currentRefresh ||
+          discovery != connections?.discoveryGeneration ||
           result.generation != listGeneration) {
         return;
       }
       refreshFailure = result.failure;
       if (result.failure == null) {
-        stale = false;
+        _listedRefresh = refresh;
         ports = result.ports;
         listed = true;
         if (!available) selected = null;

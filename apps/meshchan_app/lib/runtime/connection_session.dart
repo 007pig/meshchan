@@ -31,6 +31,9 @@ final class ConnectionSession {
   RuntimeFault? get failure => _failure;
   ConnectionTarget? _selection;
   SavedSource? _source;
+  // Caller-provided Refresh numbers can repeat across entry points.
+  int _usbRefreshGeneration = 0;
+  int get usbRefreshGeneration => _usbRefreshGeneration;
   String? _usbPath;
   int? _scan;
   final _writes = <LocalId>{};
@@ -311,6 +314,7 @@ final class ConnectionSession {
   Future<WithdrawalOrder>? useManual() => _reset(ConnectionPhase.manual);
 
   SavedConnection? _refreshing() {
+    ++_usbRefreshGeneration;
     final row = candidate;
     if (row?.content is! UsbConnectionContent) return null;
     _usbPath = null;

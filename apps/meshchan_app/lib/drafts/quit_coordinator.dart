@@ -50,8 +50,7 @@ final class DraftQuitCoordinator {
       return false;
     }
     final connection = device.connectionEditor;
-    if (connection.editing ||
-        connection.pending ||
+    if (connection.needsDepartureDecision ||
         connection.confirming ||
         connection.deciding) {
       return connection.leave(show);
@@ -124,7 +123,7 @@ final class DraftQuitCoordinator {
     try {
       // Connection writes use ordinary admission. Resolve this editor before
       // the draft decision pauses it, keeping the shared Quit attempt active.
-      if (connection.editing || connection.pending) {
+      if (connection.needsDepartureDecision) {
         final show = prompt;
         if (show == null || !await connection.leave(show)) return false;
       }

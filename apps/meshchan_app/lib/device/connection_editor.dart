@@ -41,6 +41,10 @@ final class ConnectionEditor extends ChangeNotifier {
 
   bool editing = false, deciding = false, confirming = false;
   bool unknown = false;
+  bool _unknownAcknowledged = false;
+  // A timed-out delete leaves neither an open form nor a pending Future.
+  bool get needsDepartureDecision =>
+      editing || pending || (unknown && !_unknownAcknowledged);
   Future<bool>? _write;
   bool get pending => _write != null;
   bool get composing => _fields.any(
@@ -325,7 +329,7 @@ final class ConnectionEditor extends ChangeNotifier {
 
   Future<bool> leave(LeavePrompt prompt) async {
     if (composing || confirming || deciding) return false;
-    if (!editing && !pending && !unknown) return true;
+    if (!needsDepartureDecision) return true;
     deciding = true;
     _notify();
     try {
@@ -339,6 +343,8 @@ final class ConnectionEditor extends ChangeNotifier {
           return false;
         }
         if (choice == LeaveChoice.save) return await _save() && !editing;
+        // Discard acknowledges the warning without making retries safe.
+        if (unknown) _unknownAcknowledged = true;
       }
       editing = false;
       if (!unknown) notice = null;

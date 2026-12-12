@@ -318,12 +318,50 @@ void main() {
       );
     }
   }
+  testWidgets(
+    'Quit blocks device work during an unrelated save until failure',
+    (tester) async {
+      final f = _Actions(tester);
+      await f.start();
+      await f.select();
+      final device = f.ui.quit.device;
+      final source = f.session.source;
+      f.send(ConnectionAction.holdChange);
+      await f.mutate(delete: false);
+      await f.receive('waiting');
+      expect(device.canCheck, isTrue);
+      final quit = f.ui.quit.requestQuit();
+      await tester.pump();
+      expect(f.runtime.ordinaryAdmissionOpen, isTrue);
+      expect(device.canCheck, isFalse);
+      expect(device.canDiscover, isFalse);
+      expect(f.ui.quit.diagnostics.canStart, isFalse);
+      await device.check();
+      await device.refresh();
+      await f.ui.quit.diagnostics.startDiagnostic();
+      expect(f.runtime.snapshot.deviceCheck, isNull);
+      expect(f.runtime.snapshot.operation, isNull);
+      f.send(ConnectionAction.fail);
+      await f.idle();
+      expect(await quit, isFalse);
+      expect(f.session.source, source);
+      expect(device.canCheck, isTrue);
+      expect(device.canDiscover, isTrue);
+      expect(f.ui.quit.diagnostics.canStart, isTrue);
+      await f.ui.tap('save');
+      await f.idle();
+      await f.finish(f.a);
+    },
+  );
+
   for (final fromQuit in [false, true]) {
     testWidgets('Quit waits for the connection save, from dialog=$fromQuit', (
       tester,
     ) async {
       final f = _Actions(tester);
       await f.start();
+      await f.open(f.b);
+      expect(f.ui.quit.device.canConfirm, isTrue);
       await f.ui.tap('edit', f.a);
       await f.ui.enter('name', 'Final edit');
       f.send(ConnectionAction.holdChange);
@@ -338,6 +376,9 @@ void main() {
       expect(allowed, isNull);
       expect(f.editor.pending, isTrue);
       expect(f.runtime.ordinaryAdmissionOpen, isTrue);
+      expect(f.ui.quit.device.canConfirm, isFalse);
+      await f.ui.quit.device.confirm(f.session.candidate!);
+      expect(f.session.phase, ConnectionPhase.pending);
       f.send(ConnectionAction.proceed);
       await f.ui.until(() => allowed != null);
       expect(await quit, isTrue);
@@ -399,6 +440,45 @@ void main() {
       await f.finish(f.b);
     });
   }
+  testWidgets('A lost delete reply requires acknowledgment before departure', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.open(f.b);
+    await f.select();
+    f.send(ConnectionAction.holdReply);
+    await f.mutate(delete: true);
+    await f.receive('held');
+    await tester.pump(f.runtime.deadline);
+    await f.ui.until(() => f.editor.unknown);
+    expect(f.editor.editing, isFalse);
+    expect(f.editor.pending, isFalse);
+
+    await f.ui.click(find.text('Diagnostics').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Write result unknown'), findsOneWidget);
+    await f.ui.click(find.text('Continue editing'));
+    await tester.pumpAndSettle();
+    final quit = f.ui.quit.requestQuit();
+    await tester.pumpAndSettle();
+    expect(find.text('Write result unknown'), findsOneWidget);
+    expect(find.text('Save'), findsNothing);
+    await f.ui.click(find.text('Continue editing'));
+    await tester.pumpAndSettle();
+    expect(await quit, isFalse);
+
+    await f.ui.click(find.text('Diagnostics').first);
+    await tester.pumpAndSettle();
+    await f.ui.click(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(find.text('Start and record'), findsOneWidget);
+    expect(f.editor.unknown, isTrue);
+    expect(f.editor.locked, isTrue);
+    expect(f.editor.needsDepartureDecision, isFalse);
+    await f.finish(null);
+  });
+
   testWidgets('A lost edit reply stays unknown until an independent reopen', (
     tester,
   ) async {

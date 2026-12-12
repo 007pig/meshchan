@@ -211,6 +211,7 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   bool get canAccess =>
+      !connectionEditor.quitting &&
       (_controller?.deviceMutationOpen ?? runtime.ordinaryAdmissionOpen) &&
       snapshot.gate == DeviceGateState.free &&
       !refreshing &&

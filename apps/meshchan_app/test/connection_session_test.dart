@@ -238,6 +238,42 @@ class _Fixture {
 }
 
 void main() {
+  for (final result in [_Action.emptyPorts, _Action.failPorts, null]) {
+    test(
+      'Superseded manual USB Refresh cannot revive a port after ${result?.name ?? 'manual reentry'}',
+      () async {
+        final f = _Fixture();
+        await f.start();
+        f.device.selectMode(DeviceConnectionMode.usb);
+        await f.device.refresh();
+        f.device.select(_path);
+        expect(f.device.canCheck, isTrue);
+        if (result != null) f.control.send(result);
+        f.control.send(_Action.holdReply);
+        final refresh = f.device.refresh();
+        expect(await f.next(), 'held');
+        expect(f.device.stale, isTrue);
+        await f.session.read(f.b);
+        expect(f.device.mode, DeviceConnectionMode.tcp);
+        if (result == null) await f.session.useManual();
+        f.control.send(_Action.deliver);
+        await refresh;
+        expect(f.device.refreshFailure, isNull);
+        f.device.selectMode(DeviceConnectionMode.usb);
+        expect(f.device.selectedTarget, isNull);
+        expect(f.device.stale, isTrue);
+        await f.blocked();
+        if (result == null) {
+          await f.device.refresh();
+          expect(f.device.stale, isFalse);
+          f.device.select(_path);
+          expect(f.device.canCheck, isTrue);
+        }
+        await f.verify(f.a, counts: [result == null ? 3 : 2, 0]);
+      },
+    );
+  }
+
   test('Raw Refresh withdraws a saved USB choice before the reply', () async {
     final f = _Fixture();
     await f.start();

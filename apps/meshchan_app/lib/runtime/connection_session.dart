@@ -17,6 +17,10 @@ final class ConnectionSession {
   ConnectionSession._(this._runtime);
   final RuntimeController _runtime;
   int _load = 0, _list = 0, _revision = 0;
+  // Manual -> saved -> manual must invalidate discovery even though the
+  // candidate is null at both ends of the request.
+  int _discoveryGeneration = 0;
+  int get discoveryGeneration => _discoveryGeneration;
   SavedConnection? _candidate;
   SavedConnection? get candidate => _candidate;
   ConnectionPage? _page;
@@ -115,6 +119,7 @@ final class ConnectionSession {
   }
 
   void _install(ConnectionValue value) {
+    ++_discoveryGeneration;
     _candidate = value.record;
     _revision = value.revision;
     _usbPath = null;
@@ -292,6 +297,7 @@ final class ConnectionSession {
 
   Future<WithdrawalOrder>? _reset(ConnectionPhase next) {
     ++_load;
+    ++_discoveryGeneration;
     _changedDuringLoad.clear();
     _candidate = null;
     _failure = null;

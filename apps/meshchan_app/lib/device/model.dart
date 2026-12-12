@@ -260,9 +260,11 @@ final class DeviceModel extends ChangeNotifier {
     final controller = _controller;
     if (controller == null || !canScanBle) return;
     actionFailure = null;
+    final generation = controller.connections.discoveryGeneration;
     try {
       await controller.startBleScan();
     } catch (error) {
+      if (generation != controller.connections.discoveryGeneration) return;
       final failure = RuntimeFault.from(error);
       if (failure.host != CoordinationFault.stopped) actionFailure = failure;
     }
@@ -299,28 +301,30 @@ final class DeviceModel extends ChangeNotifier {
 
   Future<void> refresh() async {
     if (!canAccess || !allowAction()) return;
-    final candidate = connections?.candidate;
+    final discovery = connections?.discoveryGeneration;
     final generation = ++listGeneration;
     refreshing = true;
+    // Keep old metadata for display, but only a current successful Refresh
+    // can authorize it again, including after a switch back to manual USB.
+    stale = listed;
     actionFailure = null;
     _notify();
     try {
       final result = await runtime.refreshDevicePorts(generation);
-      if (!identical(candidate, connections?.candidate) ||
+      if (discovery != connections?.discoveryGeneration ||
           result.generation != listGeneration) {
         return;
       }
       refreshFailure = result.failure;
-      stale = result.failure != null && listed;
       if (result.failure == null) {
+        stale = false;
         ports = result.ports;
         listed = true;
         if (!available) selected = null;
       }
     } catch (e) {
-      if (!identical(candidate, connections?.candidate)) return;
+      if (discovery != connections?.discoveryGeneration) return;
       actionFailure = RuntimeFault.from(e);
-      stale = listed;
     } finally {
       refreshing = false;
       _notify();

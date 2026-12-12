@@ -268,6 +268,72 @@ void main() {
     },
   );
 
+  for (final manual in [false, true]) {
+    test(
+      'Superseded BLE scan grant returns the lease before activation, manual=$manual',
+      () async {
+        final events = ReceivePort();
+        final messages = StreamIterator<Object?>(events);
+        addTearDown(() async {
+          await messages.cancel();
+          events.close();
+        });
+        final fixture = _RuntimeFixture(entry: _holdScanGrant(events.sendPort));
+        await fixture.start();
+        expect(await messages.moveNext(), isTrue);
+        final control = messages.current as SendPort;
+        final runtime = fixture.runtime;
+        final device = fixture.quit.device;
+        final connections = runtime.connections;
+        final tcp = await connections.save(
+          TcpConnectionContent(
+            name: 'TCP',
+            host: 'fixture.invalid',
+            port: 1234,
+          ),
+        );
+        final ble = await connections.save(BleConnectionContent(name: 'BLE'));
+        if (!manual) await connections.read(ble.id);
+        final scanning = device.scanBle();
+        expect(await messages.moveNext(), isTrue);
+        expect(messages.current, isA<BleScanGranted>());
+        await connections.read(tcp.id);
+        expect(device.mode, DeviceConnectionMode.tcp);
+        // A manual selection has a null candidate on both sides of the switch.
+        if (manual) await connections.useManual();
+        control.send(_FixtureControl.grant);
+        await scanning;
+        await runtime.request(const GetStatus());
+        if (fixture.backend.hasWaitingRequest) {
+          (await fixture.request('activate')).fail('unexpected');
+          fail('A superseded scan activated the backend');
+        }
+        await fixture.waitFree();
+        expect(device.actionFailure, isNull);
+        expect(runtime.deviceMutationOpen, isTrue);
+        if (!manual) {
+          expect(connections.candidate!.id, tcp.id);
+          await connections.confirmTcp();
+          expect(device.canCheck, isTrue);
+        }
+        await connections.read(ble.id);
+        final fresh = device.scanBle();
+        expect(await messages.moveNext(), isTrue);
+        expect(messages.current, isA<BleScanGranted>());
+        control.send(_FixtureControl.grant);
+        final generation = await fixture.startAtChannel();
+        await fresh;
+        await fixture.advertise(generation);
+        device.stopBleScan();
+        (await fixture.stopAtChannel(generation)).reply(_released);
+        await fixture.waitFree();
+        await connections.confirmBle(device.bleSnapshot!.candidates.single.id);
+        expect((await connections.lastUsed()).id, ble.id);
+        expect((await runtime.shutdown()).canExit, isTrue);
+      },
+    );
+  }
+
   for (final freeze in [
     'pause',
     'pause-resume',

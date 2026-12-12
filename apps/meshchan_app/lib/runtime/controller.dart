@@ -247,7 +247,7 @@ final class RuntimeController implements AppRuntime {
     final scan = _bleRequest = _BleScanRequest(
       _nextId + 1,
       binding.newCutoff(),
-      connections.candidate,
+      connections.discoveryGeneration,
     );
     scan.timer = binding.scheduleCutoff(scan.cutoff, () {
       if (identical(_bleRequest, scan) && scan.lease == null) {
@@ -335,7 +335,10 @@ final class RuntimeController implements AppRuntime {
     if (scan?.requestId == grant.requestId) {
       scan!.lease = grant.lease;
       scan.timer?.cancel();
+      final current =
+          scan.discoveryGeneration == connections.discoveryGeneration;
       if (!scan.done &&
+          current &&
           binding != null &&
           ordinaryAdmissionOpen &&
           _snapshot.gate == DeviceGateState.occupied &&
@@ -353,9 +356,7 @@ final class RuntimeController implements AppRuntime {
           },
         );
         if (nativeScan != null) {
-          if (identical(scan.candidate, connections.candidate)) {
-            connections._scan = nativeScan;
-          }
+          connections._scan = nativeScan;
           scan.admitted.complete();
           _notifySession();
           return;
@@ -363,7 +364,9 @@ final class RuntimeController implements AppRuntime {
       }
       scan.reject(
         RuntimeFault(
-          host: !ordinaryAdmissionOpen
+          host: !current
+              ? CoordinationFault.staleRequest
+              : !ordinaryAdmissionOpen
               ? CoordinationFault.stopped
               : binding?.beforeCutoff(scan.cutoff) == false
               ? CoordinationFault.requestUnknown
@@ -1335,8 +1338,8 @@ final class _PreparingStart {
 }
 
 final class _BleScanRequest {
-  _BleScanRequest(this.requestId, this.cutoff, this.candidate);
-  final SavedConnection? candidate;
+  _BleScanRequest(this.requestId, this.cutoff, this.discoveryGeneration);
+  final int discoveryGeneration;
   final int requestId;
   final Duration cutoff;
   final admitted = Completer<void>();

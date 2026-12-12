@@ -103,3 +103,11 @@ export 'src/models/effective_parameters.dart'
         PingParameterRequest,
         RespondParameterRequest,
         EffectiveParameters;
+export 'src/models/saved_connection.dart'
+    show
+        ConnectionContent,
+        UsbConnectionContent,
+        TcpConnectionContent,
+        BleConnectionContent,
+        SavedConnection,
+        LastUsedConnection;

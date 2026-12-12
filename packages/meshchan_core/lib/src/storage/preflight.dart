@@ -76,7 +76,7 @@ void preflight(String path) {
         throw const CoreException(CoreErrorCode.databaseCorrupt);
       }
     } else {
-      _recognizeSchemaOne(connection, objects);
+      _recognizeSchema(connection, objects, version);
     }
   } catch (error) {
     failure = classifyStorageError(error, CoreErrorCode.storageOpenFailed);
@@ -106,14 +106,18 @@ void preflight(String path) {
 
 // Minimum structural recognition, not an integrity scan or row validation.
 // Types/nullability/PK order, all query indexes (including direction), and the
-// live settings FK must agree. Extra user objects are not a schema-1 database.
-void _recognizeSchemaOne(Database db, ResultSet objects) {
-  const columns = <String, String>{
+// live references must agree with the physical version before writable open.
+void _recognizeSchema(Database db, ResultSet objects, int version) {
+  final columns = <String, String>{
     'stored_drafts': 'id:T!1 title:T!0 body:T!0 created_at_us:I!0 updated_at_us:I!0 revision:I!0',
     'stored_profiles': 'id:T!1 name:T!0 port_hint:T?0 operation:T!0 parameters_json:T!0 updated_at_us:I!0',
     'stored_settings':
         'singleton:I!1 default_profile_id:T?0 diagnostic_history_limit:I!0',
     'stored_runs': 'run_id:T!1 operation:T!0 app_version:T!0 profile_id:T?0 configuration_json:T!0 prepared_at_us:I!0 logical_ended_at_us:I?0 record_state:T!0 result_json:T?0 cleanup_json:T!0 recovered_at_us:I?0 recovery_reason:T?0 summary_format_version:I!0',
+    if (version == 2) ...{
+      'stored_connections': 'id:T!1 name:T!0 transport:T!0 port_path:T?0 host:T?0 port:I?0 hint:T?0',
+      'stored_selection': 'singleton:I!1 connection_id:T?0',
+    },
   };
   const indexes = <String, String>{
     'drafts_updated': 'stored_drafts:updated_at_us- id-',
@@ -128,9 +132,17 @@ void _recognizeSchemaOne(Database db, ResultSet objects) {
     if (!value) throw const CoreException(CoreErrorCode.databaseCorrupt);
   }
 
-  check(objects.length == columns.length + indexes.length);
+  final expected = {
+    for (final table in columns.keys) table: 'table',
+    for (final index in indexes.keys) index: 'index',
+  };
+  check(objects.length == expected.length);
+  for (final row in objects) {
+    check(expected[row['name']] == row['type']);
+  }
   for (final entry in columns.entries) {
-    final info = db.select('PRAGMA table_info("${entry.key}")');
+    final info = db.select('PRAGMA table_xinfo("${entry.key}")');
+    check(info.every((row) => row['hidden'] == 0));
     final shape = info
         .map(
           (r) =>
@@ -142,30 +154,44 @@ void _recognizeSchemaOne(Database db, ResultSet objects) {
         )
         .join(' ');
     check(shape == entry.value);
+    final reference = switch (entry.key) {
+      'stored_settings' => ('default_profile_id', 'stored_profiles'),
+      'stored_selection' => ('connection_id', 'stored_connections'),
+      _ => null,
+    };
+    final fk = db.select('PRAGMA foreign_key_list("${entry.key}")');
+    if (reference == null) {
+      check(fk.isEmpty);
+    } else {
+      check(
+        fk.length == 1 &&
+            fk.single['from'] == reference.$1 &&
+            fk.single['table'] == reference.$2 &&
+            fk.single['to'] == 'id' &&
+            fk.single['on_delete'] == 'SET NULL' &&
+            fk.single['on_update'] == 'NO ACTION',
+      );
+    }
   }
   for (final entry in indexes.entries) {
     final table = db.select(
-      "SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?",
+      '''
+      SELECT s.tbl_name FROM sqlite_schema s JOIN pragma_index_list(s.tbl_name) i
+        ON i.name = s.name
+      WHERE s.type = 'index' AND s.name = ? AND i."unique" = 0 AND i.partial = 0
+      ''',
       [entry.key],
     );
     check(table.length == 1);
     final info = db
         .select('PRAGMA index_xinfo("${entry.key}")')
         .where((r) => r['key'] == 1);
+    check(info.every((row) => row['coll'] == 'BINARY'));
     final shape = info
         .map((r) => '${r['name']}${r['desc'] == 1 ? '-' : '+'}')
         .join(' ');
     check('${table.single['tbl_name']}:$shape' == entry.value);
   }
-  final fk = db.select('PRAGMA foreign_key_list(stored_settings)');
-  check(
-    fk.length == 1 &&
-        fk.single['table'] == 'stored_profiles' &&
-        fk.single['from'] == 'default_profile_id' &&
-        fk.single['to'] == 'id' &&
-        fk.single['on_delete'] == 'SET NULL',
-  );
-  check(db.select('PRAGMA foreign_key_list(stored_runs)').isEmpty);
 }
 
 CoreException classifyStorageError(Object error, CoreErrorCode fallback) {

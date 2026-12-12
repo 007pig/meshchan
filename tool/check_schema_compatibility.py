@@ -26,11 +26,12 @@ def database_files(directory):
             for path in [directory / ('meshchan.sqlite' + suffix)]}
 
 
-def rows(directory):
+def rows(directory, *, expected_version=1):
     uri = (directory / 'meshchan.sqlite').resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        if db.execute('PRAGMA user_version').fetchone()[0] != 1:
-            raise ValueError('Expected real database schema 1')
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version != expected_version:
+            raise ValueError(f'Expected real database schema {expected_version}, got {version}')
         return {table: db.execute('SELECT * FROM ' + table + ' ORDER BY 1').fetchall()
                 for table in ('stored_drafts', 'stored_profiles', 'stored_settings', 'stored_runs')}
 
@@ -74,7 +75,7 @@ def main():
     checks.check('new product business commit into legacy file', [str(product), '--data-dir', str(legacy),
         'draft', 'create', '--body=new ' + args.expected_version + ' 中文😀', '--json'], folder, out='')
     nonempty_history_checks(checks, 'schema compatibility', [str(product)], folder, legacy, args.expected_version)
-    after = rows(legacy)
+    after = rows(legacy, expected_version=2)
     for table, existing in before.items():
         if any(row not in after[table] for row in existing):
             raise ValueError('Upgrade changed old row bytes/IDs/revision/times/configuration: ' + table)
@@ -89,8 +90,8 @@ def main():
         path = target / 'meshchan.sqlite'
         if name == 'future':
             shutil.copy2(legacy / path.name, path)
-            with sqlite3.connect(path) as db:
-                db.execute('PRAGMA user_version=2')
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('PRAGMA user_version=3')
         else:
             path.write_bytes(b'controlled corrupt database\x00')
         previous = database_files(target)
@@ -113,7 +114,8 @@ def main():
         'productCompilationInputHashes': product_inputs(), 'oldDatabaseSha256': old_hash,
         'originalClosedFixture': str(folder / 'original closed fixture'),
         'newDatabaseSha256': digest(legacy / 'meshchan.sqlite'),
-        'preservedTables': list(before), 'oldAppVersion': '0.1.0-dev.2', 'newAppVersion': args.expected_version,
+        'oldUserVersion': 1, 'newUserVersion': 2, 'preservedTables': list(before),
+        'oldAppVersion': '0.1.0-dev.2', 'newAppVersion': args.expected_version,
         'recoveryRetention': 'No residual rows; limit 1000. Existing recovery/retention suites remain the separate contract gate.',
         'rejections': rejected, 'checks': checks.records,
         'verifiedUtc': datetime.datetime.now(datetime.timezone.utc).isoformat()})

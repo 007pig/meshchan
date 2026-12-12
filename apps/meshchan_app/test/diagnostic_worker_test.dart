@@ -261,7 +261,7 @@ void main() {
       'meshchan-typed-recording-',
     );
     // Produce closed historical records through the public recorder, then let
-    // the current App worker open the same schema-1 directory sequentially.
+    // the current App worker open the same directory sequentially.
     final historical = await CoreStorage.open(dataDirectory: dir);
     final historicalIds = <LocalId, String>{};
     for (final version in ['0.1.0-beta.1+5', '0.1.0-dev.3']) {

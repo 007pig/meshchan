@@ -1947,6 +1947,679 @@ class StoredRunsCompanion extends UpdateCompanion<StoredRun> {
   }
 }
 
+class StoredConnections extends Table
+    with TableInfo<StoredConnections, StoredConnection> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  StoredConnections(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+    'id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+    $customConstraints: 'NOT NULL PRIMARY KEY CHECK (typeof(id) = \'text\' AND length(id) = 32 AND instr(id, char(0)) = 0 AND id NOT GLOB \'*[^0-9a-f]*\')',
+  );
+  static const VerificationMeta _nameMeta = const VerificationMeta('name');
+  late final GeneratedColumn<String> name = GeneratedColumn<String>(
+    'name',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+    $customConstraints: 'NOT NULL CHECK (typeof(name) = \'text\' AND trim(name, char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)) <> \'\')',
+  );
+  static const VerificationMeta _transportMeta = const VerificationMeta(
+    'transport',
+  );
+  late final GeneratedColumn<String> transport = GeneratedColumn<String>(
+    'transport',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+    $customConstraints: 'NOT NULL',
+  );
+  static const VerificationMeta _portPathMeta = const VerificationMeta(
+    'portPath',
+  );
+  late final GeneratedColumn<String> portPath = GeneratedColumn<String>(
+    'port_path',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    $customConstraints: '',
+  );
+  static const VerificationMeta _hostMeta = const VerificationMeta('host');
+  late final GeneratedColumn<String> host = GeneratedColumn<String>(
+    'host',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    $customConstraints: '',
+  );
+  static const VerificationMeta _portMeta = const VerificationMeta('port');
+  late final GeneratedColumn<int> port = GeneratedColumn<int>(
+    'port',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    $customConstraints: '',
+  );
+  static const VerificationMeta _hintMeta = const VerificationMeta('hint');
+  late final GeneratedColumn<String> hint = GeneratedColumn<String>(
+    'hint',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    $customConstraints: '',
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    id,
+    name,
+    transport,
+    portPath,
+    host,
+    port,
+    hint,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'stored_connections';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<StoredConnection> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('name')) {
+      context.handle(
+        _nameMeta,
+        name.isAcceptableOrUnknown(data['name']!, _nameMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_nameMeta);
+    }
+    if (data.containsKey('transport')) {
+      context.handle(
+        _transportMeta,
+        transport.isAcceptableOrUnknown(data['transport']!, _transportMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_transportMeta);
+    }
+    if (data.containsKey('port_path')) {
+      context.handle(
+        _portPathMeta,
+        portPath.isAcceptableOrUnknown(data['port_path']!, _portPathMeta),
+      );
+    }
+    if (data.containsKey('host')) {
+      context.handle(
+        _hostMeta,
+        host.isAcceptableOrUnknown(data['host']!, _hostMeta),
+      );
+    }
+    if (data.containsKey('port')) {
+      context.handle(
+        _portMeta,
+        port.isAcceptableOrUnknown(data['port']!, _portMeta),
+      );
+    }
+    if (data.containsKey('hint')) {
+      context.handle(
+        _hintMeta,
+        hint.isAcceptableOrUnknown(data['hint']!, _hintMeta),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  StoredConnection map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return StoredConnection(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}id'],
+      )!,
+      name: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}name'],
+      )!,
+      transport: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}transport'],
+      )!,
+      portPath: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}port_path'],
+      ),
+      host: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}host'],
+      ),
+      port: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}port'],
+      ),
+      hint: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}hint'],
+      ),
+    );
+  }
+
+  @override
+  StoredConnections createAlias(String alias) {
+    return StoredConnections(attachedDatabase, alias);
+  }
+
+  @override
+  List<String> get customConstraints => const [
+    'CHECK(transport = \'ble\' OR trim(coalesce(port_path, host, \'\'), char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)) <> \'\')',
+    'CHECK((transport = \'usb\' AND typeof(port_path) = \'text\' AND instr(port_path, char(0)) = 0 AND host IS NULL AND port IS NULL AND hint IS NULL)OR(transport = \'tcp\' AND typeof(host) = \'text\' AND instr(host, char(0)) = 0 AND typeof(port) = \'integer\' AND port BETWEEN 1 AND 65535 AND port_path IS NULL AND hint IS NULL)OR(transport = \'ble\' AND typeof(hint) IN (\'null\', \'text\') AND port_path IS NULL AND host IS NULL AND port IS NULL))',
+  ];
+  @override
+  bool get dontWriteConstraints => true;
+}
+
+class StoredConnection extends DataClass
+    implements Insertable<StoredConnection> {
+  final String id;
+  final String name;
+  final String transport;
+  final String? portPath;
+  final String? host;
+  final int? port;
+  final String? hint;
+  const StoredConnection({
+    required this.id,
+    required this.name,
+    required this.transport,
+    this.portPath,
+    this.host,
+    this.port,
+    this.hint,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    map['name'] = Variable<String>(name);
+    map['transport'] = Variable<String>(transport);
+    if (!nullToAbsent || portPath != null) {
+      map['port_path'] = Variable<String>(portPath);
+    }
+    if (!nullToAbsent || host != null) {
+      map['host'] = Variable<String>(host);
+    }
+    if (!nullToAbsent || port != null) {
+      map['port'] = Variable<int>(port);
+    }
+    if (!nullToAbsent || hint != null) {
+      map['hint'] = Variable<String>(hint);
+    }
+    return map;
+  }
+
+  StoredConnectionsCompanion toCompanion(bool nullToAbsent) {
+    return StoredConnectionsCompanion(
+      id: Value(id),
+      name: Value(name),
+      transport: Value(transport),
+      portPath: portPath == null && nullToAbsent
+          ? const Value.absent()
+          : Value(portPath),
+      host: host == null && nullToAbsent ? const Value.absent() : Value(host),
+      port: port == null && nullToAbsent ? const Value.absent() : Value(port),
+      hint: hint == null && nullToAbsent ? const Value.absent() : Value(hint),
+    );
+  }
+
+  factory StoredConnection.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return StoredConnection(
+      id: serializer.fromJson<String>(json['id']),
+      name: serializer.fromJson<String>(json['name']),
+      transport: serializer.fromJson<String>(json['transport']),
+      portPath: serializer.fromJson<String?>(json['port_path']),
+      host: serializer.fromJson<String?>(json['host']),
+      port: serializer.fromJson<int?>(json['port']),
+      hint: serializer.fromJson<String?>(json['hint']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'name': serializer.toJson<String>(name),
+      'transport': serializer.toJson<String>(transport),
+      'port_path': serializer.toJson<String?>(portPath),
+      'host': serializer.toJson<String?>(host),
+      'port': serializer.toJson<int?>(port),
+      'hint': serializer.toJson<String?>(hint),
+    };
+  }
+
+  StoredConnection copyWith({
+    String? id,
+    String? name,
+    String? transport,
+    Value<String?> portPath = const Value.absent(),
+    Value<String?> host = const Value.absent(),
+    Value<int?> port = const Value.absent(),
+    Value<String?> hint = const Value.absent(),
+  }) => StoredConnection(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    transport: transport ?? this.transport,
+    portPath: portPath.present ? portPath.value : this.portPath,
+    host: host.present ? host.value : this.host,
+    port: port.present ? port.value : this.port,
+    hint: hint.present ? hint.value : this.hint,
+  );
+  StoredConnection copyWithCompanion(StoredConnectionsCompanion data) {
+    return StoredConnection(
+      id: data.id.present ? data.id.value : this.id,
+      name: data.name.present ? data.name.value : this.name,
+      transport: data.transport.present ? data.transport.value : this.transport,
+      portPath: data.portPath.present ? data.portPath.value : this.portPath,
+      host: data.host.present ? data.host.value : this.host,
+      port: data.port.present ? data.port.value : this.port,
+      hint: data.hint.present ? data.hint.value : this.hint,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('StoredConnection(')
+          ..write('id: $id, ')
+          ..write('name: $name, ')
+          ..write('transport: $transport, ')
+          ..write('portPath: $portPath, ')
+          ..write('host: $host, ')
+          ..write('port: $port, ')
+          ..write('hint: $hint')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(id, name, transport, portPath, host, port, hint);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is StoredConnection &&
+          other.id == this.id &&
+          other.name == this.name &&
+          other.transport == this.transport &&
+          other.portPath == this.portPath &&
+          other.host == this.host &&
+          other.port == this.port &&
+          other.hint == this.hint);
+}
+
+class StoredConnectionsCompanion extends UpdateCompanion<StoredConnection> {
+  final Value<String> id;
+  final Value<String> name;
+  final Value<String> transport;
+  final Value<String?> portPath;
+  final Value<String?> host;
+  final Value<int?> port;
+  final Value<String?> hint;
+  final Value<int> rowid;
+  const StoredConnectionsCompanion({
+    this.id = const Value.absent(),
+    this.name = const Value.absent(),
+    this.transport = const Value.absent(),
+    this.portPath = const Value.absent(),
+    this.host = const Value.absent(),
+    this.port = const Value.absent(),
+    this.hint = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  StoredConnectionsCompanion.insert({
+    required String id,
+    required String name,
+    required String transport,
+    this.portPath = const Value.absent(),
+    this.host = const Value.absent(),
+    this.port = const Value.absent(),
+    this.hint = const Value.absent(),
+    this.rowid = const Value.absent(),
+  }) : id = Value(id),
+       name = Value(name),
+       transport = Value(transport);
+  static Insertable<StoredConnection> custom({
+    Expression<String>? id,
+    Expression<String>? name,
+    Expression<String>? transport,
+    Expression<String>? portPath,
+    Expression<String>? host,
+    Expression<int>? port,
+    Expression<String>? hint,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (name != null) 'name': name,
+      if (transport != null) 'transport': transport,
+      if (portPath != null) 'port_path': portPath,
+      if (host != null) 'host': host,
+      if (port != null) 'port': port,
+      if (hint != null) 'hint': hint,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  StoredConnectionsCompanion copyWith({
+    Value<String>? id,
+    Value<String>? name,
+    Value<String>? transport,
+    Value<String?>? portPath,
+    Value<String?>? host,
+    Value<int?>? port,
+    Value<String?>? hint,
+    Value<int>? rowid,
+  }) {
+    return StoredConnectionsCompanion(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      transport: transport ?? this.transport,
+      portPath: portPath ?? this.portPath,
+      host: host ?? this.host,
+      port: port ?? this.port,
+      hint: hint ?? this.hint,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (name.present) {
+      map['name'] = Variable<String>(name.value);
+    }
+    if (transport.present) {
+      map['transport'] = Variable<String>(transport.value);
+    }
+    if (portPath.present) {
+      map['port_path'] = Variable<String>(portPath.value);
+    }
+    if (host.present) {
+      map['host'] = Variable<String>(host.value);
+    }
+    if (port.present) {
+      map['port'] = Variable<int>(port.value);
+    }
+    if (hint.present) {
+      map['hint'] = Variable<String>(hint.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('StoredConnectionsCompanion(')
+          ..write('id: $id, ')
+          ..write('name: $name, ')
+          ..write('transport: $transport, ')
+          ..write('portPath: $portPath, ')
+          ..write('host: $host, ')
+          ..write('port: $port, ')
+          ..write('hint: $hint, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class StoredSelection extends Table
+    with TableInfo<StoredSelection, StoredSelectionData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  StoredSelection(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _singletonMeta = const VerificationMeta(
+    'singleton',
+  );
+  late final GeneratedColumn<int> singleton = GeneratedColumn<int>(
+    'singleton',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    $customConstraints: 'NOT NULL PRIMARY KEY CHECK (singleton = 1)',
+  );
+  static const VerificationMeta _connectionIdMeta = const VerificationMeta(
+    'connectionId',
+  );
+  late final GeneratedColumn<String> connectionId = GeneratedColumn<String>(
+    'connection_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    $customConstraints: 'REFERENCES stored_connections(id)ON DELETE SET NULL',
+  );
+  @override
+  List<GeneratedColumn> get $columns => [singleton, connectionId];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'stored_selection';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<StoredSelectionData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('singleton')) {
+      context.handle(
+        _singletonMeta,
+        singleton.isAcceptableOrUnknown(data['singleton']!, _singletonMeta),
+      );
+    }
+    if (data.containsKey('connection_id')) {
+      context.handle(
+        _connectionIdMeta,
+        connectionId.isAcceptableOrUnknown(
+          data['connection_id']!,
+          _connectionIdMeta,
+        ),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {singleton};
+  @override
+  StoredSelectionData map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return StoredSelectionData(
+      singleton: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}singleton'],
+      )!,
+      connectionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}connection_id'],
+      ),
+    );
+  }
+
+  @override
+  StoredSelection createAlias(String alias) {
+    return StoredSelection(attachedDatabase, alias);
+  }
+
+  @override
+  bool get dontWriteConstraints => true;
+}
+
+class StoredSelectionData extends DataClass
+    implements Insertable<StoredSelectionData> {
+  final int singleton;
+  final String? connectionId;
+  const StoredSelectionData({required this.singleton, this.connectionId});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['singleton'] = Variable<int>(singleton);
+    if (!nullToAbsent || connectionId != null) {
+      map['connection_id'] = Variable<String>(connectionId);
+    }
+    return map;
+  }
+
+  StoredSelectionCompanion toCompanion(bool nullToAbsent) {
+    return StoredSelectionCompanion(
+      singleton: Value(singleton),
+      connectionId: connectionId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(connectionId),
+    );
+  }
+
+  factory StoredSelectionData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return StoredSelectionData(
+      singleton: serializer.fromJson<int>(json['singleton']),
+      connectionId: serializer.fromJson<String?>(json['connection_id']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'singleton': serializer.toJson<int>(singleton),
+      'connection_id': serializer.toJson<String?>(connectionId),
+    };
+  }
+
+  StoredSelectionData copyWith({
+    int? singleton,
+    Value<String?> connectionId = const Value.absent(),
+  }) => StoredSelectionData(
+    singleton: singleton ?? this.singleton,
+    connectionId: connectionId.present ? connectionId.value : this.connectionId,
+  );
+  StoredSelectionData copyWithCompanion(StoredSelectionCompanion data) {
+    return StoredSelectionData(
+      singleton: data.singleton.present ? data.singleton.value : this.singleton,
+      connectionId: data.connectionId.present
+          ? data.connectionId.value
+          : this.connectionId,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('StoredSelectionData(')
+          ..write('singleton: $singleton, ')
+          ..write('connectionId: $connectionId')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(singleton, connectionId);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is StoredSelectionData &&
+          other.singleton == this.singleton &&
+          other.connectionId == this.connectionId);
+}
+
+class StoredSelectionCompanion extends UpdateCompanion<StoredSelectionData> {
+  final Value<int> singleton;
+  final Value<String?> connectionId;
+  const StoredSelectionCompanion({
+    this.singleton = const Value.absent(),
+    this.connectionId = const Value.absent(),
+  });
+  StoredSelectionCompanion.insert({
+    this.singleton = const Value.absent(),
+    this.connectionId = const Value.absent(),
+  });
+  static Insertable<StoredSelectionData> custom({
+    Expression<int>? singleton,
+    Expression<String>? connectionId,
+  }) {
+    return RawValuesInsertable({
+      if (singleton != null) 'singleton': singleton,
+      if (connectionId != null) 'connection_id': connectionId,
+    });
+  }
+
+  StoredSelectionCompanion copyWith({
+    Value<int>? singleton,
+    Value<String?>? connectionId,
+  }) {
+    return StoredSelectionCompanion(
+      singleton: singleton ?? this.singleton,
+      connectionId: connectionId ?? this.connectionId,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (singleton.present) {
+      map['singleton'] = Variable<int>(singleton.value);
+    }
+    if (connectionId.present) {
+      map['connection_id'] = Variable<String>(connectionId.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('StoredSelectionCompanion(')
+          ..write('singleton: $singleton, ')
+          ..write('connectionId: $connectionId')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$CoreDatabase extends GeneratedDatabase {
   _$CoreDatabase(QueryExecutor e) : super(e);
   late final StoredDrafts storedDrafts = StoredDrafts(this);
@@ -1977,6 +2650,8 @@ abstract class _$CoreDatabase extends GeneratedDatabase {
     'runs_operation_state',
     'CREATE INDEX runs_operation_state ON stored_runs (operation, record_state, prepared_at_us DESC, run_id DESC)',
   );
+  late final StoredConnections storedConnections = StoredConnections(this);
+  late final StoredSelection storedSelection = StoredSelection(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -1992,6 +2667,8 @@ abstract class _$CoreDatabase extends GeneratedDatabase {
     runsOperation,
     runsState,
     runsOperationState,
+    storedConnections,
+    storedSelection,
   ];
   @override
   StreamQueryUpdateRules get streamUpdateRules => const StreamQueryUpdateRules([
@@ -2001,6 +2678,13 @@ abstract class _$CoreDatabase extends GeneratedDatabase {
         limitUpdateKind: UpdateKind.delete,
       ),
       result: [TableUpdate('stored_settings', kind: UpdateKind.update)],
+    ),
+    WritePropagation(
+      on: TableUpdateQuery.onTableName(
+        'stored_connections',
+        limitUpdateKind: UpdateKind.delete,
+      ),
+      result: [TableUpdate('stored_selection', kind: UpdateKind.update)],
     ),
   ]);
 }

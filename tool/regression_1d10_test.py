@@ -9,12 +9,25 @@ import plistlib
 from unittest.mock import patch
 
 from check_schema_compatibility import database_files
-from regression_1d10 import inventory, run_gate, source_manifest
+from regression_1d10 import inventory, run_gate, software_plan, source_manifest
 from prepare_mobile_probe import main as prepare_mobile
 from run_mobile_simulator_probe import probe_identifier
 
 
 class RegressionEvidenceTest(unittest.TestCase):
+    def test_tracking_and_diff_cover_both_schema_generations(self):
+        plan = software_plan(Path('evidence'), 'flutter', 'dart', '0.1.0-rc.1')
+        commands = {step['name']: step['argv'] for step in plan}
+        for gate in ('R04-tracked', 'R04-diff'):
+            for version in (1, 2):
+                with self.subTest(gate=gate, version=version):
+                    self.assertIn(f'packages/meshchan_core/drift_schemas/drift_schema_v{version}.json',
+                                  commands[gate])
+                    self.assertIn(f'packages/meshchan_core/test/storage/generated/schema_v{version}.dart',
+                                  commands[gate])
+        self.assertIn('tool/check_schema_compatibility.py', commands['R17-legacy'])
+        self.assertEqual(commands['R17-legacy'][-2:], ['--expected-version', '0.1.0-rc.1'])
+
     def test_simulator_runner_rejects_product_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             app = Path(directory)

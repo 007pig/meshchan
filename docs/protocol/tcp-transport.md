@@ -423,10 +423,10 @@ Sandbox or distribution configuration changes require their own review.
 ## Data and privacy
 
 `ConnectionProfile` remains a parameter preset. Its existing `portHint`
-grants no device selection, ownership or connection permission. TCP host and
-port live only in the current CLI invocation or App session. Core keeps
-its zero-argument recording transport closure, owns storage and registration
-ordering, and stays on SQLite schema 1. Use explicit field projections.
+grants no device selection, ownership or connection permission. Active TCP selection lasts only for the current CLI invocation or App
+session. SQLite schema 2 can separately store a user-authored TCP host and
+port as offline connection data. Core keeps its zero-argument recording
+transport closure and owns storage and registration ordering. Use explicit field projections.
 Connection addresses and ports are restricted to the local selection and
 Info views described above, including CLI Watch ready. Safe errors,
 Operation/History persistence and safe export gain no connection address,

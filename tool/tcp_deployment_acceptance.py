@@ -2622,7 +2622,9 @@ APP_REQUIRED = {
                               and _get(b, 'quit.receivePorts') == 0 and _get(b, 'quit.appExitCode') == 0
                               and _get(b, 'reopen.afterOwnerExit') is True
                               and _get(b, 'reopen.copiedActiveDatabase') is False
-                              and _get(b, 'reopen.quickCheck') == 'ok' and _get(b, 'reopen.userVersion') == 1),
+                              and _get(b, 'reopen.quickCheck') == 'ok'
+                              and type(_get(b, 'reopen.userVersion')) is int
+                              and _get(b, 'reopen.userVersion') == 2),
 }
 
 

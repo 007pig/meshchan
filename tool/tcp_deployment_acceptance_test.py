@@ -1842,7 +1842,12 @@ class ExecutionTest(unittest.TestCase):
                                                    'workerExited': True, 'pendingRequests': 0, 'receivePorts': 0,
                                                    'appExitCode': 0},
                      'reopen': {'afterOwnerExit': True, 'copiedActiveDatabase': False, 'quickCheck': 'ok',
-                                'userVersion': 1, 'historyRunIds': [], 'exportRunIds': []}}
+                                'userVersion': 2, 'historyRunIds': [], 'exportRunIds': []}}
+        self.assertTrue(acceptance.APP_REQUIRED['A4-app-quit'](quit_body))
+        for version in (1, 3, 2.0, '2', None):
+            with self.subTest(version=version):
+                invalid = dict(quit_body, reopen=dict(quit_body['reopen'], userVersion=version))
+                self.assertFalse(acceptance.APP_REQUIRED['A4-app-quit'](invalid))
         status = acceptance.evaluate_app({'base': 'A4-app-quit', 'id': 'A4-app-quit'}, {'body': quit_body},
                                          self.plan, lambda **_: None)
         self.assertEqual(status[0], 'FAIL')

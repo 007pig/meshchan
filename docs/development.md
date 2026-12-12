@@ -2445,23 +2445,14 @@ verification helpers there, and compares their complete file set/bytes. It
 cannot silently replace a committed snapshot. CI additionally requires the
 artifacts to be tracked. The real schema is
 `lib/src/storage/schema.drift`, database entry `lib/src/storage/database.dart`,
-snapshot `drift_schemas/drift_schema_v1.json`, helpers
-`test/storage/generated/{schema.dart,schema_v1.dart}`. The probe is not a migration
+snapshots `drift_schemas/drift_schema_v{1,2}.json` and helpers
+`test/storage/generated/{schema.dart,schema_v1.dart,schema_v2.dart}`. The probe is not a migration
 history entry. `generate_manager: false` still prevents its unused manager field.
 
-The initial snapshot/helper commands (run from `packages/meshchan_core`) were:
-
-```bash
-dart run drift_dev schema dump lib/src/storage/database.dart drift_schemas/drift_schema_v1.json
-dart run drift_dev schema generate drift_schemas test/storage/generated
-```
-
-The production constant equals Drift's schemaVersion 1. Initial creation runs
-DDL and user_version in one short transaction; failure after the first real
-CREATE rolls both back. A future real change increments this constant, implements
-transactional upgrade steps in `CoreDatabase.migration`, adds a new versioned
-snapshot, regenerates helpers, and validates old records. Existing released
-snapshots must remain unchanged. No production v2 was invented for tests.
+Keep the released v1 snapshot immutable. The production constant and Drift
+schemaVersion are now 2. Creation and upgrade each commit DDL, the empty
+selection and the version together. Follow the [2D.3 validation record](validation/phase-2d3-schema-migration.md)
+for new snapshot generation, rollback, independent inspection and retry.
 Diagnostic summary format, CLI output version, app version, and wire version
 remain separate. Newer summary rows fail explicitly as `storage_read_failed`;
 newer database structures fail as `unsupported_database_version` before Drift.

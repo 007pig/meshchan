@@ -30,14 +30,14 @@ Future<void> main(List<String> args) async {
       db.execute('PRAGMA journal_mode = WAL');
       db.execute('PRAGMA wal_autocheckpoint = 0');
       if (mode == 'wal') {
-        db.userVersion = 2;
+        db.userVersion = databaseSchemaVersion + 1;
       } else {
         db.execute(
           "INSERT INTO stored_drafts VALUES ('00000000000000000000000000000001', 'WAL', '', 1, 1, 1)",
         );
       }
     } else {
-      db.userVersion = 2;
+      db.userVersion = databaseSchemaVersion + 1;
       db.execute('CREATE TABLE foreign_data (value BLOB)');
       db.execute('INSERT INTO foreign_data VALUES (zeroblob(262144))');
       db.execute('PRAGMA cache_size = 5');

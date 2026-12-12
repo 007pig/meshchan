@@ -209,7 +209,7 @@ the source checkout, or the app bundle. Separate these two platform concerns:
 
 | Concern | Contract |
 | --- | --- |
-| Compatibility target | The existing CLI macOS default is `~/Library/Application Support/meshchan`, containing schema-1 `meshchan.sqlite`. The GUI targets the same existing 1C data. |
+| Compatibility target | The existing CLI macOS default is `~/Library/Application Support/meshchan`, containing `meshchan.sqlite`. The GUI targets the same existing 1C data. |
 | Access mechanism | Unverified for Flutter. 1D.2/1D.3 must check the actual Bundle identifier, App Sandbox/container behavior, platform directory result, and file authorization in debug and release. `path_provider` must not be assumed to return the CLI directory. |
 
 If the chosen platform setup requires a different directory, revise this
@@ -233,7 +233,8 @@ Normal startup proceeds as follows:
 1. Resolve/authorize the intended directory on the main isolate and start the
    worker/control channel with device selection empty for this app session.
 2. In the worker, call `CoreStorage.open(dataDirectory: ...)` once. Core acquires
-   ownership, preflights/opens schema 1, verifies the connection, and recovers
+   ownership, checks the physical version, creates or upgrades to schema 2
+   when needed, verifies the connection, and recovers
    incomplete records before returning a usable handle.
 3. Inspect independent startup maintenance facts. A later maintenance failure
    can coexist with a usable open handle; it does not undo successful recovery.

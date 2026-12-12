@@ -4,7 +4,7 @@ Pure Dart offline business values, persistent drafts/profiles/settings, typed
 effective-parameter resolution, finite diagnostic recording/recovery, bounded
 history, guarded deletion, retention, safe summary export, and a controlled
 production Drift/SQLite storage lifecycle. Import
-`package:meshchan_core/meshchan_core.dart`. The core packages and CLI use `0.1.0-dev.3`; schema and summary format remain 1.
+`package:meshchan_core/meshchan_core.dart`. SQLite uses schema 2. CLI output and the diagnostic summary format remain at version 1.
 
 1C.2 established immutable business values and interfaces. 1C.3 adds the real
 schema 1, internal row codecs, directory ownership, file opening/closing, and a
@@ -330,7 +330,7 @@ abnormal process exit; this proves lock release, not diagnostic business recover
 
 ## Representation and opening policy
 
-[`schema.drift`](lib/src/storage/schema.drift) defines four tables. IDs are checked
+[`schema.drift`](lib/src/storage/schema.drift) defines six tables. IDs are checked
 32 lowercase hex digits; draft revision is a positive integer. Draft/profile
 indexes order by `(updated_at_us DESC, id DESC)`. History indexes cover unfiltered,
 operation, state, and operation+state queries with `(prepared_at_us DESC, run_id
@@ -365,7 +365,7 @@ resolver boundaries add that complete semantic validation after decoding.
 
 Preflight runs before the production executor factory or Drift migration. A
 missing file or an existing version-0 file with no user objects can initialize.
-Version 0 with alien objects, or version 1 missing expected table column types,
+Version 0 with alien objects, or version 1 or 2 missing expected table column types,
 nullability, primary keys, query indexes/directions, or FK shape, is corrupt.
 Extra user objects are rejected. This is minimum structure recognition, not a
 full integrity scan or an audit of every CHECK expression/row. A higher version
@@ -388,11 +388,21 @@ normal recovery/journal handling; journal selection happens only after preflight
 
 ## Schema baseline and reproducibility
 
-`databaseSchemaVersion = 1` equals Drift's production `schemaVersion`. It is
+`databaseSchemaVersion = 2` equals Drift's production `schemaVersion`. It is
 independent of `diagnosticSummaryFormatVersion = 1`, CLI `schemaVersion: 1`, app
 versions, and the wire version. The empty dependency probe's version is unrelated.
-Initial DDL and user_version commit in one transaction. The migration entry
-rejects unidentified predecessors; there is no artificial v2 migration.
+Fresh creation and the sole upgrade from version 1 each commit DDL, initial
+selection and `PRAGMA user_version = 2` in one transaction before recovery.
+Reopening version 2 skips initialization. The four original tables, their
+indexes and all existing rows stay in place during migration.
+
+`stored_connections` uses stable local IDs and explicit `usb`, `tcp` and `ble`
+codes. A row holds only a USB path, TCP host and integer port, or optional
+user-written BLE hint. The singleton `stored_selection` starts at `(1, NULL)`.
+Deleting the referenced connection clears its ID through `ON DELETE SET NULL`.
+A saved ID indicates a pending candidate only. No port hint or preset seeds
+a connection. These tables have internal codecs and no public repository yet.
+See the [real-file validation record](../../docs/validation/phase-2d3-schema-migration.md).
 
 After root `dart pub get --enforce-lockfile`, run from this package:
 
@@ -402,13 +412,12 @@ dart run tool/check_schema.dart
 dart test
 ```
 
-The saved production snapshot is
-[`drift_schemas/drift_schema_v1.json`](drift_schemas/drift_schema_v1.json), with
-used generated verification helpers in `test/storage/generated/`. Initial
-creation used the locked Drift tools, separately from build_runner:
+Keep the [original snapshot](drift_schemas/drift_schema_v1.json) alongside
+[version 2](drift_schemas/drift_schema_v2.json) and both generated helpers
+in `test/storage/generated/`. The initial version 2 generation used these commands:
 
 ```bash
-dart run drift_dev schema dump lib/src/storage/database.dart drift_schemas/drift_schema_v1.json
+dart run drift_dev schema dump lib/src/storage/database.dart drift_schemas/drift_schema_v2.json
 dart run drift_dev schema generate drift_schemas test/storage/generated
 ```
 
@@ -720,8 +729,7 @@ succeed; generation failures are safe `storage_read_failed`, distinct from bad
 stored rows. The host must explicitly request further pages. This is a safe
 summary selection, **not a database backup** or import/restore format.
 
-Schema/snapshot 1, diagnostic summary format 1, CLI schema 1, dependencies and
-package version remain unchanged. CLI flags, directories, explicit ports,
+At the 1C.7 handoff, the database, diagnostic summary and CLI schema all used version 1. CLI flags, directories, explicit ports,
 output destinations, maintenance error precedence and exit wiring belong to
 1C.8; see the [dev.3 candidate record](../../docs/releases/phase-1c-dev3.md) for native SQLite/archive acceptance and remaining distribution limits.
 

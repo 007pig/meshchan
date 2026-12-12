@@ -112,6 +112,20 @@ class DeliveryEnvironmentTest(unittest.TestCase):
                 expected[table] = [(1, value)]
         return expected
 
+    def test_schema_rows_require_the_exact_producer_or_consumer_version(self):
+        directory = self.root / 'version#2'
+        expected = self.schema_fixture(directory)
+        with self.assertRaisesRegex(ValueError, 'schema 2'):
+            compatibility.rows(directory, expected_version=2)
+        with contextlib.closing(sqlite3.connect(directory / 'meshchan.sqlite')) as db:
+            db.execute('PRAGMA user_version=2')
+            self.assertEqual(compatibility.rows(directory, expected_version=2), expected)
+            with self.assertRaisesRegex(ValueError, 'schema 1'):
+                compatibility.rows(directory)
+            db.execute('PRAGMA user_version=3')
+            with self.assertRaisesRegex(ValueError, 'schema 2'):
+                compatibility.rows(directory, expected_version=2)
+
     def test_schema_rows_escape_special_paths_and_open_read_only(self):
         connect = sqlite3.connect
         connections = []

@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import installed_release_beta as beta
 import installed_release_workflow as workflow
+from installed_release_test_fixture import create_schema_one
 from release_materials import digest
 
 
@@ -31,10 +32,8 @@ class BetaStageTest(unittest.TestCase):
         self.fixture.mkdir()
         (self.fixture/beta.LOCK).touch()
         (self.fixture/'.meshchan.owner.json').write_text('{"pid":123}')
-        schema = Path(__file__).resolve().parents[1]/'packages/meshchan_core/lib/src/storage/schema.drift'
         with closing(sqlite3.connect(self.fixture/beta.DATABASE)) as db:
-            db.executescript(schema.read_text())
-            db.execute('PRAGMA user_version=1')
+            create_schema_one(db)
         db_pin = digest(self.fixture/beta.DATABASE)
         products = {}
         for label, name, leaf in (('app', workflow.APP, 'Contents/MacOS/Meshchan'),

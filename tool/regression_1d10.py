@@ -356,8 +356,9 @@ def software_plan(evidence, flutter, dart, expected_version='0.1.0-dev.3', app_b
     add('R04-schema', [dart, 'run', 'tool/check_schema.dart'], core)
     artifacts = [core + '/' + name for name in (
         'lib/src/storage/database.g.dart', 'test/support/dependency_probe_database.g.dart',
-        'drift_schemas/drift_schema_v1.json', 'test/storage/generated/schema.dart',
-        'test/storage/generated/schema_v1.dart')]
+        'drift_schemas/drift_schema_v1.json', 'drift_schemas/drift_schema_v2.json',
+        'test/storage/generated/schema.dart', 'test/storage/generated/schema_v1.dart',
+        'test/storage/generated/schema_v2.dart')]
     add('R04-tracked', ['git', 'ls-files', '--error-unmatch', *artifacts])
     add('R04-diff', ['git', 'diff', '--exit-code', '--', 'pubspec.lock', *artifacts])
     sources = [p for p in source_manifest() if p.endswith('.dart')]

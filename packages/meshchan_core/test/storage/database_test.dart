@@ -40,7 +40,7 @@ void main() {
     directory.deleteSync(recursive: true);
   });
 
-  test('schema 1 and structural codec fixtures round trip before recovery', () async {
+  test('schema 2 and structural codec fixtures round trip before recovery', () async {
     final first = await open();
     await first.useDatabase((db) async {
       await SchemaVerifier(GeneratedHelper())

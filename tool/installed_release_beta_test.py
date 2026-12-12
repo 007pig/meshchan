@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import accept_installed_release as accept
 import installed_release_beta as beta
+from installed_release_test_fixture import create_schema_one
 from installed_release_beta import (DATABASE, LOCK, beta_inventory, capture_cli, capture_closed,
                                     capture_guest_closed, compare_cli, compare_sqlite,
                                     ownership, pinned, pinned_json, require_guest_storage_released,
@@ -38,9 +39,7 @@ class ClosedUpgradeTest(unittest.TestCase):
         self.source.mkdir()
         (self.source / LOCK).touch()
         with closing(sqlite3.connect(self.source / DATABASE)) as db:
-            db.executescript((Path(__file__).resolve().parents[1] / 'packages/meshchan_core'
-                              / 'lib/src/storage/schema.drift').read_text())
-            db.execute('PRAGMA user_version=1')
+            create_schema_one(db)
             db.execute('INSERT INTO stored_drafts VALUES (?, ?, ?, ?, ?, ?)',
                        ('0' * 32, 'Older', '中文 🚀\nline two\n', 101, 103, 2))
             db.execute('INSERT INTO stored_profiles VALUES (?, ?, ?, ?, ?, ?)',
@@ -55,6 +54,12 @@ class ClosedUpgradeTest(unittest.TestCase):
 
     def project(self, name):
         return capture_closed(self.source, self.root / name, expected_main_sha256=self.sha)['database']
+
+    def test_frozen_install_projection_rejects_schema_two(self):
+        with closing(sqlite3.connect(self.source / DATABASE)) as db:
+            db.execute('PRAGMA user_version=2')
+        with self.assertRaisesRegex(ValueError, 'Database schema version'):
+            capture_closed(self.source, self.root / 'wrong-schema')
 
     def test_busy_source_is_never_read_or_copied(self):
         with ownership(self.source), self.assertRaisesRegex(ValueError, 'still owned'):

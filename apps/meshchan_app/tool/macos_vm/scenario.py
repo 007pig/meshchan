@@ -146,7 +146,7 @@ class Scenario:
             'PRAGMA quick_check; PRAGMA user_version; SELECT title, body FROM stored_drafts;',
         ], text=True)
         (self.out / 'ble-sqlite-reopen.txt').write_text(reopened)
-        if reopened.splitlines() != ['ok', '1', 'BLE VM fixture|Saved during normal Quit']:
+        if reopened.splitlines() != ['ok', '2', 'BLE VM fixture|Saved during normal Quit']:
             raise ValueError('Independently reopened fixture did not contain the saved draft')
 
     def preedit(self, target):

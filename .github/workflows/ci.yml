@@ -74,7 +74,14 @@ jobs:
       - name: Check tracked production and probe artifacts
         id: tracked_generated
         run: |
-          git ls-files --error-unmatch packages/meshchan_core/lib/src/storage/database.g.dart packages/meshchan_core/test/support/dependency_probe_database.g.dart packages/meshchan_core/drift_schemas/drift_schema_v1.json packages/meshchan_core/test/storage/generated/schema.dart packages/meshchan_core/test/storage/generated/schema_v1.dart
+          git ls-files --error-unmatch \
+            packages/meshchan_core/lib/src/storage/database.g.dart \
+            packages/meshchan_core/test/support/dependency_probe_database.g.dart \
+            packages/meshchan_core/drift_schemas/drift_schema_v1.json \
+            packages/meshchan_core/drift_schemas/drift_schema_v2.json \
+            packages/meshchan_core/test/storage/generated/schema.dart \
+            packages/meshchan_core/test/storage/generated/schema_v1.dart \
+            packages/meshchan_core/test/storage/generated/schema_v2.dart
           git diff --exit-code -- packages/meshchan_core/lib/src/storage/database.g.dart packages/meshchan_core/test/support/dependency_probe_database.g.dart packages/meshchan_core/drift_schemas packages/meshchan_core/test/storage/generated
 
       - name: Check formatting

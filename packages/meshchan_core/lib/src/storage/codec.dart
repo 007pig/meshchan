@@ -9,6 +9,7 @@ import '../models/diagnostic_codes.dart';
 import '../models/diagnostic_configuration.dart';
 import '../models/diagnostic_run.dart';
 import '../models/draft.dart';
+import '../models/saved_connection.dart';
 import '../values.dart';
 import 'database.dart' as db;
 
@@ -815,3 +816,60 @@ LogicalSummary _readLogical(Object? value, DiagnosticOperation operation) {
     ),
   };
 }
+
+// Include explicit nulls on edits so switching transports clears old fields.
+db.StoredConnection encodeConnection(SavedConnection record) {
+  final content = record.content;
+  return db.StoredConnection(
+    id: record.id.value,
+    name: content.name,
+    transport: switch (content) {
+      UsbConnectionContent() => 'usb',
+      TcpConnectionContent() => 'tcp',
+      BleConnectionContent() => 'ble',
+    },
+    portPath: content is UsbConnectionContent ? content.portPath : null,
+    host: content is TcpConnectionContent ? content.host : null,
+    port: content is TcpConnectionContent ? content.port : null,
+    hint: content is BleConnectionContent ? content.hint : null,
+  );
+}
+
+SavedConnection decodeConnection(db.StoredConnection row) => _stored(() {
+  final content = switch ((
+    row.transport,
+    row.portPath,
+    row.host,
+    row.port,
+    row.hint,
+  )) {
+    ('usb', String path, null, null, null) => UsbConnectionContent(
+      name: row.name,
+      portPath: path,
+    ),
+    ('tcp', null, String host, int port, null) => TcpConnectionContent(
+      name: row.name,
+      host: host,
+      port: port,
+    ),
+    ('ble', null, null, null, final hint) => BleConnectionContent(
+      name: row.name,
+      hint: hint,
+    ),
+    _ => throw const FormatException(),
+  };
+  return SavedConnection(id: LocalId(row.id), content: content);
+});
+
+db.StoredSelectionCompanion encodeSelection(LastUsedConnection selection) =>
+    db.StoredSelectionCompanion(
+      singleton: const Value(1),
+      connectionId: Value(selection.id?.value),
+    );
+
+LastUsedConnection decodeSelection(db.StoredSelectionData row) => _stored(() {
+  if (row.singleton != 1) throw const FormatException();
+  return LastUsedConnection(
+    row.connectionId == null ? null : LocalId(row.connectionId!),
+  );
+});

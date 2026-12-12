@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from candidate_common import (ROOT, TARGET_VERSION, dart_sdk_directory, digest, inventory, product_inputs,
-                              verification_inputs, versions, write_json)
+                              schema_snapshot, verification_inputs, versions, write_json)
 
 
 def utc():
@@ -126,7 +126,7 @@ def main():
     record['generationMapping'] = {'input': 'packages/meshchan_core/lib/src/storage/schema.drift',
         'database': 'packages/meshchan_core/lib/src/storage/database.dart',
         'output': 'packages/meshchan_core/lib/src/storage/database.g.dart',
-        'schemaSnapshot': 'packages/meshchan_core/drift_schemas/drift_schema_v1.json'}
+        'schemaSnapshot': schema_snapshot()}
     record['nativeHookEvidenceHashes'] = {str(p.relative_to(ROOT)): digest(p)
         for p in sorted((ROOT / '.dart_tool/hooks_runner').rglob('*.json'))
         if p.name in ('input.json', 'output.json', 'dependencies.dependencies_hash_file.json')}

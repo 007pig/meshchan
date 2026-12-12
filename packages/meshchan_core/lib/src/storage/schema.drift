@@ -43,3 +43,28 @@ CREATE INDEX runs_prepared ON stored_runs (prepared_at_us DESC, run_id DESC);
 CREATE INDEX runs_operation ON stored_runs (operation, prepared_at_us DESC, run_id DESC);
 CREATE INDEX runs_state ON stored_runs (record_state, prepared_at_us DESC, run_id DESC);
 CREATE INDEX runs_operation_state ON stored_runs (operation, record_state, prepared_at_us DESC, run_id DESC);
+
+-- Match Dart String.trim whitespace including U+FEFF. Comparing with ''
+-- preserves NUL in user names even though SQLite length stops at NUL.
+CREATE TABLE stored_connections (
+  id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND instr(id, char(0)) = 0 AND id NOT GLOB '*[^0-9a-f]*'),
+  name TEXT NOT NULL CHECK (typeof(name) = 'text' AND trim(name, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) <> ''),
+  transport TEXT NOT NULL,
+  port_path TEXT,
+  host TEXT,
+  port INTEGER,
+  hint TEXT,
+  CHECK (transport = 'ble' OR trim(coalesce(port_path, host, ''), char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) <> ''),
+  CHECK (
+    (transport = 'usb' AND typeof(port_path) = 'text' AND instr(port_path, char(0)) = 0
+      AND host IS NULL AND port IS NULL AND hint IS NULL)
+    OR (transport = 'tcp' AND typeof(host) = 'text' AND instr(host, char(0)) = 0
+      AND typeof(port) = 'integer' AND port BETWEEN 1 AND 65535 AND port_path IS NULL AND hint IS NULL)
+    OR (transport = 'ble' AND typeof(hint) IN ('null', 'text') AND port_path IS NULL AND host IS NULL AND port IS NULL)
+  )
+);
+
+CREATE TABLE stored_selection (
+  singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+  connection_id TEXT REFERENCES stored_connections(id) ON DELETE SET NULL
+);

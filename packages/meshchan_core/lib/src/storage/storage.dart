@@ -72,6 +72,8 @@ final class StorageHooks {
   const StorageHooks({
     this.executorFactory,
     this.afterCreate,
+    this.afterConnectionTable,
+    this.beforeUpgradeCommit,
     this.draftId,
     this.profileId,
     this.runId,
@@ -79,6 +81,8 @@ final class StorageHooks {
   });
   final FutureOr<QueryExecutor> Function(File file)? executorFactory;
   final FutureOr<void> Function()? afterCreate;
+  final Future<void> Function(CoreDatabase)? afterConnectionTable;
+  final Future<void> Function(CoreDatabase)? beforeUpgradeCommit;
   final LocalId Function()? draftId;
   final LocalId Function()? profileId;
   final LocalId Function()? runId;
@@ -122,7 +126,12 @@ Future<CoreStorage> openStorage(
                 connection.execute('PRAGMA synchronous = FULL');
               },
             ));
-    db = CoreDatabase(executor, afterCreate: hooks.afterCreate);
+    db = CoreDatabase(
+      executor,
+      afterCreate: hooks.afterCreate,
+      afterConnectionTable: hooks.afterConnectionTable,
+      beforeUpgradeCommit: hooks.beforeUpgradeCommit,
+    );
     // Required even for injected executors. No successful lazy-open handle.
     await db.customStatement('PRAGMA foreign_keys = ON');
     final foreignKeys = await db

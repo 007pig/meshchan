@@ -1005,8 +1005,9 @@ temporary directory; no user data directory, serial port, or radio is accessed.
 
 | Group | Actual assertions |
 | --- | --- |
-| `test/storage/database_test.dart` | A real production file matches the generated schema-1 snapshot helper; all four business objects, four operation configurations/results, exact Unicode/whitespace/newlines, non-millisecond UTC timestamps, integer elapsed facts above 2^53, nullable/partial facts and independent cleanup survive commit/close/reopen. Settings start absent. |
+| `test/storage/database_test.dart` | A real production file matches the generated schema-2 snapshot helper; all four business objects, four operation configurations/results, exact Unicode/whitespace/newlines, non-millisecond UTC timestamps, integer elapsed facts above 2^53, nullable/partial facts and independent cleanup survive commit/close/reopen. Settings start absent. |
 | Constraints and transactions | Duplicate keys, invalid IDs, revision/type/history-limit/singleton checks and an actually enabled settings FK reject invalid SQL. Internal profile deletion clears the live default while preserving a run's historical ID. A failed second statement rolls back a draft's related fields and preserves them across reopen. These SQL fixtures do not implement repository APIs. |
+| [Schema 2 migration](validation/phase-2d3-schema-migration.md) | `test/storage/schema2_test.dart` checks both transaction failures, retry, committed migration before recovery failure, strict reads, atomic edits and pointer deletion. The separate historical replay uses verified private copies. |
 | Initialization failure | The hook runs after the first CREATE inside the real creation transaction; injected failure leaves no user objects and user_version 0, closes resources, and permits reinitialization. |
 | `test/storage/ownership_test.dart` | Opening/closing reservations, dot/parent/symlink aliases, competing recursive directory creation, same-process and different-isolate opens, independent-process busy with zero executor factories, and an independent third contender after rejected opens. A native close interceptor and admitted-query barrier prove ownership lasts through actual close; repeated close shares the Future. |
 | Process exit and marker | Ready/release line handshakes establish live ownership. Normal release and explicit exit without close allow reopen. Stale/informational marker deletion cannot bypass the dedicated flock resource. Close failure and secondary open-cleanup failure retain busy ownership until fixture process exit, preserving primary errors and safe unconfirmed state. |
@@ -1397,7 +1398,7 @@ scopes and microsecond time while excluding sensitive fields.
 
 `tool/check_schema_compatibility.py` generates a genuine schema-1 business file
 with unchanged PR #25 dev.2 production source, preserves the closed original,
-then checks old rows byte-for-byte after dev.3 recording/commit/reopen. It also
+then verifies schema 2 and old rows after current AOT recording, commit and reopen. It also
 checks explicit future/corrupt-file rejection and preservation. Existing recovery,
 retention and native ownership/process suites remain the detailed contract gate.
 The controlled fixture is not a product import or backup facility.

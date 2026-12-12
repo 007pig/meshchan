@@ -99,6 +99,18 @@ def product_inputs(root=ROOT):
     return {str(p.relative_to(root)): digest(p) for p in sorted(set(files))}
 
 
+def schema_snapshot(root=ROOT):
+    """Track the source being built, including a historical dev.3 checkout."""
+    database = root / 'packages/meshchan_core/lib/src/storage/database.dart'
+    version = re.search(r'^const databaseSchemaVersion = ([1-9][0-9]*);$', database.read_text(), re.M)
+    if not version:
+        raise ValueError('Missing physical database schema version')
+    name = f'packages/meshchan_core/drift_schemas/drift_schema_v{version[1]}.json'
+    if not (root / name).is_file():
+        raise ValueError('Missing production schema snapshot: ' + name)
+    return name
+
+
 def verification_inputs(root=ROOT):
     files = []
     for folder in ('tool', 'apps/meshctl/tool', 'apps/meshctl/test',
@@ -107,8 +119,8 @@ def verification_inputs(root=ROOT):
         files.extend(p for p in (root / folder).rglob('*')
                      if p.is_file() and p.suffix in ('.py', '.dart', '.yaml', '.json'))
     files.extend(root / p for p in ('.github/workflows/ci.yml',
-        'apps/meshctl/dart_test.yaml', 'packages/meshchan_core/dart_test.yaml',
-        'packages/meshchan_core/drift_schemas/drift_schema_v1.json'))
+        'apps/meshctl/dart_test.yaml', 'packages/meshchan_core/dart_test.yaml'))
+    files.extend((root / 'packages/meshchan_core/drift_schemas').glob('drift_schema_v*.json'))
     return {str(p.relative_to(root)): digest(p) for p in sorted(set(files)) if p.exists()}
 
 

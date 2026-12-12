@@ -104,6 +104,24 @@ class CandidateTest(unittest.TestCase):
         notice.write_bytes(b'original legal text\r\n')
         self.assertEqual(c.original_notices(self.bundle), [notice])
 
+    def test_snapshot_matches_physical_version_and_retains_prior_hashes(self):
+        prefix = 'packages/meshchan_core/drift_schemas/drift_schema_v'
+        self.assertEqual(c.schema_snapshot(), prefix + '2.json')
+        hashes = c.verification_inputs()
+        for version in ('1', '2'):
+            name = prefix + version + '.json'
+            self.assertEqual(hashes[name], c.digest(c.ROOT / name))
+        source = self.root / 'packages/meshchan_core/lib/src/storage/database.dart'
+        source.parent.mkdir(parents=True)
+        source.write_text('const databaseSchemaVersion = 2;')
+        old = self.root / (prefix + '1.json')
+        old.parent.mkdir()
+        old.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'Missing production schema snapshot'):
+            c.schema_snapshot(self.root)
+        source.write_text('const databaseSchemaVersion = 1;')
+        self.assertEqual(c.schema_snapshot(self.root), prefix + '1.json')
+
     def test_actual_versions_and_core_input_invalidation(self):
         for name in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
             shutil.copy2(c.ROOT / name, self.root / name)

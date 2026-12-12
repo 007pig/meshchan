@@ -23,7 +23,7 @@ void main() {
         bytes[60] = 0;
         bytes[61] = 0;
         bytes[62] = 0;
-        bytes[63] = 2;
+        bytes[63] = databaseSchemaVersion + 1;
         file.writeAsBytesSync(bytes, flush: true);
       } else {
         file.writeAsStringSync('Controlled corrupt SQLite fixture');

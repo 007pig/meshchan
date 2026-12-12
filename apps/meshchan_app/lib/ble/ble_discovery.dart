@@ -345,12 +345,13 @@ final class BleDiscoveryBinding {
     return true;
   }
 
-  BleSelectionScope? resolve(BleTarget target) {
-    final selection = _selection;
+  BleSelectionScope? resolve(BleTarget target) =>
+      target == _target ? _validMapping(_selection) : null;
+
+  BleSelectionScope? _validMapping(BleSelectionScope? selection) {
     if (_retired ||
         _scan != null ||
         _adapter?.ready != true ||
-        target != _target ||
         selection == null ||
         selection.runtimeGeneration != runtimeGeneration ||
         selection.scanGeneration != _candidateGeneration ||
@@ -371,14 +372,18 @@ final class BleDiscoveryBinding {
   /// committed worker grant. The bridge hold outlives native retirement.
   BleGattTransport? _claimWorkerConnection(
     BleTarget target, {
+    required BleSelectionScope? retained,
     required int path,
     required Duration cutoff,
     required Duration evidenceCutoff,
     required int Function() outstandingWorkerFrames,
   }) {
-    final selection = resolve(target);
+    final selection = retained == null
+        ? resolve(target)
+        : _validMapping(retained);
     if (selection == null ||
-        _workerPathFor(target) != path ||
+        !canMutate ||
+        _candidates[selection.peripheral]!._path != path ||
         !beforeCutoff(cutoff)) {
       return null;
     }

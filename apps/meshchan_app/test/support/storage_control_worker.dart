@@ -151,6 +151,8 @@ final class _Storage implements CoreStorage {
   _Storage(this.inner, this.onClose, Future<void> Function() beforeRead)
     : settings = _Settings(inner.settings, beforeRead);
   final CoreStorage inner;
+  @override
+  ConnectionRepository get connections => inner.connections;
   final void Function() onClose;
   @override
   final SettingsRepository settings;

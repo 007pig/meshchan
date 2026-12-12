@@ -71,6 +71,7 @@ export 'src/models/draft.dart' show DraftContent, Draft;
 export 'src/repositories.dart'
     show
         DraftRepository,
+        ConnectionRepository,
         ProfileRepository,
         SettingsRepository,
         HistoryQuery,

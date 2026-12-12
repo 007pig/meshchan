@@ -42,8 +42,9 @@ class DeviceRuntime implements AppRuntime {
   @override
   DeviceCheckHandle startDeviceCheck(
     ConnectionTarget target,
-    DeviceCheckOptions options,
-  ) {
+    DeviceCheckOptions options, {
+    SavedSource? source,
+  }) {
     starts++;
     capturedTarget = target;
     capturedOptions = options;
@@ -259,6 +260,38 @@ void main() {
     expect(model.actionFailure, isNull);
     expect(model.starting, false);
     expect(runtime.capturedTarget, UsbSerialTarget(portPath: 'valid'));
+  });
+  testWidgets('USB port menu stays disabled until refresh recovers', (
+    tester,
+  ) async {
+    runtime.ports = const [SerialPortDescription(path: 'A')];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    final menu = find.widgetWithText(TextButton, 'Select a port');
+    Future<void> refresh() async {
+      await tester.tap(find.text('Refresh'));
+      await tester.pumpAndSettle();
+    }
+
+    await refresh();
+    expect(tester.widget<TextButton>(menu).enabled, isTrue);
+    runtime.failure = const DeviceFailure('enumerationFailed');
+    await refresh();
+    expect(find.textContaining('Previous metadata is stale'), findsOneWidget);
+    expect(find.textContaining('A\nDescription:'), findsOneWidget);
+    expect(tester.widget<TextButton>(menu).enabled, isFalse);
+
+    runtime.failure = null;
+    runtime.ports = const [SerialPortDescription(path: 'B')];
+    await refresh();
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('B').last);
+    await tester.pumpAndSettle();
+    expect(model.selected, 'B');
   });
   testWidgets(
     'real controls show metadata, invalid raw text and composition guards',

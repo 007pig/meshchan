@@ -14,6 +14,8 @@ export 'device_protocol.dart';
 
 import 'package:meshchan_core/meshchan_core.dart';
 
+part 'connection_protocol.dart';
+
 enum RuntimePhase {
   starting,
   opening,
@@ -605,7 +607,8 @@ bool _supportedDeviceTarget(ConnectionTarget target) =>
     target is UsbSerialTarget || target is TcpTarget || target is BleTarget;
 
 sealed class DeviceStartRequest extends RuntimeRequest {
-  const DeviceStartRequest();
+  const DeviceStartRequest({this.source});
+  final SavedSource? source;
   int get id;
   ConnectionTarget get target;
   bool get validInputs;
@@ -613,7 +616,7 @@ sealed class DeviceStartRequest extends RuntimeRequest {
 }
 
 final class StartDeviceCheck extends DeviceStartRequest {
-  StartDeviceCheck(this.id, this.target, this.options);
+  StartDeviceCheck(this.id, this.target, this.options, {super.source});
   @override
   final int id;
   @override
@@ -634,7 +637,12 @@ final class CancelDeviceCheck extends RuntimeRequest {
 enum DiagnosticPreparation { resolving, recording, settled }
 
 final class StartRecordedDiagnostic extends DeviceStartRequest {
-  StartRecordedDiagnostic(this.id, this.target, this.parameters);
+  StartRecordedDiagnostic(
+    this.id,
+    this.target,
+    this.parameters, {
+    super.source,
+  });
   @override
   final int id;
   @override

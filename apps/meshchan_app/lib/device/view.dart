@@ -110,7 +110,10 @@ class DeviceView extends StatelessWidget {
                     ],
                     allowOpen: model.allowAction,
                     onSelected: model.select,
-                    enabled: model.ports.isNotEmpty && model.canAccess,
+                    enabled:
+                        model.ports.isNotEmpty &&
+                        !model.stale &&
+                        model.canAccess,
                   ),
                 ],
               ),

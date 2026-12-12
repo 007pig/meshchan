@@ -168,6 +168,12 @@ final class BleGattTransport implements CompanionTransport {
   /// [close] continues to wait for proof and the root lease stays held.
   Future<BleRelease> get releaseObservation => _releaseObservation.future;
 
+  // The broker has already consumed the grant for this worker transport.
+  // Keep checking the physical mapping even after the form drops its token.
+  BleSelectionScope? get _currentMapping => _workerSelection == null
+      ? _binding.resolve(_target)
+      : _binding._validMapping(_workerSelection);
+
   @override
   Future<void> open() {
     if (_used || _closing) {
@@ -178,9 +184,8 @@ final class BleGattTransport implements CompanionTransport {
       return Future.error(const BleGattException(BleGattFailure.invalidUse));
     }
     final cutoff = _boundedCutoff(initializationBudget, _initializationCutoff);
-    final scope = _binding.resolve(_target);
-    if (scope == null ||
-        (_workerSelection != null && !identical(scope, _workerSelection))) {
+    final scope = _currentMapping;
+    if (scope == null) {
       return Future.error(const BleGattException(BleGattFailure.selectionLost));
     }
     if (!_binding.beforeCutoff(cutoff)) {
@@ -257,7 +262,7 @@ final class BleGattTransport implements CompanionTransport {
             !_preparationFenced &&
             _binding.beforeCutoff(cutoff) &&
             error.failure == BleFailure.invalidHandle &&
-            identical(_binding.resolve(_target), scope) &&
+            identical(_currentMapping, scope) &&
             _createRejected) {
           // Only an affirmative create rejection for the current scan can
           // prove mapping loss. Ordinary GATT errors do not revoke selection.
@@ -340,7 +345,7 @@ final class BleGattTransport implements CompanionTransport {
     if (_closing || !identical(_binding._connection, this)) {
       throw const BleGattException(BleGattFailure.stopped);
     }
-    if (!identical(_binding.resolve(_target), _selection)) {
+    if (!identical(_currentMapping, _selection)) {
       throw const BleGattException(BleGattFailure.selectionLost);
     }
     if (!_binding.beforeCutoff(cutoff)) {

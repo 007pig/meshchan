@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'models/app_settings.dart';
 import 'models/connection_profile.dart';
 import 'models/diagnostic_codes.dart';
 import 'models/diagnostic_run.dart';
 import 'models/draft.dart';
+import 'models/saved_connection.dart';
 import 'errors.dart';
 import 'validation.dart';
 import 'values.dart';
@@ -63,6 +66,37 @@ abstract interface class ProfileRepository {
   Future<Page<ConnectionProfile, UpdatedCursor>> list({
     PageSize? size,
     UpdatedCursor? after,
+  });
+}
+
+/// Offline connection data on the owning handle. No operation discovers,
+/// connects to, or authorizes a device. Writes return after commit.
+abstract interface class ConnectionRepository {
+  /// New records receive distinct IDs even for identical content. An edit
+  /// replaces all fields in place and preserves the last-used reference.
+  Future<SavedConnection> save(ConnectionContent content, {LocalId? id});
+
+  /// Direct reads, edits and deletes fail with not_found for a missing ID.
+  Future<SavedConnection> read(LocalId id);
+
+  /// Ascending ID, exclusive cursor. Pages do not share a snapshot.
+  Future<Page<SavedConnection, LocalId>> list({PageSize? size, LocalId? after});
+
+  /// Clears a matching last-used reference atomically.
+  Future<void> delete(LocalId id);
+
+  Future<LastUsedConnection> lastUsed();
+
+  /// Returns a pending candidate, or null for an unset or dangling reference.
+  Future<SavedConnection?> restore();
+
+  /// Record explicit use only if all fields still match. A stale record or
+  /// false [beginCommit] causes conflict and rollback. The gate runs after
+  /// UPDATE inside the transaction. It must not wait on other database work.
+  /// Once it grants commit, await the outcome before ordering withdrawal.
+  Future<LastUsedConnection> confirm(
+    SavedConnection expected, {
+    FutureOr<bool> Function()? beginCommit,
   });
 }
 

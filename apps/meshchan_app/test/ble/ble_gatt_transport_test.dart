@@ -31,6 +31,64 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Root broker', () {
+    test(
+      'a retained saved grant still needs a live physical mapping',
+      () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        final scope = fixture.discovery.resolve(grant.target)!;
+        bridge.broker.retireSelection(grant.target);
+        expect(fixture.discovery.currentTarget, isNull);
+        fixture.discovery.invalidateMapping(scope.scanGeneration);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1);
+        expect(
+          (await bridge.next<BleBridgeOpenFailed>()).failure,
+          BleBridgeFailure.stale,
+        );
+        expect(
+          (await bridge.next<BleBridgeTerminal>()).failure,
+          BleBridgeFailure.stale,
+        );
+        bridge.close(1);
+        expect(
+          (await bridge.next<BleBridgeRelease>()).release,
+          BleBridgeReleaseFact.released,
+        );
+        expect(fixture.native.hasWaitingRequest, isFalse);
+      },
+    );
+
+    test(
+      'retiring the source during GATT setup preserves only that attempt',
+      () async {
+        final fixture = await _Fixture.selected();
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1);
+        final enable = await fixture.enable();
+        bridge.broker.retireSelection(grant.target);
+        expect(fixture.discovery.currentTarget, isNull);
+        enable.reply(true);
+        await bridge.next<BleBridgeReady>();
+        bridge.close(1);
+        await bridge.next<BleBridgeTerminal>();
+        await fixture.release(allowDisable: true);
+        expect(
+          (await bridge.next<BleBridgeRelease>()).release,
+          BleBridgeReleaseFact.released,
+        );
+        expect(
+          (await bridge.preflightResult(2)).failure,
+          BleBridgeFailure.stale,
+        );
+      },
+    );
+
     for (final (step, failure, stage) in [
       ('connect', BleBridgeFailure.io, BleBridgeStage.connect),
       (

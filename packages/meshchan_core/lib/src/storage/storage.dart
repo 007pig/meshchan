@@ -11,6 +11,7 @@ import '../errors.dart';
 import '../history/history_repository.dart';
 import '../history/history_store.dart';
 import '../repositories.dart';
+import '../repositories/connection_repository.dart';
 import '../repositories/draft_repository.dart';
 import '../repositories/profile_repository.dart';
 import '../repositories/settings_repository.dart';
@@ -40,6 +41,7 @@ abstract interface class CoreStorage {
 
   /// Stable offline repositories on this same owned connection.
   ProfileRepository get profiles;
+  ConnectionRepository get connections;
   SettingsRepository get settings;
 
   /// Stable history access on this owner/connection; getting it performs no I/O.
@@ -76,6 +78,7 @@ final class StorageHooks {
     this.beforeUpgradeCommit,
     this.draftId,
     this.profileId,
+    this.connectionId,
     this.runId,
     this.clock,
   });
@@ -85,6 +88,7 @@ final class StorageHooks {
   final Future<void> Function(CoreDatabase)? beforeUpgradeCommit;
   final LocalId Function()? draftId;
   final LocalId Function()? profileId;
+  final LocalId Function()? connectionId;
   final LocalId Function()? runId;
   final DateTime Function()? clock;
 }
@@ -189,6 +193,10 @@ final class StorageHandle implements CoreStorage {
       generateId: hooks.profileId,
       clock: hooks.clock,
     );
+    connections = PersistentConnectionRepository(
+      this,
+      generateId: hooks.connectionId,
+    );
     settings = PersistentSettingsRepository(this);
     history = PersistentDiagnosticHistory(this, clock: hooks.clock);
   }
@@ -199,6 +207,8 @@ final class StorageHandle implements CoreStorage {
   late final DraftRepository drafts;
   @override
   late final ProfileRepository profiles;
+  @override
+  late final ConnectionRepository connections;
   @override
   late final SettingsRepository settings;
   @override

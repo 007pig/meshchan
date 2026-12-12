@@ -56,6 +56,92 @@ void main() {
     await s.close();
   }
 
+  test('DATA-01 recorded preset and private connections stay separate in History and export', () async {
+    final s = await fixture.open(runId: () => f.fixtureId(818));
+    final input = f.input(DiagnosticOperation.send);
+    final preset = await s.profiles.save(
+      ProfileContent(name: 'Private preset', parameters: input.parameters),
+    );
+    final saved = [
+      for (final content in [
+        UsbConnectionContent(
+          name: 'MarkerUSB',
+          portPath: '/private/fixture-port',
+        ),
+        TcpConnectionContent(
+          name: 'MarkerTCP',
+          host: 'FixtureHost.invalid.',
+          port: 61837,
+        ),
+        BleConnectionContent(
+          name: 'MarkerBLE',
+          hint: 'Private recognition hint',
+        ),
+      ])
+        await s.connections.save(content),
+    ];
+    await s.connections.confirm(saved.last);
+    final transport = f.FakeCompanionTransport();
+    final operation = s.record(
+      parameters: EffectiveParameters(
+        profileId: preset.id,
+        parameters: input.parameters,
+        content: input.content,
+      ),
+      appVersion: 'fixture',
+      createTransport: () => transport,
+    );
+    await operation.prepared;
+    await f.until(() => transport.sent.isNotEmpty);
+    transport.receive(f.deviceInfo());
+    await f.until(() => transport.sent.length == 2);
+    transport.receive(f.selfInfo());
+    await f.until(() => transport.sent.length == 3);
+    transport.receive([0]);
+    expect((await operation.done).fullySuccessful, isTrue);
+    expect((transport.openCount, transport.closeCount), (1, 1));
+    final run = (await s.history.query()).items.single;
+    expect(run.profileId, preset.id);
+    final snapshot = await s.useDatabase(
+      (db) async => jsonEncode(
+        (await db.customSelect('SELECT * FROM stored_runs').getSingle()).data,
+      ),
+    );
+    expect(snapshot, contains(preset.id.value));
+    await s.close();
+
+    final outputs = [snapshot];
+    for (final command in ['list', 'show', 'export']) {
+      final result = await call([
+        'history',
+        command,
+        if (command == 'show') '--id=${run.runId.value}',
+        '--json',
+      ]);
+      expect(result.code, 0);
+      expect(result.out, contains(run.runId.value));
+      final output = result.out + result.err;
+      expect(output, isNot(contains(preset.id.value)));
+      outputs.add(output);
+    }
+    for (final output in outputs) {
+      for (final marker in [
+        for (final item in saved) ...[item.id.value, item.content.name],
+        '/private/fixture-port',
+        'FixtureHost.invalid.',
+        'Private recognition hint',
+        'Private preset',
+        'PRIVATE NODE',
+        RegExp(r'\b61837\b'),
+      ]) {
+        expect(output, isNot(contains(marker)));
+      }
+    }
+    final reopened = await fixture.open();
+    expect((await reopened.connections.lastUsed()).id, saved.last.id);
+    expect((await reopened.history.read(run.runId)).profileId, preset.id);
+  });
+
   test('history list defaults, filter intersection, microsecond cursor and deleted cursor continuation', () async {
     await seed();
     final all = await call(['history', 'list', '--json']);

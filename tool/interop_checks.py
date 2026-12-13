@@ -1,7 +1,9 @@
 """Independent, value-redacting assertions for the Phase 2D product matrix."""
+import base64
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+import re
 import sqlite3
 
 from check_schema_compatibility import database_files, rows
@@ -15,6 +17,24 @@ DRAFT = ['draft', 'list', '--json']
 BLE_ROUTE_HEX = 'be91dc4f'
 PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, '0011133C3E80FF')
 PRIVATE_BYTES = tuple(tuple(bytes.fromhex(marker)) for marker in PRIVATE_HEX)
+# Unpadded substrings also match padded output. Base64 is case-sensitive.
+PRIVATE_BASE64 = {encode(bytes(raw)).decode('ascii').rstrip('=') for raw in PRIVATE_BYTES
+                  for encode in (base64.b64encode, base64.urlsafe_b64encode)}
+PRIVATE_FIELDS = {
+    'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
+    'port', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
+    'peripheralid', 'evidence', 'payload', 'content', 'advertisedname',
+    'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
+    'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
+}
+DART_KEY = re.compile(r'\s*(\w+)\s*:')
+
+
+def scan_markers(text, markers, path):
+    folded = text.casefold()
+    require(not any(m.casefold() in folded for m in markers if m)
+            and not any(encoded in text for encoded in PRIVATE_BASE64),
+            'Private marker at ' + path)
 
 
 def same(actual, expected, stage):
@@ -135,13 +155,7 @@ def scan(value, markers, path='diagnostics', *, log_decoder=None):
     if isinstance(value, dict):
         for i, (key, child) in enumerate(value.items()):
             scan(key, markers, f'{path}.key[{i}]', log_decoder=log_decoder)
-            require(key.lower().replace('_', '') not in {
-                'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
-                'port', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
-                'peripheralid', 'evidence', 'payload', 'content', 'advertisedname',
-                'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
-                'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
-            }, f'Private field at {path}[{i}]')
+            require(key.lower().replace('_', '') not in PRIVATE_FIELDS, f'Private field at {path}[{i}]')
             scan(child, markers, f'{path}[{i}]', log_decoder=log_decoder)
     elif isinstance(value, (list, tuple)):
         for i, child in enumerate(value):
@@ -151,8 +165,7 @@ def scan(value, markers, path='diagnostics', *, log_decoder=None):
                     raise ValueError('Raw content at ' + path)
             scan(child, markers, f'{path}[{i}]', log_decoder=log_decoder)
     elif isinstance(value, str):
-        require(not any(m.casefold() in value.casefold() for m in markers if m),
-                'Private marker at ' + path)
+        scan_markers(value, markers, path)
         if log_decoder is not None:
             # Decoded log messages can themselves interpolate JSON into prose.
             for _, fragment in log_fragments(value, log_decoder):
@@ -167,6 +180,7 @@ def scan(value, markers, path='diagnostics', *, log_decoder=None):
 
 def log_fragments(text, decoder):
     offset = 0
+    map_depth = 0
     while offset < len(text):
         if text[offset] in '{["':
             try:
@@ -177,14 +191,23 @@ def log_fragments(text, decoder):
                 yield offset, value
                 offset = end
                 continue
+        # Dart Map.toString() emits unquoted keys. Check only field positions
+        # in maps and reuse the JSON field policy without evaluating values.
+        if text[offset] == '{':
+            map_depth += 1
+        elif text[offset] == '}':
+            map_depth = max(0, map_depth - 1)
+        if map_depth and text[offset] in '{,':
+            key = DART_KEY.match(text, offset + 1)
+            if key:
+                yield key.start(1), {key.group(1): None}
         offset += 1
 
 
 def scan_log(text, markers, path='diagnostics'):
     """Scan raw text and structured values embedded in Flutter reporter lines."""
     for number, line in enumerate(text.splitlines(), 1):
-        require(not any(m.casefold() in line.casefold() for m in markers if m),
-                f'Private marker at {path} line {number}')
+        scan_markers(line, markers, f'{path} line {number}')
     decoder = json.JSONDecoder()
     previous, number = 0, 1
     for offset, fragment in log_fragments(text, decoder):

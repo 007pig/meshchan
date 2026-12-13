@@ -77,7 +77,15 @@ RegExp _privateBytes(Iterable<List<int>> sequences) {
   final alternatives = sequences
       .map((bytes) => bytes.join(r'\s*,\s*'))
       .join('|');
-  return RegExp(r'(?:\[|,)\s*(?:' + alternatives + r')\s*(?=,|\])');
+  final decimal = r'(?:\[|,)\s*(?:' + alternatives + r')\s*(?=,|\])';
+  // Match padded and unpadded forms without folding Base64 letter case.
+  final encoded = {
+    for (final bytes in sequences) ...[
+      base64Encode(bytes).replaceAll('=', ''),
+      base64UrlEncode(bytes).replaceAll('=', ''),
+    ],
+  };
+  return RegExp([decimal, ...encoded.map(RegExp.escape)].join('|'));
 }
 
 Future<void> _render(
@@ -136,7 +144,7 @@ Future<void> _render(
 }
 
 void main() {
-  test('History privacy detects hex, decimal payloads and framed routes', () {
+  test('History privacy detects hex, Base64 and decimal byte sequences', () {
     const markers = [
       '003c3eff',
       'be91dc4f',
@@ -154,8 +162,23 @@ void main() {
     expect(_containsPrivateMarker('Detail: 003C3E', markers), isFalse);
     final pattern = _privateBytes([
       [0, 60, 62, 255],
+      [0, 249, 227, 168, 183, 193, 254],
       [190, 145, 220, 79],
+      [0, 17, 19, 60, 62, 128, 255],
     ]);
+    for (final value in [
+      'ADw+/w==',
+      'ADw-_w',
+      'APnjqLfB/g==',
+      'APnjqLfB_g',
+      'vpHcTw==',
+      'vpHcTw',
+      'ABETPD6A/w==',
+      'ABETPD6A_w',
+    ]) {
+      expect(pattern.hasMatch('Detail: $value'), isTrue);
+    }
+    expect(pattern.hasMatch('Detail: VPHCTW=='), isFalse);
     expect(pattern.hasMatch('Content: [0, 60, 62, 255]'), isTrue);
     expect(pattern.hasMatch('Route: [190,145,220,79]'), isTrue);
     expect(pattern.hasMatch('Frame: [170, 190,\n145, 220, 79, 85]'), isTrue);

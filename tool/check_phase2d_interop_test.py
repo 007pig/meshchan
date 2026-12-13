@@ -69,6 +69,32 @@ class InteropTest(unittest.TestCase):
                 build_products(root, 'dart', {})
             run.assert_called_once()
 
+    def test_dart_map_fields_are_checked_only_in_field_positions(self):
+        prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
+        for value in ('{rssi: -27, token: 314}', '{ok: true, token: 314}',
+                      '{metrics: {scan_generation: 314}}', '{ok: true,\nRSSI: -27}',
+                      json.dumps(dict(message='details {rawFrame: 314}'))):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line') as caught:
+                    check.scan_log(prefix + value, [])
+                for private in ('rssi', 'token', '314', '-27', 'rawFrame'):
+                    self.assertNotIn(private, str(caught.exception))
+        for safe in ('Check RSSI, token: unavailable', 'port: offline',
+                     '{rssiCount: 2, tokenCount: 0, ports: 0}', '{status: ok}, host: unavailable',
+                     json.dumps(dict(message='status, token: unavailable'))):
+            check.scan_log(prefix + safe, [])
+
+    def test_base64_private_bytes_are_rejected_in_logs_and_projections(self):
+        for value in ('ADw+/w==', 'ADw-_w', 'APnjqLfB/g==', 'APnjqLfB_g',
+                      'vpHcTw==', 'vpHcTw', 'ABETPD6A/w==', 'ABETPD6A_w'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private marker at diagnostics line 2') as caught:
+                    check.scan_log('loading\n[flutter] detail ' + value, [])
+                self.assertNotIn(value, str(caught.exception))
+                with self.assertRaisesRegex(ValueError, 'Private marker'):
+                    check.scan({'detail': value}, [])
+        check.scan_log('detail VPHCTW==', [])
+
     def test_expanded_logs_scan_embedded_values_without_echoing_them(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: {"ok":true} '
         check.scan_log(prefix + '[1, 2] done', check.PRIVATE_HEX)

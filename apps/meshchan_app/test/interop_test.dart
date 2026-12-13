@@ -252,6 +252,17 @@ void main() {
         final content = candidate?.content;
         if (content is TcpConnectionContent) {
           expect(savedPort?.hasMatch('Saved port: ${content.port}'), isTrue);
+          for (final entry in [
+            {'savedPort': content.port},
+            {'tcp_port': content.port},
+            {'saved_port': content.port.toString()},
+          ]) {
+            expect(savedPort?.hasMatch(jsonEncode(entry)), isTrue);
+          }
+          expect(
+            savedPort?.hasMatch(jsonEncode({'durationMs': content.port})),
+            isFalse,
+          );
           expect(savedPort?.hasMatch('Duration: ${content.port} ms'), isFalse);
         } else {
           expect(savedPort == null, isTrue);

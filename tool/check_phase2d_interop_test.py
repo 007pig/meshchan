@@ -78,14 +78,25 @@ class InteropTest(unittest.TestCase):
         facts = matrix.widget['fixture']
         self.assertRegex('saved port 53117', facts['savedPortPattern'])
         for value in ('Connecting to saved port 53117', 'TCP port: 53117', 'savedPort=53117',
+                      '{"savedPort":53117}', '{"tcp_port":53117}', '{"saved_port":"53117"}',
                       'Port is 53117', json.dumps(dict(detail='tcp_port: 53117'))):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, 'Private marker') as caught:
                     check.scan_log(value, matrix.markers)
                 self.assertNotIn('53117', str(caught.exception))
         for safe in ('elapsed 53117 ms', '2026-12-13T10:00:00.53117Z', 'port 5311',
-                     'port 531170', 'transport: 53117', 'run-53117'):
+                     'port 531170', 'transport: 53117', 'run-53117', '{"savedPortCount":53117}',
+                     '{"durationMs":"53117"}'):
             check.scan_log(safe, matrix.markers)
+
+    def test_decoded_port_fields_are_private_without_text_markers(self):
+        for field in ('savedPort', 'tcp_port', 'saved_port', 'tcpPort'):
+            for value in (53117, '53117'):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, 'Private field') as caught:
+                        check.scan({'detail': {field: value}}, [])
+                    self.assertNotIn(field, str(caught.exception))
+                    self.assertNotIn('53117', str(caught.exception))
 
     def test_persisted_messages_reject_interpolated_private_arrays(self):
         data = dict(stored_profiles=[], stored_settings=[], stored_drafts=[], stored_runs=[])

@@ -22,7 +22,7 @@ PRIVATE_BASE64 = {encode(bytes(raw)).decode('ascii').rstrip('=') for raw in PRIV
                   for encode in (base64.b64encode, base64.urlsafe_b64encode)}
 PRIVATE_FIELDS = {
     'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
-    'port', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
+    'port', 'savedport', 'tcpport', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
     'peripheralid', 'evidence', 'payload', 'content', 'advertisedname',
     'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
     'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
@@ -34,7 +34,7 @@ def saved_port_pattern(port):
     # Share this expression with the History widget. A bare integer could
     # instead be a duration, timestamp component or part of a run ID.
     require(type(port) is int and 0 < port <= 65535, 'Invalid saved TCP port')
-    return rf'\b(?:port|tcp[_ -]?port|saved[_ -]?port)\b\s*(?:[:=]\s*|is\s+)?{port}\b'
+    return rf'\b(?:port|tcp[_ -]?port|saved[_ -]?port)\b"?\s*(?:[:=]\s*|is\s+)?"?{port}\b'
 
 
 def scan_markers(text, markers, path):

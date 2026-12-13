@@ -93,6 +93,7 @@ Future<void> _render(
   DiagnosticRun run,
   List<String> forbidden,
   RegExp privateBytes,
+  RegExp? savedPort,
 ) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -137,7 +138,9 @@ Future<void> _render(
     );
   }
   expect(
-    _containsPrivateMarker(text, forbidden) || privateBytes.hasMatch(text),
+    _containsPrivateMarker(text, forbidden) ||
+        privateBytes.hasMatch(text) ||
+        (savedPort?.hasMatch(text) ?? false),
     isFalse,
     reason: 'Private value in History detail',
   );
@@ -242,6 +245,17 @@ void main() {
         await ui.mount();
         final session = ui.session;
         final candidate = session.candidate;
+        final pattern = facts['savedPortPattern'] as String?;
+        final savedPort = pattern == null
+            ? null
+            : RegExp(pattern, caseSensitive: false);
+        final content = candidate?.content;
+        if (content is TcpConnectionContent) {
+          expect(savedPort?.hasMatch('Saved port: ${content.port}'), isTrue);
+          expect(savedPort?.hasMatch('Duration: ${content.port} ms'), isFalse);
+        } else {
+          expect(savedPort == null, isTrue);
+        }
         expect(
           (await tester.runAsync(session.lastUsed))!.id == candidate?.id,
           isTrue,
@@ -291,7 +305,7 @@ void main() {
         expect(ble.attempts, isEmpty);
         // This widget has no open session to reconstruct historical fields from.
         for (final run in runs) {
-          await _render(tester, run, forbidden, privateBytes);
+          await _render(tester, run, forbidden, privateBytes, savedPort);
         }
       }
     },

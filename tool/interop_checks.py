@@ -30,9 +30,17 @@ PRIVATE_FIELDS = {
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
 
 
+def saved_port_pattern(port):
+    # Share this expression with the History widget. A bare integer could
+    # instead be a duration, timestamp component or part of a run ID.
+    require(type(port) is int and 0 < port <= 65535, 'Invalid saved TCP port')
+    return rf'\b(?:port|tcp[_ -]?port|saved[_ -]?port)\b\s*(?:[:=]\s*|is\s+)?{port}\b'
+
+
 def scan_markers(text, markers, path):
     folded = text.casefold()
-    require(not any(m.casefold() in folded for m in markers if m)
+    require(not any(m.search(folded) if isinstance(m, re.Pattern) else m.casefold() in folded
+                    for m in markers if m)
             and not any(encoded in text for encoded in PRIVATE_BASE64),
             'Private marker at ' + path)
 
@@ -150,35 +158,28 @@ def ready(value, data, mode):
     return candidate
 
 
-def scan(value, markers, path='diagnostics', *, log_decoder=None):
+def scan(value, markers, path='diagnostics'):
     """Use structural offsets only. A private key must never become part of the error."""
     if isinstance(value, dict):
         for i, (key, child) in enumerate(value.items()):
-            scan(key, markers, f'{path}.key[{i}]', log_decoder=log_decoder)
+            scan(key, markers, f'{path}.key[{i}]')
             require(key.lower().replace('_', '') not in PRIVATE_FIELDS, f'Private field at {path}[{i}]')
-            scan(child, markers, f'{path}[{i}]', log_decoder=log_decoder)
+            scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, (list, tuple)):
         for i, child in enumerate(value):
             # A frame can wrap the private bytes with a header and trailer.
             for marker in PRIVATE_BYTES:
                 if child == marker[0] and tuple(value[i:i + len(marker)]) == marker:
                     raise ValueError('Raw content at ' + path)
-            scan(child, markers, f'{path}[{i}]', log_decoder=log_decoder)
+            scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, str):
         scan_markers(value, markers, path)
-        if log_decoder is not None:
-            # Decoded log messages can themselves interpolate JSON into prose.
-            for _, fragment in log_fragments(value, log_decoder):
-                scan(fragment, markers, path + '.json', log_decoder=log_decoder)
-        elif value.lstrip().startswith(('{', '[', '"')):
-            try:
-                decoded = json.loads(value)
-            except ValueError:
-                return
-            scan(decoded, markers, path + '.json')
+        for _, fragment in diagnostic_fragments(value):
+            scan(fragment, markers, path + '.json')
 
 
-def log_fragments(text, decoder):
+def diagnostic_fragments(text):
+    decoder = json.JSONDecoder()
     offset = 0
     map_depth = 0
     while offset < len(text):
@@ -208,12 +209,11 @@ def scan_log(text, markers, path='diagnostics'):
     """Scan raw text and structured values embedded in Flutter reporter lines."""
     for number, line in enumerate(text.splitlines(), 1):
         scan_markers(line, markers, f'{path} line {number}')
-    decoder = json.JSONDecoder()
     previous, number = 0, 1
-    for offset, fragment in log_fragments(text, decoder):
+    for offset, fragment in diagnostic_fragments(text):
         number += text.count('\n', previous, offset)
         previous = offset
-        scan(fragment, markers, f'{path} line {number}', log_decoder=decoder)
+        scan(fragment, markers, f'{path} line {number}')
 
 
 def scan_business(data, markers, *, ble):

@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -255,11 +256,14 @@ class Matrix:
                    'synthetic-1b8', 'PRIVATE_CHAT']
         saved, = data['stored_connections']
         markers.append(saved[0])
-        check.scan_business(data, markers, ble=saved[2] == 'ble')
+        port = check.saved_port_pattern(saved[5]) if saved[2] == 'tcp' else None
+        patterns = [re.compile(port)] if port else []
+        check.scan_business(data, markers + patterns, ble=saved[2] == 'ble')
         markers.extend(p[i] for p in data['stored_profiles'] for i in (1, 2) if p[i])
         if data['stored_runs']:
-            self.widget[str(self.directory)] = dict(history=check.links(data), forbidden=markers)
-        self.markers = markers + [p[0] for p in data['stored_profiles']]
+            self.widget[str(self.directory)] = dict(history=check.links(data), forbidden=markers,
+                                                    savedPortPattern=port)
+        self.markers = markers + patterns + [p[0] for p in data['stored_profiles']]
 
     def history(self, data, legacy=None):
         page = self.cli(['history', 'list', '--json'])
@@ -392,7 +396,10 @@ class Matrix:
                             'test/interop_test.dart'], APP, timeout=240)
         require('+2: All tests passed!' in out, 'Real-store widget tests did not run')
         for path, data in inputs.items():
-            markers = self.widget[str(path)]['forbidden'] + [p[0] for p in data['stored_profiles']]
+            facts = self.widget[str(path)]
+            markers = facts['forbidden'] + [p[0] for p in data['stored_profiles']]
+            if port := facts.get('savedPortPattern'):
+                markers.append(re.compile(port))
             check.scan_log(out, markers, 'widget stdout')
             check.scan_log(err, markers, 'widget stderr')
             check.same(check.state(path), data, 'Widget changed committed data')

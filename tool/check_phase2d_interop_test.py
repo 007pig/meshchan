@@ -69,6 +69,36 @@ class InteropTest(unittest.TestCase):
                 build_products(root, 'dart', {})
             run.assert_called_once()
 
+    def test_saved_tcp_port_requires_context_in_logs_and_history(self):
+        matrix = Matrix(SimpleNamespace(evidence_root=Path('fixture')))
+        saved = ('fixture-id', check.NAME, 'tcp', None, check.HOST, 53117, None)
+        data = dict(stored_connections=[saved], stored_profiles=[], stored_settings=[],
+                    stored_drafts=[], stored_runs=[('run', None, None, 'preset', None, 1)])
+        matrix.privacy(data)
+        facts = matrix.widget['fixture']
+        self.assertRegex('saved port 53117', facts['savedPortPattern'])
+        for value in ('Connecting to saved port 53117', 'TCP port: 53117', 'savedPort=53117',
+                      'Port is 53117', json.dumps(dict(detail='tcp_port: 53117'))):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private marker') as caught:
+                    check.scan_log(value, matrix.markers)
+                self.assertNotIn('53117', str(caught.exception))
+        for safe in ('elapsed 53117 ms', '2026-12-13T10:00:00.53117Z', 'port 5311',
+                     'port 531170', 'transport: 53117', 'run-53117'):
+            check.scan_log(safe, matrix.markers)
+
+    def test_persisted_messages_reject_interpolated_private_arrays(self):
+        data = dict(stored_profiles=[], stored_settings=[], stored_drafts=[], stored_runs=[])
+        for message in ('received [0, 60, 62, 255]', 'reply [170,190,145,220,79,85] done',
+                        'result ' + json.dumps(dict(text='data [0,249,227,168,183,193,254]'))):
+            with self.subTest(message=message):
+                data['stored_runs'] = [(json.dumps(dict(detail=message)),)]
+                with self.assertRaisesRegex(ValueError, 'Raw content at stored_runs') as caught:
+                    check.scan_business(data, check.PRIVATE_HEX, ble=False)
+                self.assertNotIn(message, str(caught.exception))
+        data['stored_runs'] = [('received [0, 60, 62] and [255]',)]
+        check.scan_business(data, check.PRIVATE_HEX, ble=False)
+
     def test_dart_map_fields_are_checked_only_in_field_positions(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
         for value in ('{rssi: -27, token: 314}', '{ok: true, token: 314}',

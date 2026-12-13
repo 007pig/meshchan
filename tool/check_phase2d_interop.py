@@ -17,7 +17,7 @@ import time
 from candidate_common import ROOT, digest, product_inputs
 from check_schema_compatibility import database_files
 import interop_checks as check
-from schema1_samples import (HARNESS, PRODUCERS, canonical, comparable, copy_closed, hashes,
+from schema1_samples import (HARNESS, PRODUCERS, canonical, comparable, copy_closed, extract_source, hashes,
                              require, snapshot)
 from smoke_cli import executable
 from verify_schema2 import replay, verify_v2
@@ -106,12 +106,31 @@ class Matrix:
             require(p.returncode == code, f'{role} unexpected exit {p.returncode}')
             return out.decode(), err.decode()
 
+    def prepare_legacy_cli(self, archive, producer):
+        # Resolve packages in a fresh tree so cached package mappings in the
+        # supplied archive cannot redirect the legacy client to another Core.
+        pinned = self.root / 'dev2-source'
+        harness = extract_source(pinned, 'dev2')
+        require(producer['commit'] == PRODUCERS['dev2'][0] and producer['harnessCommit'] == harness
+                and digest(pinned / 'pubspec.lock') == producer['lockfile']
+                and set(producer['harness']) == set(HARNESS)
+                and all(digest(archive / path) == digest(pinned / path) == producer['harness'][path]
+                        for path in HARNESS), 'Wrong legacy archive')
+        expected = product_inputs(pinned)
+        require(product_inputs(archive) == expected, 'Legacy product sources differ from dev.2')
+        self.run('legacy locked resolution', [self.args.dart, 'pub', 'get', '--enforce-lockfile'],
+                 pinned, timeout=180)
+        require(product_inputs(pinned) == expected, 'Legacy inputs changed during resolution')
+        self.log('verified legacy sources', commit=producer['commit'],
+                 inputsSha256=sha256(canonical(expected).encode()).hexdigest())
+        return pinned / 'apps/meshctl'
+
     def cli(self, args, code=0, old=False):
         check.private_copy(self.directory)
         command = [self.args.dart, 'run', 'bin/meshctl.dart'] if old else [self.args.cli]
         role = ('dev2' if old else 'AOT') + ' ' + ' '.join(args[:2])
         out, err = self.run(role, [*command, '--data-dir', self.directory, *args],
-                            self.args.legacy_cli_dir if old else ROOT, code)
+                            self.legacy_cli_dir if old else ROOT, code)
         if code == 64:
             require(not out and err == 'Error: Select a connection with (--port <path> | '
                     '--tcp-host <host> --tcp-port <port>).\nRun "meshctl --help" for usage.\n',
@@ -229,12 +248,11 @@ class Matrix:
         print('PASS', name, order, flush=True)
 
     def privacy(self, data):
-        markers = [*PRIVATE_FIXTURE_MARKERS, check.HOST, check.NAME, '003c3eff', '00f9e3a8b7c1fe',
-                   'be91dc4f', 'synthetic-1b8', '0011133C3E80FF', 'PRIVATE_CHAT']
+        markers = [*PRIVATE_FIXTURE_MARKERS, check.HOST, check.NAME, *check.PRIVATE_HEX,
+                   'synthetic-1b8', 'PRIVATE_CHAT']
         saved, = data['stored_connections']
         markers.append(saved[0])
-        check.scan([v for k, v in data.items() if k not in ('stored_connections', 'stored_selection')],
-                   markers, 'business rows')
+        check.scan_business(data, markers, ble=saved[2] == 'ble')
         markers.extend(p[i] for p in data['stored_profiles'] for i in (1, 2) if p[i])
         self.widget[str(self.directory)] = dict(history=check.links(data), forbidden=markers)
         self.markers = markers + [p[0] for p in data['stored_profiles']]
@@ -380,12 +398,8 @@ class Matrix:
             check.private_copy(args.samples / name / 'original')
         archive = args.legacy_cli_dir.parents[1]
         compatibility = read(archive.parent.parent / 'schema-compatibility.json')
-        dev2 = inputs['samples']['dev2']['producer']
-        require(digest(archive / 'pubspec.lock') == dev2['lockfile']
-                and set(dev2['harness']) == set(HARNESS)
-                and all(digest(archive / path) == dev2['harness'][path] for path in HARNESS),
-                'Wrong legacy archive')
         cli_hash = verify_compatibility(compatibility, args.cli)
+        self.legacy_cli_dir = self.prepare_legacy_cli(archive, inputs['samples']['dev2']['producer'])
         self.log('inputs', manifest=expected_digest, product=cli_hash, python=sys.executable,
                  source=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip())
         self.run('copy', [sys.executable, '-B', ROOT / 'tool/schema1_samples.py', 'copy',

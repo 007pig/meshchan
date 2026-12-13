@@ -10,6 +10,7 @@ import interop_checks as check
 from candidate_common import digest, product_inputs
 from check_phase2d_interop import Matrix, verify_compatibility
 from check_schema_compatibility import database_files
+from schema1_samples import HARNESS, LEGACY_HARNESS
 
 
 class InteropTest(unittest.TestCase):
@@ -29,6 +30,68 @@ class InteropTest(unittest.TestCase):
             cli.write_bytes(b'replacement executable')
             with self.assertRaises(ValueError):
                 verify_compatibility(report, cli)
+
+    def test_legacy_sources_match_pinned_tree_before_resolution(self):
+        # Keep unit tests independent of Git history in shallow checkouts.
+        production = ('apps/meshctl/bin/meshctl.dart', 'packages/meshchan_core/lib/core.dart',
+                      'packages/meshcore_link/lib/link.dart')
+
+        def extract(root, name):
+            self.assertEqual(name, 'dev2')
+            for path in (*production, *HARNESS, 'pubspec.yaml', 'pubspec.lock',
+                         'analysis_options.yaml', 'apps/meshctl/pubspec.yaml',
+                         'packages/meshchan_core/pubspec.yaml', 'packages/meshcore_link/pubspec.yaml'):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text('original')
+            return LEGACY_HARNESS
+
+        with TemporaryDirectory() as temp, patch('check_phase2d_interop.extract_source', extract):
+            root = Path(temp)
+            archive = root / 'supplied'
+            extract(archive, 'dev2')
+            producer = dict(commit=check.PRODUCERS['dev2'][0], harnessCommit=LEGACY_HARNESS,
+                            lockfile=digest(archive / 'pubspec.lock'),
+                            harness={p: digest(archive / p) for p in HARNESS})
+            for index, changed in enumerate((*production, None)):
+                with self.subTest(path=changed):
+                    evidence = root / str(index)
+                    matrix = Matrix(SimpleNamespace(evidence_root=evidence, dart='dart'))
+                    with patch.object(matrix, 'run') as run:
+                        if changed:
+                            (archive / changed).write_text('edited')
+                            with self.assertRaisesRegex(ValueError, 'Legacy product sources'):
+                                matrix.prepare_legacy_cli(archive, producer)
+                            run.assert_not_called()
+                            (archive / changed).write_text('original')
+                        else:
+                            cli = matrix.prepare_legacy_cli(archive, producer)
+                            self.assertEqual(cli, evidence / 'dev2-source/apps/meshctl')
+                            self.assertEqual(run.call_args.args[2], cli.parents[1])
+
+    def test_ble_content_and_route_are_rejected_in_nested_arrays_and_json(self):
+        for raw in ([0, 249, 227, 168, 183, 193, 254], [190, 145, 220, 79]):
+            for value in (raw, json.dumps(raw), json.dumps({'nested': [raw]})):
+                with self.subTest(encoding=type(value).__name__):
+                    with self.assertRaisesRegex(ValueError, 'Raw content') as caught:
+                        check.scan({'unknown': [value]}, [])
+                    self.assertNotIn(str(raw), str(caught.exception))
+            check.scan({'unknown': [raw[:-1]]}, [])
+
+    def test_ble_route_is_local_to_preset_parameters(self):
+        route = dict(routeDescriptor=66, path=[190, 145, 220, 79])
+        parameters = dict(operation='ping', route=route)
+        row = ['id', 'preset', None, 'ping', json.dumps(parameters), 0]
+        data = dict(stored_drafts=[], stored_settings=[], stored_runs=[], stored_profiles=[row])
+        check.scan_business(data, [], ble=True)
+        for leaked in (dict(route=route), dict(other=route['path'])):
+            with self.assertRaisesRegex(ValueError, 'Raw content'):
+                check.scan_business(data | dict(stored_runs=[(json.dumps(leaked),)]), [], ble=True)
+        row[4] = json.dumps(parameters | dict(other=route['path']))
+        with self.assertRaisesRegex(ValueError, 'Raw content'):
+            check.scan_business(data, [], ble=True)
+        row[4] = json.dumps(parameters | dict(route=dict(routeDescriptor=66, path=[])))
+        with self.assertRaisesRegex(ValueError, 'preset route'):
+            check.scan_business(data, [], ble=True)
 
     def test_draft_rejects_private_fields_in_success_envelope(self):
         data = dict(stored_drafts=[('draft', 'title', 'body', 0, 1, 1)])

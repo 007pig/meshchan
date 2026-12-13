@@ -29,17 +29,23 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def prepare(source, name, dart):
-    commit, version = PRODUCERS[name]
+def extract_source(source, name):
+    commit, _ = PRODUCERS[name]
     harness = LEGACY_HARNESS if commit == BASELINE else commit
     source.mkdir()
     archives = [[commit]]
     if commit == BASELINE:
         archives.append([harness, *HARNESS])
     for args in archives:
-        data = subprocess.check_output(['git', 'archive', *args], cwd=ROOT)
+        data = subprocess.check_output(['git', 'archive', *args], cwd=ROOT, timeout=60)
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             archive.extractall(source, filter='data')
+    return harness
+
+
+def prepare(source, name, dart):
+    commit, version = PRODUCERS[name]
+    harness = extract_source(source, name)
     subprocess.run([dart, 'pub', 'get', '--enforce-lockfile'], cwd=source, check=True,
                    stdout=subprocess.DEVNULL)
     return dict(commit=commit, appVersion=version, harnessCommit=harness,

@@ -11,6 +11,10 @@ DB = 'meshchan.sqlite'
 NAME = 'Interop endpoint A'
 HOST = '127.0.0.1'
 DRAFT = ['draft', 'list', '--json']
+# TCP content, BLE Ping content and route, and the historical payload.
+BLE_ROUTE_HEX = 'be91dc4f'
+PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, '0011133C3E80FF')
+PRIVATE_BYTES = tuple(tuple(bytes.fromhex(marker)) for marker in PRIVATE_HEX)
 
 
 def same(actual, expected, stage):
@@ -140,7 +144,7 @@ def scan(value, markers, path='diagnostics'):
             }, f'Private field at {path}[{i}]')
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, (list, tuple)):
-        require(value != [0, 60, 62, 255], 'Raw content at ' + path)
+        require(tuple(value) not in PRIVATE_BYTES, 'Raw content at ' + path)
         for i, child in enumerate(value):
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, str):
@@ -152,6 +156,20 @@ def scan(value, markers, path='diagnostics'):
             except ValueError:
                 return
             scan(decoded, markers, path + '.json')
+
+
+def scan_business(data, markers, *, ble):
+    for table in ('stored_drafts', 'stored_settings', 'stored_runs'):
+        scan(data[table], markers, table)
+    for index, row in enumerate(data['stored_profiles']):
+        parameters = json.loads(row[4])
+        if ble:
+            # Both seeded BLE presets own this exact route. Only their local
+            # parameters may contain it. Never exempt a run or export field.
+            same(parameters.pop('route', None),
+                 dict(routeDescriptor=66, path=list(bytes.fromhex(BLE_ROUTE_HEX))),
+                 'Unexpected BLE preset route')
+        scan([*row[:4], parameters, *row[5:]], markers, f'stored_profiles[{index}]')
 
 
 def ping_shape(configuration, result, cleanup, ble):

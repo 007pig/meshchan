@@ -57,6 +57,11 @@ IPv4 loopback binding. Use fresh destinations on every run.
 Regenerate compatibility reports that predate `productCliSha256`. The
 driver checks the current product compilation inputs and the SHA-256 of
 the supplied CLI against the report before copying any sample.
+Keep the pinned dev.2 and harness commits available locally. The driver
+compares the production inputs under the supplied legacy archive with a
+fresh extraction. It resolves locked dependencies in that fresh tree and
+uses its CLI for the schema 1 controls and schema 2 refusals. This prevents
+cached package mappings in the supplied archive from redirecting imports.
 
 ```bash
 set -eu
@@ -322,3 +327,33 @@ matrix passed on fresh copies, including five widget reopens. The driver
 rejected both the old report without a digest and a different AOT executable.
 See `/private/tmp/meshchan-2d8-review.E4uDvz` for `unit-host.log`,
 `compat.log`, `run.log` and `results/events.jsonl`.
+
+## Legacy source and BLE privacy follow-up
+
+Before this fix, edits to temporary copies of the dev.2 entry point and
+Core passed the archive check. The new comparison rejected independent
+changes to the CLI, Core and link library before dependency resolution.
+The event log now records the pinned commit and a digest of its production
+input inventory. The two test overlays remain separate from that inventory.
+
+The previous scanner also accepted the BLE Ping content and route as
+integer arrays, directly and inside JSON strings. Both now share the same
+marker definitions as the hexadecimal checks. The first run exposed a
+false positive in the local operation presets. The scanner now validates
+the exact seeded route in the BLE presets' local parameters before scanning
+the other fields. The same bytes elsewhere, including in an unrelated
+parameter or a run's nested JSON, still fail without printing the bytes.
+
+The following 41 tests passed under Python 3.15.3.
+
+```bash
+(cd tool && /opt/homebrew/bin/python3 -B -m unittest check_phase2d_interop_test \
+  schema1_samples_test candidate_common_test delivery_environment_test)
+```
+
+The rerun used fresh copies with the previous compatibility build and
+closed BLE fixtures. Both producers, both first owners, rollback, old
+client refusal, TCP, BLE and all five widget reopens passed. Independent
+historical verification of the originals also passed. Local evidence is
+under `/private/tmp/meshchan-2d8-audit.mTdQdn` in `mutations.log`,
+`unit2.log`, `run2.log`, `results2/events.jsonl` and `verify.log`.

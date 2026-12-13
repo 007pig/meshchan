@@ -62,6 +62,20 @@ class InteropTest(unittest.TestCase):
                     check.scan_log(prefix + value + ' done', check.PRIVATE_HEX)
                 self.assertNotIn(value, str(caught.exception))
 
+    def test_expanded_logs_reject_private_sequences_inside_frames(self):
+        prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
+        for index, marker in enumerate(check.PRIVATE_HEX):
+            raw = list(bytes.fromhex(marker))
+            frame = [170, *raw, 85]
+            with self.subTest(index=index):
+                line = prefix + json.dumps({'nested': frame}) + ' done'
+                with self.assertRaisesRegex(ValueError, 'Raw content at diagnostics line 2') as caught:
+                    check.scan_log(line, check.PRIVATE_HEX)
+                self.assertNotIn(str(raw)[1:-1], str(caught.exception))
+                check.scan_log(prefix + json.dumps([170, *raw[:-1], 85]), check.PRIVATE_HEX)
+                check.scan_log(prefix + json.dumps([*raw[:2], 42, *raw[2:]]), check.PRIVATE_HEX)
+                check.scan_log(prefix + json.dumps([raw[:2], raw[2:]]), check.PRIVATE_HEX)
+
     def test_zero_run_ble_business_rows_are_scanned(self):
         saved = 'saved-id'
         clean = dict(stored_connections=[(saved, 'SAVED_PROCESS_NAME 设备', 'ble', None, None, None,

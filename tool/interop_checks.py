@@ -144,8 +144,11 @@ def scan(value, markers, path='diagnostics'):
             }, f'Private field at {path}[{i}]')
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, (list, tuple)):
-        require(tuple(value) not in PRIVATE_BYTES, 'Raw content at ' + path)
         for i, child in enumerate(value):
+            # A frame can wrap the private bytes with a header and trailer.
+            for marker in PRIVATE_BYTES:
+                if child == marker[0] and tuple(value[i:i + len(marker)]) == marker:
+                    raise ValueError('Raw content at ' + path)
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, str):
         require(not any(m.casefold() in value.casefold() for m in markers if m),

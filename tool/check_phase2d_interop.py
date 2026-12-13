@@ -381,13 +381,16 @@ class Matrix:
     def widgets(self):
         self.directory = self.root
         expected = self.root / 'widget.json'
+        for facts in self.widget.values():
+            facts['privateBytes'] = check.PRIVATE_BYTES
+            facts['forbidden'] = sorted(set(facts['forbidden']).union(check.PRIVATE_HEX))
         expected.write_text(canonical(self.widget))
         inputs = {Path(p): check.state(Path(p)) for p in self.widget}
         out, err = self.run('widgets', [self.args.flutter, 'test', '--no-pub', '--concurrency=1',
                             '-r', 'expanded', '--dart-define=INTEROP_EXPECTED=' + str(expected),
                             '--dart-define=INTEROP_DIR=' + ':'.join(self.widget),
                             'test/interop_test.dart'], APP, timeout=240)
-        require('+1: All tests passed!' in out, 'Real-store widget test did not run')
+        require('+2: All tests passed!' in out, 'Real-store widget tests did not run')
         for path, data in inputs.items():
             markers = self.widget[str(path)]['forbidden'] + [p[0] for p in data['stored_profiles']]
             check.scan_log(out, markers, 'widget stdout')

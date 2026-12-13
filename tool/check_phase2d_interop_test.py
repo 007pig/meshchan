@@ -62,6 +62,16 @@ class InteropTest(unittest.TestCase):
                     check.scan_log(prefix + value + ' done', check.PRIVATE_HEX)
                 self.assertNotIn(value, str(caught.exception))
 
+    def test_log_fragments_span_lines_and_report_their_start(self):
+        prefix = '00:00 +0: loading\n[flutter] {"ok":true}\n00:01 +1: '
+        for value in (dict(rssi=-27), [0, 60, 62, 255], dict(data=[170, 190, 145, 220, 79, 85])):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'diagnostics line 3') as caught:
+                    check.scan_log(prefix + json.dumps(value, indent=2) + ' done', check.PRIVATE_HEX)
+                self.assertNotIn('rssi', str(caught.exception))
+                self.assertNotIn('255', str(caught.exception))
+        check.scan_log(prefix + '[0,\n60, 62]\n[255]', check.PRIVATE_HEX)
+
     def test_log_messages_scan_interpolated_json_recursively(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
         raw = '[0, 60, 62, 255]'

@@ -68,10 +68,18 @@ Future<void> _legacyViews(ConnectionUi ui) async {
   expect(field('history-limit') == '1000', isTrue);
 }
 
+RegExp _privateBytes(Iterable<List<int>> sequences) {
+  final alternatives = sequences
+      .map((bytes) => bytes.join(r'\s*,\s*'))
+      .join('|');
+  return RegExp(r'(?:\[|,)\s*(?:' + alternatives + r')\s*(?=,|\])');
+}
+
 Future<void> _render(
   WidgetTester tester,
   DiagnosticRun run,
   List<String> forbidden,
+  RegExp privateBytes,
 ) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -116,13 +124,26 @@ Future<void> _render(
     );
   }
   expect(
-    forbidden.any(text.contains),
+    forbidden.any(text.contains) || privateBytes.hasMatch(text),
     isFalse,
     reason: 'Private value in History detail',
   );
 }
 
 void main() {
+  test('History privacy detects decimal payloads and framed routes', () {
+    final pattern = _privateBytes([
+      [0, 60, 62, 255],
+      [190, 145, 220, 79],
+    ]);
+    expect(pattern.hasMatch('Content: [0, 60, 62, 255]'), isTrue);
+    expect(pattern.hasMatch('Route: [190,145,220,79]'), isTrue);
+    expect(pattern.hasMatch('Frame: [170, 190,\n145, 220, 79, 85]'), isTrue);
+    expect(pattern.hasMatch('[10, 60, 62, 255]'), isFalse);
+    expect(pattern.hasMatch('[0, 60, 62, 2550]'), isFalse);
+    expect(pattern.hasMatch('[0, 60] [62, 255]'), isFalse);
+  });
+
   testWidgets(
     'Closed interop stores render saved choices and attributed History',
     (tester) async {
@@ -139,6 +160,11 @@ void main() {
         final facts = expected[path] as Map;
         final rows = facts['history'] as List;
         final forbidden = (facts['forbidden'] as List).cast<String>();
+        final privateBytes = _privateBytes(
+          (facts['privateBytes'] as List).cast<List>().map(
+            (v) => v.cast<int>(),
+          ),
+        );
         expect(rows.isNotEmpty, isTrue);
         expect(
           path.startsWith('/') &&
@@ -222,7 +248,7 @@ void main() {
         expect(ble.attempts, isEmpty);
         // This widget has no open session to reconstruct historical fields from.
         for (final run in runs) {
-          await _render(tester, run, forbidden);
+          await _render(tester, run, forbidden, privateBytes);
         }
       }
     },

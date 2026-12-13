@@ -155,7 +155,7 @@ def scan(value, markers, path='diagnostics', *, log_decoder=None):
                 'Private marker at ' + path)
         if log_decoder is not None:
             # Decoded log messages can themselves interpolate JSON into prose.
-            for fragment in log_fragments(value, log_decoder):
+            for _, fragment in log_fragments(value, log_decoder):
                 scan(fragment, markers, path + '.json', log_decoder=log_decoder)
         elif value.lstrip().startswith(('{', '[', '"')):
             try:
@@ -170,20 +170,27 @@ def log_fragments(text, decoder):
     while offset < len(text):
         if text[offset] in '{["':
             try:
-                value, offset = decoder.raw_decode(text, offset)
+                value, end = decoder.raw_decode(text, offset)
             except ValueError:
                 pass
             else:
-                yield value
+                yield offset, value
+                offset = end
                 continue
         offset += 1
 
 
 def scan_log(text, markers, path='diagnostics'):
     """Scan raw text and structured values embedded in Flutter reporter lines."""
-    decoder = json.JSONDecoder()
     for number, line in enumerate(text.splitlines(), 1):
-        scan(line, markers, f'{path} line {number}', log_decoder=decoder)
+        require(not any(m.casefold() in line.casefold() for m in markers if m),
+                f'Private marker at {path} line {number}')
+    decoder = json.JSONDecoder()
+    previous, number = 0, 1
+    for offset, fragment in log_fragments(text, decoder):
+        number += text.count('\n', previous, offset)
+        previous = offset
+        scan(fragment, markers, f'{path} line {number}', log_decoder=decoder)
 
 
 def scan_business(data, markers, *, ble):

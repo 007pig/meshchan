@@ -57,9 +57,11 @@ IPv4 loopback binding. Use fresh destinations on every run.
 Run compatibility with `--build-products` in a fresh directory. It captures
 the product input hashes before building both bundles and checks them
 after each build and again after validation. The matrix checks the
-`productBuild` record against the current inputs and the supplied CLI
-digest before copying any sample. Reports from prebuilt bundles lack
-this evidence and must be regenerated for this matrix.
+`productBuild` record against the current inputs, the supplied CLI digest
+and the relative paths and SHA-256 digests of all files in the bundle's
+`lib/` directory before copying samples and again after the widget checks.
+Regenerate reports that lack the runtime library inventory, including
+reports from prebuilt bundles.
 Keep the pinned dev.2 and harness commits available locally. The driver
 compares the production inputs under the supplied legacy archive with a
 fresh extraction. It resolves locked dependencies in that fresh tree and

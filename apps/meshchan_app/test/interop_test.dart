@@ -68,6 +68,11 @@ Future<void> _legacyViews(ConnectionUi ui) async {
   expect(field('history-limit') == '1000', isTrue);
 }
 
+bool _containsPrivateMarker(String text, List<String> forbidden) {
+  final normalized = text.toLowerCase();
+  return forbidden.any((marker) => normalized.contains(marker.toLowerCase()));
+}
+
 RegExp _privateBytes(Iterable<List<int>> sequences) {
   final alternatives = sequences
       .map((bytes) => bytes.join(r'\s*,\s*'))
@@ -124,14 +129,29 @@ Future<void> _render(
     );
   }
   expect(
-    forbidden.any(text.contains) || privateBytes.hasMatch(text),
+    _containsPrivateMarker(text, forbidden) || privateBytes.hasMatch(text),
     isFalse,
     reason: 'Private value in History detail',
   );
 }
 
 void main() {
-  test('History privacy detects decimal payloads and framed routes', () {
+  test('History privacy detects hex, decimal payloads and framed routes', () {
+    const markers = [
+      '003c3eff',
+      'be91dc4f',
+      '00f9e3a8b7c1fe',
+      '0011133C3E80FF',
+    ];
+    for (final value in [
+      '003C3EFF',
+      'BE91DC4F',
+      '00F9e3A8b7C1FE',
+      '0011133c3e80ff',
+    ]) {
+      expect(_containsPrivateMarker('Detail: $value', markers), isTrue);
+    }
+    expect(_containsPrivateMarker('Detail: 003C3E', markers), isFalse);
     final pattern = _privateBytes([
       [0, 60, 62, 255],
       [190, 145, 220, 79],

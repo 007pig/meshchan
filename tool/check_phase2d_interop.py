@@ -43,11 +43,11 @@ def verify_compatibility(compatibility, cli):
             and compatibility['newUserVersion'] == 2, 'Missing compatibility evidence')
     require(compatibility.get('productCompilationInputHashes') == product_inputs(),
             'Product inputs differ from the compatibility report')
-    cli_hash = digest(cli)
+    identity = build_identity(compatibility['productCompilationInputHashes'], cli)
+    cli_hash = identity['cliSha256']
     require(compatibility.get('productCliSha256') == cli_hash,
             'Missing or mismatched CLI digest. Regenerate the compatibility report.')
-    require(compatibility.get('productBuild') ==
-            build_identity(compatibility['productCompilationInputHashes'], cli_hash),
+    require(compatibility.get('productBuild') == identity,
             'Missing or mismatched build evidence. Rerun compatibility with --build-products.')
     return cli_hash
 
@@ -428,6 +428,7 @@ class Matrix:
             self.tcp(name)
         self.ble()
         self.widgets()
+        verify_compatibility(compatibility, args.cli)
         require(hashes(args.samples) == inputs['sha256'] and digest(manifest) == expected_digest,
                 'Original evidence changed')
         self.log('complete', manifest=expected_digest)

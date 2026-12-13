@@ -37,9 +37,15 @@ def rows(directory, *, expected_version=1):
                 for table in ('stored_drafts', 'stored_profiles', 'stored_settings', 'stored_runs')}
 
 
-def build_identity(inputs, cli_hash):
+def build_identity(inputs, cli):
     inventory = json.dumps(inputs, sort_keys=True).encode()
-    return dict(inputsSha256=hashlib.sha256(inventory).hexdigest(), cliSha256=cli_hash)
+    bundle = cli.resolve().parent.parent
+    libraries = {path.relative_to(bundle).as_posix(): digest(path)
+                 for path in sorted((bundle / 'lib').rglob('*')) if path.is_file()}
+    if not libraries:
+        raise ValueError('Missing CLI runtime libraries')
+    return dict(inputsSha256=hashlib.sha256(inventory).hexdigest(), cliSha256=digest(cli),
+                runtimeLibrarySha256=libraries)
 
 
 def build_products(base, dart, env):
@@ -54,8 +60,8 @@ def build_products(base, dart, env):
         if product_inputs() != inputs:
             raise ValueError('Product inputs changed during compilation')
         if name == 'cli':
-            cli_hash = digest(base / 'cli/bundle/bin/meshctl')
-    return inputs, build_identity(inputs, cli_hash)
+            build = build_identity(inputs, base / 'cli/bundle/bin/meshctl')
+    return inputs, build
 
 
 def main():
@@ -102,9 +108,9 @@ def main():
     checks.check(args.expected_version + ' AOT runCli/core records into schema-1 file',
         [str(current), '--recording-directory', str(legacy), '--expected-version', args.expected_version], folder, out='')
     product = base / 'cli/bundle/bin/meshctl'
-    product_hash = digest(product)
-    if build and build != build_identity(inputs, product_hash):
-        raise ValueError('CLI changed after compilation')
+    if build and build != build_identity(inputs, product):
+        raise ValueError('CLI bundle changed after compilation')
+    product_hash = build['cliSha256'] if build else digest(product)
     checks.check('new product business commit into legacy file', [str(product), '--data-dir', str(legacy),
         'draft', 'create', '--body=new ' + args.expected_version + ' 中文😀', '--json'], folder, out='')
     nonempty_history_checks(checks, 'schema compatibility', [str(product)], folder, legacy, args.expected_version)
@@ -141,7 +147,9 @@ def main():
                          'sqliteFilesBeforeAndAfter': previous})
     if inputs != product_inputs():
         raise ValueError('Product inputs changed during compatibility checks')
-    if digest(product) != product_hash:
+    if build and build != build_identity(inputs, product):
+        raise ValueError('CLI bundle changed during compatibility checks')
+    if not build and digest(product) != product_hash:
         raise ValueError('CLI changed during compatibility checks')
     write_json(base / 'schema-compatibility.json', {'status': 'PASS',
         'processPath': env['PATH'], 'dartExecutable': str(args.dart),

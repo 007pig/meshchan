@@ -17,14 +17,31 @@ from schema1_samples import HARNESS, LEGACY_HARNESS
 class InteropTest(unittest.TestCase):
     def test_compatibility_binds_product_inputs_and_executable(self):
         with TemporaryDirectory() as temp:
-            cli = Path(temp) / 'meshctl'
+            cli = Path(temp) / 'bin/meshctl'
+            cli.parent.mkdir()
+            library = Path(temp) / 'lib/libsqlite3.dylib'
+            library.parent.mkdir()
+            library.write_bytes(b'validated SQLite')
+            serial = library.with_name('liblibserialport_plus.dylib')
+            serial.write_bytes(b'validated serial')
             cli.write_bytes(b'validated executable')
             report = dict(status='PASS', baselineCommit=check.PRODUCERS['dev2'][0],
                           newUserVersion=2, productCompilationInputHashes=product_inputs(),
                           productCliSha256=digest(cli))
             with self.assertRaisesRegex(ValueError, 'build evidence'):
                 verify_compatibility(report | dict(productBuild=None), cli)
-            report['productBuild'] = build_identity(report['productCompilationInputHashes'], digest(cli))
+            report['productBuild'] = build_identity(report['productCompilationInputHashes'], cli)
+            verify_compatibility(report, cli)
+            for path in (library, serial):
+                with self.subTest(library=path.name):
+                    original = path.read_bytes()
+                    path.write_bytes(b'replacement')
+                    with self.assertRaisesRegex(ValueError, 'build evidence'):
+                        verify_compatibility(report, cli)
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, 'build evidence'):
+                        verify_compatibility(report, cli)
+                    path.write_bytes(original)
             verify_compatibility(report, cli)
             stale = report['productCompilationInputHashes'] | {'pubspec.lock': '0' * 64}
             with patch('check_phase2d_interop.product_inputs', return_value=stale):

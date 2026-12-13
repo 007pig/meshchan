@@ -73,7 +73,7 @@ bool _containsPrivateMarker(String text, List<String> forbidden) {
   return forbidden.any((marker) => normalized.contains(marker.toLowerCase()));
 }
 
-RegExp _privateBytes(Iterable<List<int>> sequences) {
+bool Function(String) _privateBytes(Iterable<List<int>> sequences) {
   final alternatives = sequences
       .map((bytes) => bytes.join(r'\s*,\s*'))
       .join('|');
@@ -85,14 +85,32 @@ RegExp _privateBytes(Iterable<List<int>> sequences) {
       base64UrlEncode(bytes).replaceAll('=', ''),
     ],
   };
-  return RegExp([decimal, ...encoded.map(RegExp.escape)].join('|'));
+  final literal = RegExp([decimal, ...encoded.map(RegExp.escape)].join('|'));
+  final tokens = RegExp(r'[A-Za-z0-9+/_-]{6,}');
+  // Latin-1 maps each byte to one code unit, preserving frame boundaries.
+  final markers = sequences.map((bytes) => latin1.decode(bytes)).toList();
+  return (text) {
+    if (literal.hasMatch(text)) return true;
+    for (final match in tokens.allMatches(text)) {
+      final token = match[0]!;
+      if (token.length % 4 == 1) continue;
+      try {
+        final frame = latin1.decode(base64.decode(base64.normalize(token)));
+        if (markers.any(frame.contains)) return true;
+      } on FormatException {
+        // Ordinary words can also match the Base64 alphabet.
+        continue;
+      }
+    }
+    return false;
+  };
 }
 
 Future<void> _render(
   WidgetTester tester,
   DiagnosticRun run,
   List<String> forbidden,
-  RegExp privateBytes,
+  bool Function(String) privateBytes,
   RegExp? savedPort,
 ) async {
   await tester.pumpWidget(
@@ -139,7 +157,7 @@ Future<void> _render(
   }
   expect(
     _containsPrivateMarker(text, forbidden) ||
-        privateBytes.hasMatch(text) ||
+        privateBytes(text) ||
         (savedPort?.hasMatch(text) ?? false),
     isFalse,
     reason: 'Private value in History detail',
@@ -163,7 +181,7 @@ void main() {
       expect(_containsPrivateMarker('Detail: $value', markers), isTrue);
     }
     expect(_containsPrivateMarker('Detail: 003C3E', markers), isFalse);
-    final pattern = _privateBytes([
+    final containsPrivate = _privateBytes([
       [0, 60, 62, 255],
       [0, 249, 227, 168, 183, 193, 254],
       [190, 145, 220, 79],
@@ -179,15 +197,29 @@ void main() {
       'ABETPD6A/w==',
       'ABETPD6A_w',
     ]) {
-      expect(pattern.hasMatch('Detail: $value'), isTrue);
+      expect(containsPrivate('Detail: $value'), isTrue);
     }
-    expect(pattern.hasMatch('Detail: VPHCTW=='), isFalse);
-    expect(pattern.hasMatch('Content: [0, 60, 62, 255]'), isTrue);
-    expect(pattern.hasMatch('Route: [190,145,220,79]'), isTrue);
-    expect(pattern.hasMatch('Frame: [170, 190,\n145, 220, 79, 85]'), isTrue);
-    expect(pattern.hasMatch('[10, 60, 62, 255]'), isFalse);
-    expect(pattern.hasMatch('[0, 60, 62, 2550]'), isFalse);
-    expect(pattern.hasMatch('[0, 60] [62, 255]'), isFalse);
+    expect(containsPrivate('Detail: qgA8Pv9V'), isTrue);
+    for (final header in [
+      [255],
+      [255, 254],
+      [255, 254, 253],
+    ]) {
+      final frame = [...header, 190, 145, 220, 79, 85];
+      expect(containsPrivate('frame=${base64Encode(frame)}'), isTrue);
+      expect(
+        containsPrivate(base64UrlEncode(frame).replaceAll('=', '')),
+        isTrue,
+      );
+    }
+    expect(containsPrivate(base64Encode([170, 0, 60, 62, 254, 85])), isFalse);
+    expect(containsPrivate('Detail: VPHCTW=='), isFalse);
+    expect(containsPrivate('Content: [0, 60, 62, 255]'), isTrue);
+    expect(containsPrivate('Route: [190,145,220,79]'), isTrue);
+    expect(containsPrivate('Frame: [170, 190,\n145, 220, 79, 85]'), isTrue);
+    expect(containsPrivate('[10, 60, 62, 255]'), isFalse);
+    expect(containsPrivate('[0, 60] [62, 255]'), isFalse);
+    expect(containsPrivate('[0, 60, 62, 2550]'), isFalse);
   });
 
   testWidgets(

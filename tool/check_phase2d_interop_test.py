@@ -1,4 +1,5 @@
 """Mutation tests for the product matrix. No historical database is edited."""
+import base64
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -124,6 +125,25 @@ class InteropTest(unittest.TestCase):
                      '{rssiCount: 2, tokenCount: 0, ports: 0}', '{status: ok}, host: unavailable',
                      json.dumps(dict(message='status, token: unavailable'))):
             check.scan_log(prefix + safe, [])
+
+    def test_base64_frames_are_checked_at_every_byte_alignment(self):
+        with self.assertRaisesRegex(ValueError, 'Private marker'):
+            check.scan_log('detail qgA8Pv9V', check.PRIVATE_HEX)
+        for marker in check.PRIVATE_HEX:
+            raw = bytes.fromhex(marker)
+            for size in (1, 2, 3):
+                for tail in (b'', b'U', b'UV'):
+                    frame = b'\xff' * size + raw + tail
+                    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                        padded = encode(frame).decode('ascii')
+                        for token in (padded, padded.rstrip('=')):
+                            with self.assertRaisesRegex(ValueError, 'Private marker') as caught:
+                                check.scan_log('detail ' + token, check.PRIVATE_HEX)
+                            self.assertNotIn(token, str(caught.exception))
+                            with self.assertRaisesRegex(ValueError, 'Private marker'):
+                                check.scan({'detail': 'frame=' + token}, [])
+            near = b'\xaa' + raw[:-1] + bytes([raw[-1] ^ 1]) + b'U'
+            check.scan_log('detail ' + base64.b64encode(near).decode('ascii'), [])
 
     def test_base64_private_bytes_are_rejected_in_logs_and_projections(self):
         for value in ('ADw+/w==', 'ADw-_w', 'APnjqLfB/g==', 'APnjqLfB_g',

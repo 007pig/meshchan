@@ -16,10 +16,12 @@ DRAFT = ['draft', 'list', '--json']
 # TCP content, BLE Ping content and route, and the historical payload.
 BLE_ROUTE_HEX = 'be91dc4f'
 PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, '0011133C3E80FF')
-PRIVATE_BYTES = tuple(tuple(bytes.fromhex(marker)) for marker in PRIVATE_HEX)
+PRIVATE_SEQUENCES = tuple(bytes.fromhex(marker) for marker in PRIVATE_HEX)
+PRIVATE_BYTES = tuple(map(tuple, PRIVATE_SEQUENCES))
 # Unpadded substrings also match padded output. Base64 is case-sensitive.
-PRIVATE_BASE64 = {encode(bytes(raw)).decode('ascii').rstrip('=') for raw in PRIVATE_BYTES
+PRIVATE_BASE64 = {encode(raw).decode('ascii').rstrip('=') for raw in PRIVATE_SEQUENCES
                   for encode in (base64.b64encode, base64.urlsafe_b64encode)}
+BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/_-]{6,}')
 PRIVATE_FIELDS = {
     'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
     'port', 'savedport', 'tcpport', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
@@ -37,11 +39,25 @@ def saved_port_pattern(port):
     return rf'\b(?:port|tcp[_ -]?port|saved[_ -]?port)\b"?\s*(?:[:=]\s*|is\s+)?"?{port}\b'
 
 
+def contains_private_frame(text):
+    # A header shifts Base64 groups, so search the decoded bytes as well.
+    for match in BASE64_TOKEN.finditer(text):
+        token = match.group()
+        if len(token) % 4 == 1:
+            continue
+        token = token.replace('-', '+').replace('_', '/')
+        frame = base64.b64decode(token + '=' * (-len(token) % 4), validate=True)
+        if any(raw in frame for raw in PRIVATE_SEQUENCES):
+            return True
+    return False
+
+
 def scan_markers(text, markers, path):
     folded = text.casefold()
     require(not any(m.search(folded) if isinstance(m, re.Pattern) else m.casefold() in folded
                     for m in markers if m)
-            and not any(encoded in text for encoded in PRIVATE_BASE64),
+            and not any(encoded in text for encoded in PRIVATE_BASE64)
+            and not contains_private_frame(text),
             'Private marker at ' + path)
 
 

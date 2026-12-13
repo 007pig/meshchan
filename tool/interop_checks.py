@@ -158,6 +158,26 @@ def scan(value, markers, path='diagnostics'):
             scan(decoded, markers, path + '.json')
 
 
+def scan_log(text, markers, path='diagnostics'):
+    """Scan raw text and structured values embedded in Flutter reporter lines."""
+    decoder = json.JSONDecoder()
+    for number, line in enumerate(text.splitlines(), 1):
+        location = f'{path} line {number}'
+        scan(line, markers, location)
+        offset = 0
+        while offset < len(line):
+            if line[offset] in '{["':
+                try:
+                    value, end = decoder.raw_decode(line, offset)
+                except ValueError:
+                    pass
+                else:
+                    scan(value, markers, location)
+                    offset = end
+                    continue
+            offset += 1
+
+
 def scan_business(data, markers, *, ble):
     for table in ('stored_drafts', 'stored_settings', 'stored_runs'):
         scan(data[table], markers, table)

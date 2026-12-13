@@ -15,7 +15,7 @@ import sys
 import time
 
 from candidate_common import ROOT, digest, product_inputs
-from check_schema_compatibility import database_files
+from check_schema_compatibility import build_identity, database_files
 import interop_checks as check
 from schema1_samples import (HARNESS, PRODUCERS, canonical, comparable, copy_closed, extract_source, hashes,
                              require, snapshot)
@@ -46,6 +46,9 @@ def verify_compatibility(compatibility, cli):
     cli_hash = digest(cli)
     require(compatibility.get('productCliSha256') == cli_hash,
             'Missing or mismatched CLI digest. Regenerate the compatibility report.')
+    require(compatibility.get('productBuild') ==
+            build_identity(compatibility['productCompilationInputHashes'], cli_hash),
+            'Missing or mismatched build evidence. Rerun compatibility with --build-products.')
     return cli_hash
 
 
@@ -254,11 +257,11 @@ class Matrix:
         markers.append(saved[0])
         check.scan_business(data, markers, ble=saved[2] == 'ble')
         markers.extend(p[i] for p in data['stored_profiles'] for i in (1, 2) if p[i])
-        self.widget[str(self.directory)] = dict(history=check.links(data), forbidden=markers)
+        if data['stored_runs']:
+            self.widget[str(self.directory)] = dict(history=check.links(data), forbidden=markers)
         self.markers = markers + [p[0] for p in data['stored_profiles']]
 
     def history(self, data, legacy=None):
-        self.privacy(data)
         page = self.cli(['history', 'list', '--json'])
         details = [self.cli(['history', 'show', '--id', r[0], '--json']) for r in check.ordered(data)]
         start = datetime.now(UTC)
@@ -303,6 +306,7 @@ class Matrix:
             observe(0)
             self.app('pending', data, a, saved)
             observe(0)
+            self.privacy(data)
             self.history(data, legacy)
             args = ['datagram', 'ping', '--profile=' + profile, '--content-hex=003c3eff',
                     '--record', '--json']
@@ -317,6 +321,7 @@ class Matrix:
             after = check.state(d)
             row = check.addition(data, after, 'stored_runs', rid)
             require(row[3] == profile and len({rid, profile, saved}) == 3, 'Wrong Ping attribution')
+            self.privacy(after)
             details = self.history(after, legacy)
             detail, = [v['run'] for v in details if v['run']['runId'] == rid]
             for field in ('result', 'cleanup'):
@@ -354,14 +359,15 @@ class Matrix:
                     and data['stored_selection'] == [(1, saved[0])], 'Wrong BLE selection')
             check.same(receipt['runs'], {r[0]: r[1] for r in data['stored_runs']}, 'BLE run IDs')
             require(len(data['stored_runs']) == int(suffix == 'ping'), 'Wrong BLE recording count')
+            self.privacy(data)
             out, err = self.run(mode, [self.args.dart, 'run', 'tool/ble_recorded_storage.dart',
                                        'reopen-saved', d], APP)
             require(not err, 'Unexpected BLE verifier stderr')
             check.same(json.loads(out), dict(passed=True, runs=receipt['runs'], storageClosed=True,
                                              savedVerified=True), 'BLE verification failed')
             self.log(mode, fixturePid=pid, registrations=registrations, runs=len(receipt['runs']))
-            check.scan((self.args.ble_evidence / (mode + '.log')).read_text(),
-                       [*PRIVATE_FIXTURE_MARKERS, saved[0], *receipt['presetIds'].values()])
+            check.scan_log((self.args.ble_evidence / (mode + '.log')).read_text(),
+                           [*self.markers, *receipt['presetIds'].values()], mode)
             if suffix == 'ping':
                 row, = data['stored_runs']
                 require(row[3] == receipt['presetIds']['ping'] and len({saved[0], row[0], row[3]}) == 3,
@@ -383,8 +389,9 @@ class Matrix:
                             'test/interop_test.dart'], APP, timeout=240)
         require('+1: All tests passed!' in out, 'Real-store widget test did not run')
         for path, data in inputs.items():
-            check.scan(out + err, self.widget[str(path)]['forbidden'] +
-                       [p[0] for p in data['stored_profiles']])
+            markers = self.widget[str(path)]['forbidden'] + [p[0] for p in data['stored_profiles']]
+            check.scan_log(out, markers, 'widget stdout')
+            check.scan_log(err, markers, 'widget stderr')
             check.same(check.state(path), data, 'Widget changed committed data')
         self.log('widgets passed', stores=len(inputs))
 

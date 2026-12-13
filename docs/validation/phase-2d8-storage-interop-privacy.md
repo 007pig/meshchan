@@ -54,9 +54,12 @@ Flutter 3.50.0 and its Dart 3.14.0. Use Apple Clang first in this shell.
 The initial LLVM 18 native hook failed to link the System library. No
 global tool or dependency settings changed. Allow local process locks and
 IPv4 loopback binding. Use fresh destinations on every run.
-Regenerate compatibility reports that predate `productCliSha256`. The
-driver checks the current product compilation inputs and the SHA-256 of
-the supplied CLI against the report before copying any sample.
+Run compatibility with `--build-products` in a fresh directory. It captures
+the product input hashes before building both bundles and checks them
+after each build and again after validation. The matrix checks the
+`productBuild` record against the current inputs and the supplied CLI
+digest before copying any sample. Reports from prebuilt bundles lack
+this evidence and must be regenerated for this matrix.
 Keep the pinned dev.2 and harness commits available locally. The driver
 compares the production inputs under the supplied legacy archive with a
 fresh extraction. It resolves locked dependencies in that fresh tree and
@@ -83,8 +86,7 @@ fi
 "$PY" -B tool/schema1_samples.py verify "$S" --dart "$DART"
 "$PY" -B tool/schema1_samples.py copy "$S" --destination "$W/core"
 mkdir "$W/compat"
-(cd apps/meshctl; "$DART" build cli --target=bin/meshctl.dart --output="$W/compat/cli"; "$DART" build cli --target=tool/datagram_acceptance.dart --output="$W/compat/acceptance")
-"$PY" -B tool/check_schema_compatibility.py --dart "$DART" --build-directory "$W/compat" --expected-version 0.1.0-rc.1
+"$PY" -B tool/check_schema_compatibility.py --build-products --dart "$DART" --build-directory "$W/compat" --expected-version 0.1.0-rc.1
 "$PY" -B tool/verify_schema2.py --samples "$S" --copies "$W/core" --dart "$DART" --cli "$CLI"
 "$PY" -B apps/meshchan_app/tool/check_ble_recorded_process.py --flutter "$FLUTTER" --dart "$DART" --saved-first-start-sequence --evidence-root "$W/ble"
 "$PY" -B tool/check_phase2d_interop.py \
@@ -357,3 +359,19 @@ client refusal, TCP, BLE and all five widget reopens passed. Independent
 historical verification of the originals also passed. Local evidence is
 under `/private/tmp/meshchan-2d8-audit.mTdQdn` in `mutations.log`,
 `unit2.log`, `run2.log`, `results2/events.jsonl` and `verify.log`.
+
+## Build provenance and diagnostic privacy follow-up
+
+The matrix now checks JSON embedded in expanded Flutter output and scans
+BLE logs for hexadecimal payloads and routes. Refusal and Check also scan
+persisted business rows even when History is empty.
+
+All 51 tests passed with `/opt/homebrew/bin/python3` 3.15.3 using the
+previous unit command with `regression_1d10_test` added. A fresh
+`--build-products` run passed all eight compatibility checks. The matrix
+used fresh copies of both producers and reused the closed BLE fixtures
+from `/private/tmp/meshchan-2d8.d9nhe7/ble`. All migration orders, TCP,
+BLE and five widget reopens passed. The original hashes stayed unchanged.
+Local evidence is under `/private/tmp/meshchan-2d8-review3.ds6reS` in
+`unit.log`, `build.log`, `compat/schema-compatibility.json`, `run.log`
+and `results/events.jsonl`.

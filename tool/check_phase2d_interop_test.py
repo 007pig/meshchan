@@ -1,4 +1,5 @@
 """Mutation tests for the product matrix. No historical database is edited."""
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ from unittest.mock import patch
 import interop_checks as check
 from candidate_common import digest, product_inputs
 from check_phase2d_interop import Matrix, verify_compatibility
-from check_schema_compatibility import database_files
+from check_schema_compatibility import build_identity, build_products, database_files
 from schema1_samples import HARNESS, LEGACY_HARNESS
 
 
@@ -21,15 +22,74 @@ class InteropTest(unittest.TestCase):
             report = dict(status='PASS', baselineCommit=check.PRODUCERS['dev2'][0],
                           newUserVersion=2, productCompilationInputHashes=product_inputs(),
                           productCliSha256=digest(cli))
+            with self.assertRaisesRegex(ValueError, 'build evidence'):
+                verify_compatibility(report | dict(productBuild=None), cli)
+            report['productBuild'] = build_identity(report['productCompilationInputHashes'], digest(cli))
             verify_compatibility(report, cli)
             stale = report['productCompilationInputHashes'] | {'pubspec.lock': '0' * 64}
+            with patch('check_phase2d_interop.product_inputs', return_value=stale):
+                with self.assertRaisesRegex(ValueError, 'build evidence'):
+                    verify_compatibility(report | dict(productCompilationInputHashes=stale), cli)
             with self.assertRaisesRegex(ValueError, 'Product inputs'):
                 verify_compatibility(report | dict(productCompilationInputHashes=stale), cli)
             with self.assertRaisesRegex(ValueError, 'CLI digest'):
                 verify_compatibility({k: v for k, v in report.items() if k != 'productCliSha256'}, cli)
             cli.write_bytes(b'replacement executable')
+            with self.assertRaisesRegex(ValueError, 'build evidence'):
+                verify_compatibility(report | dict(productCliSha256=digest(cli)), cli)
             with self.assertRaises(ValueError):
                 verify_compatibility(report, cli)
+
+    def test_build_rejects_reused_outputs_and_changing_inputs(self):
+        with TemporaryDirectory() as temp, patch('check_schema_compatibility.subprocess.run') as run:
+            root = Path(temp)
+            with patch('check_schema_compatibility.product_inputs', side_effect=[{}, {'a': 'changed'}]):
+                with self.assertRaisesRegex(ValueError, 'changed during compilation'):
+                    build_products(root, 'dart', {})
+            run.assert_called_once()
+            (root / 'cli').mkdir()
+            with self.assertRaisesRegex(ValueError, 'new directory'):
+                build_products(root, 'dart', {})
+            run.assert_called_once()
+
+    def test_expanded_logs_scan_embedded_values_without_echoing_them(self):
+        prefix = '00:00 +0: loading\n[flutter] 00:01 +1: {"ok":true} '
+        check.scan_log(prefix + '[1, 2] done', check.PRIVATE_HEX)
+        for value in ('{"rssi":-27}', '[0,249,227,168,183,193,254]',
+                      json.dumps('{"nested":[190,145,220,79]}'), *check.PRIVATE_HEX):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'line 2') as caught:
+                    check.scan_log(prefix + value + ' done', check.PRIVATE_HEX)
+                self.assertNotIn(value, str(caught.exception))
+
+    def test_zero_run_ble_business_rows_are_scanned(self):
+        saved = 'saved-id'
+        clean = dict(stored_connections=[(saved, 'SAVED_PROCESS_NAME 设备', 'ble', None, None, None,
+                                          '  SAVED_PROCESS_HINT 🛰️  ')],
+                     stored_selection=[(1, saved)], stored_profiles=[], stored_settings=[],
+                     stored_runs=[], stored_drafts=[])
+        leak = clean | dict(stored_drafts=[('DISCOVERY_ONLY_FIXTURE',)])
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixtures = []
+            for index, (suffix, fact, runs) in enumerate([('denied', 'checkRefused', []),
+                                                         ('check', 'checkReleased', [0])]):
+                mode = 'saved-ble-' + suffix
+                (root / (mode + '.log')).write_text('passed')
+                receipt = dict(scenario=mode, fixturePid=index, released=True, exited=True,
+                               ports=0, pending=0, nativeConnectionAttempts=len(runs),
+                               registeredRunsAtCreate=runs, runs={}, presetIds={},
+                               savedIdSha256=sha256(saved.encode()).hexdigest())
+                fixtures.append((root, receipt | {fact: True}))
+                matrix = Matrix(SimpleNamespace(evidence_root=root, ble_evidence=root, dart='dart'))
+                verified = dict(passed=True, runs={}, storageClosed=True, savedVerified=True)
+                with (self.subTest(mode=mode),
+                      patch('check_phase2d_interop.closed_fixture', side_effect=fixtures),
+                      patch.object(check, 'state', side_effect=[clean, clean] * index + [leak]),
+                      patch.object(matrix, 'run', return_value=(json.dumps(verified), ''))):
+                    with self.assertRaisesRegex(ValueError, 'Private marker at stored_drafts'):
+                        matrix.ble()
+                    self.assertFalse(matrix.widget)
 
     def test_legacy_sources_match_pinned_tree_before_resolution(self):
         # Keep unit tests independent of Git history in shallow checkouts.

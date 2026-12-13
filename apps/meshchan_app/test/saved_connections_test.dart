@@ -567,12 +567,20 @@ void main() {
       });
       final a = _Launch(dir);
       await a.start(tester);
+      expect(
+        a.rows.map((row) => (row.content as BleConnectionContent).hint),
+        unorderedEquals([null, '']),
+      );
       for (final row in a.rows) {
         final hint = (row.content as BleConnectionContent).hint;
         await a.ui.tap('edit', row.id);
+        final editor = a.ui.quit.device.connectionEditor;
+        expect((editor.baseline!.content as BleConnectionContent).hint, hint);
+        expect(editor.hint.text, hint ?? '');
         await a.ui.enter('name', 'Updated');
         await a.save();
         final updated = a.rows.singleWhere((r) => r.id == row.id);
+        expect(updated.content.name, 'Updated');
         expect((updated.content as BleConnectionContent).hint, hint);
       }
       await a.close(writes: 2);

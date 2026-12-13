@@ -239,8 +239,19 @@ final class DeviceModel extends ChangeNotifier {
         BleDiscoveryPhase.scanning => true,
         _ => false,
       };
-  bool get canSelectBle =>
-      canScanBle && bleSnapshot?.phase == BleDiscoveryPhase.frozen;
+
+  // A row ID can remain valid through multiple selections in one frozen
+  // scan. Only callbacks from the current choice may replace or clear it.
+  int _bleChoice = 0;
+  (int?, int, int?) get bleChoiceVersion =>
+      (connections?.discoveryGeneration, _bleChoice, bleSnapshot?.scanNumber);
+
+  bool get hasCurrentBleList =>
+      bleSnapshot?.phase == BleDiscoveryPhase.frozen &&
+      (connections?.phase == ConnectionPhase.manual ||
+          connections?.currentScan == true);
+
+  bool get canSelectBle => canScanBle && hasCurrentBleList;
   bool get canCheck =>
       canAccess && allowAction() && selectedTarget != null && options != null;
 
@@ -347,7 +358,10 @@ final class DeviceModel extends ChangeNotifier {
     int? usbList,
   }) async {
     final session = connections;
-    if (session == null || !identical(session.candidate, row) || !canConfirm) {
+    if (session == null ||
+        !identical(session.candidate, row) ||
+        bleRow != null && row.content is! BleConnectionContent ||
+        !canConfirm) {
       return;
     }
     try {
@@ -365,8 +379,8 @@ final class DeviceModel extends ChangeNotifier {
         case BleConnectionContent():
           if (bleRow != null &&
               canSelectBle &&
-              session.currentScan &&
               bleSnapshot!.candidates.any((c) => identical(c.id, bleRow))) {
+            ++_bleChoice;
             await session.confirmBle(bleRow);
           }
       }
@@ -446,6 +460,7 @@ final class DeviceModel extends ChangeNotifier {
     final target = _controller?.selectBle(candidate);
     if (target != null) {
       _mode = DeviceConnectionMode.ble;
+      ++_bleChoice;
       _bleSelection = (candidate: candidate, target: target);
       _notify();
     }
@@ -459,6 +474,7 @@ final class DeviceModel extends ChangeNotifier {
         _controller?.clearBleSelection() != true) {
       return false;
     }
+    ++_bleChoice;
     _bleSelection = null;
     _notify();
     return true;

@@ -1611,6 +1611,29 @@ In the configured macOS guest use the product runner's `ble-passive` and
 verification enabled. Use the [2C.6 validation record](validation/phase-2c6-ble-device-check.md)
 for the exact checks, observations, and remaining hardware qualification.
 
+## Saved BLE selection (2D.7)
+
+Run both first-start sequences from the repository root in separate, empty
+directories. The original sequence uses manual selection. The saved sequence
+uses a separate preparation runtime in each child to save and confirm a BLE
+configuration, closes it, then restores, scans and confirms again. Each
+child exits before the independent Core reader verifies its database.
+Neither controlled success qualifies an ordinary physical command path.
+
+```bash
+E="$(mktemp -d /private/tmp/meshchan-ble-starts.XXXXXX)"
+for mode in first-start saved-first-start; do
+  /opt/homebrew/bin/python3 -B apps/meshchan_app/tool/check_ble_recorded_process.py \
+    --flutter /opt/homebrew/share/flutter/bin/flutter \
+    --dart /opt/homebrew/share/flutter/bin/cache/dart-sdk/bin/dart \
+    "--$mode-sequence" --evidence-root "$E/$mode" || exit 1
+done
+```
+
+See the [2D.7 validation record](validation/phase-2d7-ble-saved-selection.md)
+for the Device and Diagnostics controls, counter locations, race barriers,
+passive guest checks and evidence limits.
+
 ## Recorded BLE diagnostics (2C.7)
 
 The focused admission tests hold the SQLite registration transaction, verify

@@ -11,6 +11,8 @@ import sys
 import tempfile
 
 PRIVATE_FIXTURE_MARKERS = (
+    'SAVED_PROCESS_NAME',
+    'SAVED_PROCESS_HINT',
     'DISCOVERY_ONLY_FIXTURE',
     'PROTOCOL_ONLY_FIXTURE',
     '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
@@ -46,7 +48,10 @@ def closed_fixture(evidence, mode):
     if len(fixtures) != 1:
         raise RuntimeError(f'Missing unique {mode} fixture. See {evidence}')
     fixture = fixtures[0]
-    receipt = json.loads((fixture / 'recorded-receipt.json').read_text(encoding='utf-8'))
+    raw = (fixture / 'recorded-receipt.json').read_text(encoding='utf-8')
+    if any(marker.lower() in raw.lower() for marker in PRIVATE_FIXTURE_MARKERS):
+        raise RuntimeError(f'Private fixture data in {mode} receipt. See {evidence}')
+    receipt = json.loads(raw)
     pid = receipt['fixturePid']
     if not isinstance(pid, int) or pid <= 1:
         raise RuntimeError(f'Invalid process receipt for {mode}. See {evidence}')
@@ -60,18 +65,27 @@ def closed_fixture(evidence, mode):
 def reopen_runs(dart, evidence, mode, fixture, receipt, *, app):
     if not isinstance(receipt.get('presetIds'), dict):
         raise RuntimeError(f'Missing seeded preset IDs for {mode}. See {evidence}')
+    saved = mode.startswith('saved-ble-')
+    verifier = 'reopen-saved' if saved else 'reopen'
     output = run(
-        [dart, 'run', 'tool/ble_recorded_storage.dart', 'reopen', str(fixture)],
+        [dart, 'run', 'tool/ble_recorded_storage.dart', verifier, str(fixture)],
         cwd=app, log=evidence / f'{mode}-reopen.log',
     )
     result = json.loads(output.strip().splitlines()[-1])
-    if result != {'passed': True, 'runs': receipt['runs'], 'storageClosed': True}:
+    expected = {'passed': True, 'runs': receipt['runs'], 'storageClosed': True}
+    if saved:
+        expected['savedVerified'] = True
+    if result != expected:
         raise RuntimeError(f'Independent reopen returned unexpected facts. See {evidence}')
     return result['runs']
 
 
-def first_start_sequence(flutter, dart, app, evidence, env):
+def first_start_sequence(flutter, dart, app, evidence, env, *, saved=False):
     steps = (
+        ('saved-ble-denied', 'saved-ble-denied', 'checkRefused', []),
+        ('saved-ble-check', 'saved-ble-check', 'checkReleased', []),
+        ('saved-ble-ping', 'saved-ble-ping', 'startedWithoutCheck', ['ping']),
+    ) if saved else (
         ('default-denied', 'ordinary worker rejects selected BLE', 'checkRefused', []),
         ('first-start-check', 'first-start-check', 'checkReleased', []),
         ('first-start-ping', 'first-start-ping', 'startedWithoutCheck', ['ping']),
@@ -79,13 +93,21 @@ def first_start_sequence(flutter, dart, app, evidence, env):
     reopened = {}
     pids = set()
     for mode, name, fact, expected in steps:
-        run([*flutter, '--plain-name', name], cwd=app, env=env,
+        selector = ['--name', f'^{name}$'] if saved else ['--plain-name', name]
+        run([*flutter, *selector], cwd=app, env=env,
             log=evidence / f'{mode}.log')
         fixture, receipt = closed_fixture(evidence, mode)
         pid = receipt['fixturePid']
         if (pid in pids or receipt.get(fact) is not True
                 or receipt.get('pending') != 0 or receipt.get('ports') != 0):
             raise RuntimeError(f'Missing independent {mode} completion facts. See {evidence}')
+        if saved:
+            counts = {'saved-ble-denied': [], 'saved-ble-check': [0], 'saved-ble-ping': [1]}
+            if (receipt.get('scenario') != mode or receipt.get('released') is not True
+                    or receipt.get('exited') is not True or not receipt.get('savedIdSha256')
+                    or receipt.get('registeredRunsAtCreate') != counts[mode]
+                    or receipt.get('nativeConnectionAttempts') != len(counts[mode])):
+                raise RuntimeError(f'Unexpected saved BLE receipt for {mode}. See {evidence}')
         pids.add(pid)
         runs = reopen_runs(dart, evidence, mode, fixture, receipt, app=app)
         if sorted(runs.values()) != expected:
@@ -106,7 +128,12 @@ def main():
     parser.add_argument('--flutter', required=True)
     parser.add_argument('--dart', required=True)
     parser.add_argument('--evidence-root', type=Path)
-    parser.add_argument(
+    sequence = parser.add_mutually_exclusive_group()
+    sequence.add_argument(
+        '--saved-first-start-sequence', action='store_true',
+        help='Repeat the three independent starts with restored saved BLE connections.',
+    )
+    sequence.add_argument(
         '--first-start-sequence', action='store_true',
         help='Run default refusal, fixture Check and fixture recorded Ping in separate processes.',
     )
@@ -122,11 +149,12 @@ def main():
     flutter = [args.flutter, 'test', '--no-pub', '--concurrency=1',
                '--reporter', 'expanded', 'test/ble/ble_recorded_process_test.dart']
     env = {**os.environ, 'MESHCHAN_BLE_RECORDED_EVIDENCE': str(evidence)}
-    if args.first_start_sequence:
-        first_start_sequence(flutter, args.dart, app, evidence, env)
+    if args.first_start_sequence or args.saved_first_start_sequence:
+        first_start_sequence(flutter, args.dart, app, evidence, env,
+                             saved=args.saved_first_start_sequence)
         return
     run(
-        [*flutter, '--name', r'^(?!.*(?:-worker-loss|first-start-))'],
+        [*flutter, '--name', r'^(?!.*(?:-worker-loss|first-start-|saved-ble-))'],
         cwd=app,
         log=evidence / 'round-trips-and-controls.log',
         env=env,

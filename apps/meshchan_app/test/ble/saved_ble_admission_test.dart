@@ -16,6 +16,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../../tool/ble_recorded_peer.dart';
 import '../../tool/ble_recorded_storage.dart';
 import '../../tool/device_scenario.dart' show deviceState;
+import '../support/connection_barrier.dart';
 
 const _name = 'SAVED_BLE_NAME_ONLY';
 const _hint = 'LOCAL_HINT_ONLY';
@@ -223,7 +224,7 @@ void main() {
     for (final record in [false, true]) {
       for (final delete in [false, true]) {
         test(
-          'Saved BLE ${hold.name}, recording=$record, delete=$delete',
+          'Saved BLE ${hold.name} across mutation, recording=$record, delete=$delete',
           () async {
             final directory = await _directory();
             final profiles = await seedRecordedPresets(directory);
@@ -259,6 +260,9 @@ void main() {
               await _select(runtime);
               target = connections.target! as BleTarget;
               final source = connections.source!;
+              expect(source.generation, runtime.generation);
+              expect(source.id, id);
+              expect(runtime.resolveBleSelection(target), isNotNull);
               final count = backend.nativeCalls;
               Future<void> start() => record
                   ? runtime
@@ -284,36 +288,50 @@ void main() {
               final preparedOnly = hold == _Hold.workerCommit;
               if (!preparedOnly) await accepted;
               expect(runtime.snapshot.gate, DeviceGateState.occupied);
+              final change = delete
+                  ? connections.delete(id)
+                  : connections.save(
+                      BleConnectionContent(name: 'Renamed'),
+                      id: id,
+                    );
+              expect(connections.phase, ConnectionPhase.changing);
+              expect(connections.target, isNull);
+              expect(connections.source, isNull);
+              await change;
               if (delete) {
-                await connections.delete(id);
                 expect(connections.candidate, isNull);
               } else {
-                await connections.save(
-                  BleConnectionContent(name: 'Renamed'),
-                  id: id,
-                );
+                expect(connections.phase, ConnectionPhase.pending);
+                expect(connections.candidate!.id, id);
                 expect(connections.candidate!.content.name, 'Renamed');
               }
+              expect((await connections.lastUsed()).id, delete ? null : id);
               expect(connections.target, isNull);
+              expect(connections.source, isNull);
               expect(runtime.resolveBleSelection(target), isNull);
               expect(backend.nativeCalls, count);
               expect(backend.attempts, isEmpty);
               expect(runtime.bleClock.now(), lessThan(cutoff));
               final rows = _runs(directory);
               expect(rows, hasLength(record && !preparedOnly ? 1 : 0));
+              final stale = throwsA(
+                isA<RuntimeFault>().having(
+                  (error) => error.host,
+                  'retired source',
+                  CoordinationFault.staleRequest,
+                ),
+              );
               if (preparedOnly) {
                 expect(runtime.snapshot.gate, DeviceGateState.free);
                 control.send(_Release.resume);
-                await expectLater(
-                  accepted,
-                  throwsA(
-                    isA<RuntimeFault>().having(
-                      (error) => error.host,
-                      'retirement',
-                      CoordinationFault.staleRequest,
-                    ),
-                  ),
-                );
+                await expectLater(accepted, stale);
+                await expectLater(start(), stale);
+                control.send(_Release.counts);
+                expect(await next<_Counts>(), (
+                  opens: 0,
+                  attempt: 0,
+                  records: 0,
+                ));
                 expect(runtime.bleClock.now(), lessThan(cutoff));
                 expect(backend.nativeCalls, count);
                 expect(_runs(directory), isEmpty);
@@ -329,6 +347,18 @@ void main() {
                     .accepted;
               } else {
                 expect(runtime.snapshot.gate, DeviceGateState.occupied);
+                // The gate rejects concurrent requests before source validation.
+                await expectLater(
+                  start(),
+                  throwsA(
+                    isA<RuntimeFault>().having(
+                      (error) => error.host,
+                      'active lease',
+                      CoordinationFault.deviceBusy,
+                    ),
+                  ),
+                );
+                expect(runtime.bleClock.now(), lessThan(cutoff));
                 control.send(_Release.resume);
               }
               await deviceState(runtime, (s) => s.gate == DeviceGateState.free);
@@ -348,7 +378,15 @@ void main() {
                 expect(attempt.registeredRunsAtCreate, 0);
               }
               expect(runtime.resolveBleSelection(target), isNull);
-              await expectLater(start(), throwsA(isA<RuntimeFault>()));
+              await expectLater(start(), stale);
+              control.send(_Release.counts);
+              // The proxy increments the attempt number at transport creation.
+              // Even after a retired Prepare, the first valid Open must be #1.
+              expect(await next<_Counts>(), (
+                opens: 1,
+                attempt: 1,
+                records: record && !preparedOnly ? 1 : 0,
+              ));
               expect(backend.attempts, hasLength(1));
             } finally {
               control?.send(_Release.resume);
@@ -441,7 +479,9 @@ Future<void> _verify(
   }
 }
 
-enum _Release { resume }
+enum _Release { resume, counts }
+
+typedef _Counts = ({int opens, int attempt, int records});
 
 void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
     (bootstrap) {
@@ -451,8 +491,13 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
       RequestEnvelope? held;
       RequestReply? prepared;
       BleBridgeCommit? pending;
+      int opens = 0, attempt = 0, records = 0;
       ordered
           .asyncMap((message) async {
+            if (message is BleBridgeOpen) {
+              opens++;
+              attempt = message.attempt;
+            }
             if (message is BleBridgeCommit && hold == _Hold.rootCommitAndOpen) {
               pending = message;
               return;
@@ -508,13 +553,19 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
           }
         },
         bleEvidence: const _Evidence(),
+        openStorage: (directory) async => BarrierStorage(
+          await CoreStorage.open(dataDirectory: directory),
+          onRecord: () => records++,
+        ),
         finish: () {
           ordered.close();
           commands.close();
         },
       );
       commands.listen((message) {
-        if (message == _Release.resume) {
+        if (message == _Release.counts) {
+          observer.send((opens: opens, attempt: attempt, records: records));
+        } else if (message == _Release.resume) {
           if (!resume.isCompleted) resume.complete();
           if (prepared != null) bootstrap.events.send(prepared);
           prepared = null;

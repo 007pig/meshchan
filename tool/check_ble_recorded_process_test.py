@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -13,6 +14,41 @@ DRIVER = (Path(__file__).resolve().parents[1]
 
 
 class FirstStartLogTest(unittest.TestCase):
+    def test_saved_sequence_withholds_success_on_child_or_reopen_failure(self):
+        sequence = runpy.run_path(str(DRIVER))['first_start_sequence']
+        receipt = {
+            'fixturePid': 101, 'scenario': 'saved-ble-denied',
+            'checkRefused': True, 'pending': 0, 'ports': 0,
+            'released': True, 'exited': True, 'savedIdSha256': 'a' * 64,
+            'registeredRunsAtCreate': [], 'nativeConnectionAttempts': 0,
+            'presetIds': {'ping': 'p', 'respond': 'r'}, 'runs': {},
+        }
+        cases = (
+            ('raise SystemExit(3)', None, 'Command failed'),
+            ('print("saved_process_hint")', None, 'Private fixture data'),
+            ('pass', {'passed': True, 'runs': {}, 'storageClosed': True},
+             'Independent reopen'),
+            ('pass', {'passed': True, 'runs': {'other': 'ping'}, 'storageClosed': True,
+                      'savedVerified': True}, 'Independent reopen'),
+        )
+        for child, result, error in cases:
+            with self.subTest(child=child, result=result), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if result is not None:
+                    # Run a controlled replacement for the independent Dart reader.
+                    (root / 'run').write_text(
+                        'import sys\nassert sys.argv[2] == "reopen-saved"\n'
+                        f'print({json.dumps(result)!r})\n', encoding='utf-8',
+                    )
+                with patch.dict(sequence.__globals__, {
+                    'closed_fixture': lambda evidence, stage: (evidence, receipt),
+                }), contextlib.redirect_stdout(io.StringIO()) as output:
+                    with self.assertRaisesRegex(RuntimeError, error) as failure:
+                        sequence([sys.executable, '-c', child], sys.executable, root,
+                                 root, None, saved=True)
+                self.assertNotIn('saved_process_hint', str(failure.exception))
+                self.assertEqual(output.getvalue(), '')
+
     def test_refuses_a_private_marker_from_each_first_start_child(self):
         sequence = runpy.run_path(str(DRIVER))['first_start_sequence']
         stages = (

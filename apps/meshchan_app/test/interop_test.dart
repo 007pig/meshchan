@@ -1,0 +1,231 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_app/ble/ble_discovery.dart';
+import 'package:meshchan_app/history/view.dart';
+import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
+import 'package:meshchan_core/meshchan_core.dart';
+
+import '../tool/ble_bridge_process.dart' show CompanionFixtureBackend;
+import '../tool/interop.dart' show readInteropHistory;
+import 'support/connection_ui.dart';
+
+const _directories = String.fromEnvironment('INTEROP_DIR');
+const _expectations = String.fromEnvironment('INTEROP_EXPECTED');
+
+// The separate product processes use the default worker. Instrument only
+// these additional widget reopens, before any native I/O could start.
+void Function(WorkerBootstrap) _audit(SendPort receipt) => (bootstrap) {
+  final port = ReceivePort();
+  var calls = 0;
+  Never forbidden() {
+    calls++;
+    throw StateError('Unexpected device access during offline inspection.');
+  }
+
+  final worker = WorkerDispatcher(
+    bootstrap,
+    send: bootstrap.events.send,
+    finish: () {
+      receipt.send(calls);
+      port.close();
+    },
+    enumeratePorts: forbidden,
+    createCheckTransport: (_) => forbidden(),
+    createDiagnosticTransport: (_) => forbidden(),
+  );
+  port.listen(worker.receive);
+  bootstrap.events.send(WorkerHello(bootstrap.generation, port.sendPort));
+  worker.start();
+};
+
+Future<void> _legacyViews(ConnectionUi ui) async {
+  String field(String key) =>
+      ui.tester.widget<TextField>(find.byKey(ValueKey(key))).controller!.text;
+  await ui.click(find.text('Drafts').first);
+  await ui.until(() => ui.quit.editor.items.isNotEmpty);
+  await ui.click(find.byKey(ValueKey(ui.quit.editor.items.single.id)));
+  await ui.until(() => ui.quit.editor.baseline != null);
+  expect(field('draft-body') == 'legacy 中文😀\r\nbody', isTrue);
+  await ui.click(find.text('Profiles and settings').first);
+  final profiles = ui.quit.profiles;
+  await ui.until(() => profiles.items.isNotEmpty);
+  for (final item in profiles.items) {
+    final key = find.byKey(ValueKey(item.id.value), skipOffstage: false);
+    await ui.tester.ensureVisible(key);
+    await ui.tester.pump();
+    expect(find.text(item.name).evaluate().isNotEmpty, isTrue);
+  }
+  final legacy = profiles.items.singleWhere((p) => p.name == 'legacy send');
+  await ui.click(find.text('Settings'));
+  await ui.until(() => profiles.settings != null);
+  expect(field('default-id') == legacy.id.value, isTrue);
+  expect(field('history-limit') == '1000', isTrue);
+}
+
+Future<void> _render(
+  WidgetTester tester,
+  DiagnosticRun run,
+  List<String> forbidden,
+) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(child: HistoryDetail(run: run)),
+      ),
+    ),
+  );
+  final text = tester
+      .widgetList<Text>(
+        find.descendant(
+          of: find.byType(HistoryDetail),
+          matching: find.byType(Text),
+        ),
+      )
+      .map((w) => w.data ?? w.textSpan!.toPlainText())
+      .join('\n');
+  final lines = text.split('\n');
+  for (final fact in [
+    'Run ID: ${run.runId.value}',
+    'Saved profile ID: ${run.profileId?.value ?? 'Not observed'}',
+    'Recorded operation: ${run.operation.name}',
+    'Prepared at (UTC): ${run.preparedAt.toIso8601String()}',
+    'Record state: ${run.recordState.name}',
+    'Request timeout (s): ${run.configuration.budgets.requestTimeoutSeconds}',
+    'Aggregate cleanup: ${run.cleanup.aggregate.name}',
+    'Recovered at (UTC): Not observed',
+    'Recovery reason: Not observed',
+    if (run.result?.reason case final reason?) 'Reason: ${reason.name}',
+    if (run.result is PingSummary) ...[
+      'Matching PONG observed: true',
+      'Exact content validated: true',
+      'Round trip succeeded: true',
+      'Send matching local OK observed: true',
+      'Send device acceptance confirmed: true',
+    ],
+  ]) {
+    expect(
+      lines.where((line) => line == fact).length,
+      1,
+      reason: 'Missing or duplicate ${fact.split(':').first}',
+    );
+  }
+  expect(
+    forbidden.any(text.contains),
+    isFalse,
+    reason: 'Private value in History detail',
+  );
+}
+
+void main() {
+  testWidgets(
+    'Closed interop stores render saved choices and attributed History',
+    (tester) async {
+      tester.view.physicalSize = const Size(1100, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final expected =
+          jsonDecode(File(_expectations).readAsStringSync()) as Map;
+      final paths = _directories.split(':');
+      expect(paths.toSet().length, paths.length);
+      expect(paths.length, expected.length);
+      for (final path in paths) {
+        final facts = expected[path] as Map;
+        final rows = facts['history'] as List;
+        final forbidden = (facts['forbidden'] as List).cast<String>();
+        expect(rows.isNotEmpty, isTrue);
+        expect(
+          path.startsWith('/') &&
+              Directory(path).resolveSymbolicLinksSync() == path &&
+              FileSystemEntity.typeSync(
+                    '$path/meshchan.sqlite',
+                    followLinks: false,
+                  ) ==
+                  FileSystemEntityType.file,
+          isTrue,
+        );
+        late Future<dynamic> calls;
+        late CompanionFixtureBackend ble;
+        final runtime = (await tester.runAsync(() async {
+          final receipt = ReceivePort();
+          calls = receipt.first;
+          ble = CompanionFixtureBackend(Directory(path), sameNamePeers: true);
+          final runtime = RuntimeController(
+            resolveDirectory: () async => path,
+            entry: _audit(receipt.sendPort),
+            bleDiscovery: BleDiscoveryOwner(ble),
+          );
+          addTearDown(() async {
+            await runtime.shutdown();
+            await ble.dispose();
+            receipt.close();
+          });
+          await runtime.start();
+          return runtime;
+        }))!;
+        final ui = ConnectionUi(tester, runtime);
+        await ui.mount();
+        final session = ui.session;
+        final candidate = session.candidate;
+        expect(
+          (await tester.runAsync(session.lastUsed))!.id == candidate?.id,
+          isTrue,
+        );
+        if (candidate == null) {
+          expect(find.text('No saved connections yet.'), findsOneWidget);
+        } else {
+          expect(session.phase, ConnectionPhase.pending);
+          expect(find.text('Pending confirmation'), findsOneWidget);
+          expect(
+            find.text('1. ${candidate.content.name}').evaluate().isNotEmpty,
+            isTrue,
+          );
+          expect(ui.control('row', candidate.id).evaluate().isNotEmpty, isTrue);
+        }
+        expect(ui.quit.device.selectedTarget, isNull);
+        if (candidate?.content is! BleConnectionContent) await _legacyViews(ui);
+        final runs = (await tester.runAsync(
+          () => readInteropHistory(runtime),
+        ))!;
+        expect(runs.length, rows.length);
+        expect(runs.map((r) => r.runId).toSet().length, rows.length);
+        for (final run in runs) {
+          final expectedRow = rows.singleWhere(
+            (r) => r['runId'] == run.runId.value,
+          );
+          expect(
+            run.profileId?.value == expectedRow['profileId'],
+            isTrue,
+            reason: 'Incorrect saved profile attribution',
+          );
+        }
+        expect(session.source, isNull);
+        expect(session.target, isNull);
+        expect(
+          (await tester.runAsync(session.lastUsed))!.id == candidate?.id,
+          isTrue,
+        );
+        await ui.close();
+        expect(
+          await tester.runAsync(
+            () => calls.timeout(const Duration(seconds: 5)),
+          ),
+          0,
+        );
+        expect(ble.nativeCalls, 0);
+        expect(ble.attempts, isEmpty);
+        // This widget has no open session to reconstruct historical fields from.
+        for (final run in runs) {
+          await _render(tester, run, forbidden);
+        }
+      }
+    },
+    skip: _directories.isEmpty && _expectations.isEmpty,
+  );
+}

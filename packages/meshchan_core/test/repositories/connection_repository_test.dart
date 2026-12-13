@@ -11,6 +11,52 @@ import '../storage/database_test.dart' show coreError;
 import '../storage/fixtures.dart' show fixtureId;
 import 'draft_repository_test.dart' show Control;
 
+// Compare the entire SQL row, including unexpected columns and stale values
+// after changing transports. Never put a private fixture value in a diff.
+Future<void> _verifyDisk(
+  CoreStorage storage,
+  List<SavedConnection> expected,
+  LocalId? pointer,
+) async {
+  final (rows, selection, runs) = await (storage as StorageHandle).useDatabase(
+    (db) async => (
+      await db.customSelect('SELECT * FROM stored_connections').get(),
+      await db.customSelect('SELECT * FROM stored_selection').getSingle(),
+      await db.customSelect('SELECT 1 FROM stored_runs').get(),
+    ),
+  );
+  expect(rows, hasLength(expected.length));
+  for (final record in expected) {
+    final content = record.content;
+    final row = rows.singleWhere((r) => r.data['id'] == record.id.value);
+    final fields = <String, Object?>{
+      'id': record.id.value,
+      'name': content.name,
+      'transport': switch (content) {
+        UsbConnectionContent() => 'usb',
+        TcpConnectionContent() => 'tcp',
+        BleConnectionContent() => 'ble',
+      },
+      'port_path': content is UsbConnectionContent ? content.portPath : null,
+      'host': content is TcpConnectionContent ? content.host : null,
+      'port': content is TcpConnectionContent ? content.port : null,
+      'hint': content is BleConnectionContent ? content.hint : null,
+    };
+    expect(row.data.keys, unorderedEquals(fields.keys));
+    for (final field in fields.entries) {
+      expect(
+        row.data[field.key] == field.value,
+        isTrue,
+        reason: 'Unexpected stored_connections.${field.key}',
+      );
+    }
+  }
+  expect(selection.data.keys, unorderedEquals(['singleton', 'connection_id']));
+  expect(selection.data['singleton'], 1);
+  expect(selection.data['connection_id'] == pointer?.value, isTrue);
+  expect(runs, isEmpty);
+}
+
 void main() {
   const name = '  山顶\u0000📻  ';
   final usb = UsbConnectionContent(name: name, portPath: ' /dev/private Path ');
@@ -49,6 +95,34 @@ void main() {
     addTearDown(s.close);
     return s;
   }
+
+  test(
+    'DATA-01 invalid saved inputs disclose only the validation code',
+    () async {
+      final s = await open();
+      final saved = await s.connections.save(tcp);
+      await s.connections.confirm(saved);
+      for (final build in <ConnectionContent Function()>[
+        () =>
+            UsbConnectionContent(name: name, portPath: '${usb.portPath}\u0000'),
+        () => TcpConnectionContent(
+          name: name,
+          host: '${tcp.host}/',
+          port: tcp.port,
+        ),
+        () => TcpConnectionContent(name: name, host: tcp.host, port: 65536),
+        () => BleConnectionContent(name: name, hint: '${ble.hint}\ud800'),
+      ]) {
+        try {
+          await s.connections.save(build(), id: saved.id);
+          fail('Invalid edit accepted');
+        } on CoreException catch (error) {
+          expect(error.toString() == 'CoreException(invalid_input)', isTrue);
+        }
+        await _verifyDisk(s, [saved], saved.id);
+      }
+    },
+  );
 
   test(
     'same-name and same-path records page by ID and restore beyond page one',
@@ -204,6 +278,7 @@ void main() {
         final a = await repo.save(usb);
         final b = await repo.save(tcp);
         await repo.confirm(a);
+        await _verifyDisk(s, [a, b], a.id);
         String? observedId;
         int? count;
         String? transport;
@@ -222,7 +297,9 @@ void main() {
           transport =
               rows.where((r) => r['id'] == a.id.value).firstOrNull?['transport']
                   as String?;
-          throw StateError('Private write failure');
+          throw StateError(
+            'private-write-2d8-$operation ${a.id.value} ${tcp.host}',
+          );
         };
         await expectLater(
           switch (operation) {
@@ -233,9 +310,9 @@ void main() {
           },
           throwsA(
             isA<CoreException>().having(
-              (e) => e.toString(),
+              (e) => e.toString() == 'CoreException(storage_write_failed)',
               'safe error',
-              'CoreException(storage_write_failed)',
+              isTrue,
             ),
           ),
         );
@@ -250,13 +327,17 @@ void main() {
           'delete' => null,
           _ => 'usb',
         });
-        expect(observedId, switch (operation) {
+        final expectedPointer = switch (operation) {
           'delete' => null,
           'confirm' => b.id.value,
           _ => a.id.value,
-        });
+        };
+        expect(observedId == expectedPointer, isTrue);
+        await _verifyDisk(s, [a, b], a.id);
         await s.close();
-        final reopened = (await open()).connections;
+        final retry = await open();
+        await _verifyDisk(retry, [a, b], a.id);
+        final reopened = retry.connections;
         expect(
           (await reopened.list()).items.map((r) => r.id),
           unorderedEquals([a.id, b.id]),
@@ -271,6 +352,29 @@ void main() {
           (await reopened.read(b.id)).content,
           isA<TcpConnectionContent>(),
         );
+        final rows = [a, b];
+        LocalId? pointer = a.id;
+        switch (operation) {
+          case 'create':
+            rows.add(
+              SavedConnection(id: (await reopened.save(ble)).id, content: ble),
+            );
+          case 'edit':
+            await reopened.save(ble, id: a.id);
+            rows[0] = a.replace(ble);
+          case 'delete':
+            await reopened.delete(a.id);
+            rows.removeAt(0);
+            pointer = null;
+          case 'confirm':
+            await reopened.confirm(b);
+            pointer = b.id;
+        }
+        await _verifyDisk(retry, rows, pointer);
+        await retry.close();
+        final committed = await open();
+        await _verifyDisk(committed, rows, pointer);
+        expect((await committed.connections.restore())?.id == pointer, isTrue);
       },
     );
   }

@@ -1,0 +1,262 @@
+"""Independent, value-redacting assertions for the Phase 2D product matrix."""
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+import json
+import sqlite3
+
+from check_schema_compatibility import database_files, rows
+from schema1_samples import PRODUCERS, canonical, require, snapshot, validate
+
+DB = 'meshchan.sqlite'
+NAME = 'Interop endpoint A'
+HOST = '127.0.0.1'
+DRAFT = ['draft', 'list', '--json']
+
+
+def same(actual, expected, stage):
+    require(canonical(actual) == canonical(expected), stage)
+
+
+def private_copy(directory):
+    require(directory.resolve() == directory and (directory / DB).is_file()
+            and all(p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1
+                    for p in directory.iterdir()), 'Missing or linked database copy')
+
+
+def unchanged_files(before, after):
+    require(before[''] and before == after, 'SQLite file set or bytes changed')
+
+
+def original(directory, name, receipt, baseline):
+    private_copy(directory)
+    unchanged_files(receipt['sqlite'], database_files(directory))
+    require(receipt['producer']['commit'] == PRODUCERS[name][0], 'Wrong producer')
+    same(snapshot(directory), baseline, 'Not a pristine schema 1 copy')
+    runs = validate(baseline, name, receipt['recording']['runIds'])
+    require([len(baseline['rows'][k]) for k in ('stored_drafts', 'stored_profiles',
+            'stored_settings', 'stored_runs')] == ([1, 2, 1, 1] if name == 'dev2' else [1, 3, 1, 4]),
+            'Wrong producer counts')
+    if name == 'pr79':
+        require(any(json.loads(r['cleanup_json'])['aggregate'] == 'failed' for r in runs),
+                'Missing historical cleanup failure')
+
+
+def state(directory):
+    private_copy(directory)
+    data = rows(directory, expected_version=2)
+    with closing(sqlite3.connect((directory / DB).as_uri() + '?mode=ro', uri=True)) as db:
+        require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+                and not db.execute('PRAGMA foreign_key_check').fetchall(), 'Damaged database')
+        for table in ('stored_connections', 'stored_selection'):
+            data[table] = db.execute('SELECT * FROM ' + table + ' ORDER BY 1').fetchall()
+    return data
+
+
+def addition(before, after, table, identity):
+    extra = [row for row in after[table] if row[0] == identity]
+    require(len(extra) == 1, 'Missing unique addition to ' + table)
+    same(after, {**before, table: sorted([*before[table], *extra])}, 'Unexpected changes to ' + table)
+    return extra[0]
+
+
+def stamp(us):
+    return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=us)).strftime(
+        '%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def success(value):
+    require(value['schemaVersion'] == 1 and value['exitCode'] == 0
+            and value['operationSucceeded'] is True and value['failure'] is None
+            and value['maintenance']['latest']['state'] == 'completed'
+            and value['maintenance']['unacknowledgedFailureCount'] == 0
+            and value['storageClose'] == {'state': 'closed', 'error': None}
+            and value['hostCleanup'] == 'succeeded' and not value['additionalFailures'],
+            'Incomplete command, maintenance or close')
+
+
+def draft(value, data):
+    success(value)
+    row, = data['stored_drafts']
+    same(value['items'], [dict(id=row[0], title=row[1], bodyUtf8ByteLength=len(row[2].encode()),
+                              createdAt=stamp(row[3]), updatedAt=stamp(row[4]), revision=row[5])],
+         'Unexpected draft')
+    require(value['nextCursor'] is None, 'Incomplete drafts')
+
+
+def refused(value, error, code):
+    reason = 'data_directory_busy' if code == 69 else 'unsupported_database_version'
+    failure = dict(domain='storage', source='open', code=reason, cleanupUnconfirmed=False)
+    same(value, dict(schemaVersion=1, command='draft', action='list', operationSucceeded=False,
+                     committed=False, reason='business_failure', exitCode=code, failure=failure,
+                     maintenance=None, storageClose=None, hostCleanup='succeeded',
+                     additionalFailures=[]), 'Wrong open refusal')
+    prefix = 'Error: Business operation failed: '
+    require(error.startswith(prefix), 'Missing classified error')
+    same(json.loads(error[len(prefix):]), failure, 'Unexpected error output')
+
+
+def released(value):
+    same(value, dict(event='release', canExit=True, resourcesReleased=True, workerExited=True,
+                     owner='released', pendingCount=0, openPortCount=0), 'Incomplete App Quit')
+
+
+def counts(value, n):
+    same(value, dict(event='counts', a=0, b=n, ping=n, eof=n), 'Wrong TCP traffic')
+
+
+def ordered(data):
+    return sorted(data['stored_runs'], key=lambda row: (row[5], row[0]), reverse=True)
+
+
+def links(data):
+    return [dict(runId=r[0], profileId=r[3]) for r in ordered(data)]
+
+
+def ready(value, data, mode):
+    settings = data['stored_settings'] or [(1, None, 1000)]
+    candidate = value['savedId'] if mode == 'save' else data['stored_selection'][0][1]
+    require(mode != 'save' or candidate, 'Missing confirmation')
+    phase = 'confirmed' if mode == 'save' else 'pending' if candidate else 'manual'
+    profiles = [dict(id=p[0], name=p[1], portHint=p[2]) for p in data['stored_profiles']]
+    value['profiles'].sort(key=lambda p: p['id'])
+    same(value, dict(event='ready', savedId=candidate, phase=phase, profiles=profiles,
+                     drafts=[dict(id=d[0], title=d[1], body=d[2], revision=d[5])
+                             for d in data['stored_drafts']], defaultProfileId=settings[0][1],
+                     historyLimit=settings[0][2], history=links(data)), 'App business data or selection')
+    return candidate
+
+
+def scan(value, markers, path='diagnostics'):
+    """Use structural offsets only. A private key must never become part of the error."""
+    if isinstance(value, dict):
+        for i, (key, child) in enumerate(value.items()):
+            scan(key, markers, f'{path}.key[{i}]')
+            require(key.lower().replace('_', '') not in {
+                'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
+                'port', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
+                'peripheralid', 'evidence', 'payload', 'content', 'advertisedname',
+                'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
+                'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
+            }, f'Private field at {path}[{i}]')
+            scan(child, markers, f'{path}[{i}]')
+    elif isinstance(value, (list, tuple)):
+        require(value != [0, 60, 62, 255], 'Raw content at ' + path)
+        for i, child in enumerate(value):
+            scan(child, markers, f'{path}[{i}]')
+    elif isinstance(value, str):
+        require(not any(m.casefold() in value.casefold() for m in markers if m),
+                'Private marker at ' + path)
+        if value.lstrip().startswith(('{', '[', '"')):
+            try:
+                decoded = json.loads(value)
+            except ValueError:
+                return
+            scan(decoded, markers, path + '.json')
+
+
+def ping_shape(configuration, result, cleanup, ble):
+    def keys(item, names):
+        require(set(item) == set(names.split()), 'Unexpected Ping projection fields')
+    budgets = dict(requestTimeoutSeconds=2 if ble else 7,
+                   initializationTimeoutSeconds=4 if ble else 15, startupDelayMilliseconds=0,
+                   taskTimeoutSeconds=8 if ble else 15)
+    same(configuration, dict(operation='ping', budgets=budgets, appTargetVersion=3,
+                             maxQueuedCommands=8, sendChannelIndex=17 if ble else 3,
+                             receiveChannelIndex=29 if ble else 2, maxEntries=16 if ble else 128,
+                             maxReadsPerBatch=8, diagnosticWireVersion=1, diagnosticDataType=65535,
+                             responseTimeoutSeconds=1 if ble else 4, contentByteLength=7 if ble else 4,
+                             route=dict(routeDescriptor=66 if ble else 255, pathByteCount=4 if ble else 0)),
+         'Unexpected effective Ping configuration')
+    keys(result, 'operation reason stage failure send reception processedEntries matchingPongObserved '
+         'exactContentValidated roundTripSucceeded firstMatchingPongElapsedUs applicationRttUs '
+         'matchingPongDuplicates')
+    keys(result['send'], 'attempted pendingAtTermination deviceAcceptanceConfirmed dispatched '
+         'localWriteCompleted localOkObserved commandFailure')
+    keys(result['reception'], 'reason publishedEntries dispatchedReads completedReads')
+    require(result['reason'] == 'completed' and result['failure'] is None
+            and result['send']['commandFailure'] is None
+            and all(result[k] is True for k in ('matchingPongObserved', 'exactContentValidated',
+                                                 'roundTripSucceeded'))
+            and all(result['send'][k] is True for k in ('localOkObserved', 'deviceAcceptanceConfirmed')),
+            'Unconfirmed Ping')
+    scope = dict(state='succeeded', failures=[])
+    host = dict(state='not_required', failures=[]) if ble else scope
+    same(cleanup, dict(aggregate='succeeded', core=scope, hostSubscriptions=host), 'Ping cleanup')
+
+
+def projections(data, markers, page, details, export, legacy=None):
+    """Match all three bounded projections, including every historical failure."""
+    for output in (page, details, export):
+        scan(output, markers)
+    same([r['runId'] for r in export['runs']], [r[0] for r in ordered(data)], 'Export IDs')
+    require(page['nextCursor'] is None, 'Incomplete History')
+    for row, item, detail, record in zip(ordered(data), page['items'], details, export['runs'], strict=True):
+        rid, op, version, profile, config, start, end, status, result, cleanup, at, reason, fmt = row
+        require(status == 'settled' and at is None and reason is None and fmt == 1
+                and any(p[0] == profile and p[3] == op for p in data['stored_profiles']),
+                'Run attribution or settlement')
+        scan([*row[:3], *row[4:]], markers, 'snapshot')
+        config, result, cleanup = map(json.loads, (config, result, cleanup))
+        same(record, dict(runId=rid, operation=op, appVersion=version, diagnosticSummaryFormatVersion=1,
+                          configuration=config, result=result, cleanup=cleanup, preparedAt=stamp(start),
+                          logicalEndedAt=stamp(end), recordState=status, recoveredAt=None,
+                          recoveryReason=None), 'Export facts')
+        if legacy and rid in legacy:
+            same([item, detail], legacy[rid], 'Legacy History changed')
+            continue
+        require(op == 'ping' and config['operation'] == result['operation'] == op, 'Expected Ping')
+        ping_shape(config, result, cleanup, legacy is None)
+        result.pop('operation')
+        config.pop('operation')
+        for scope in ('core', 'hostSubscriptions'):
+            cleanup[scope]['failureCount'] = 0
+        summary = {k: v for k, v in record.items() if k != 'configuration'}
+        same(item, {**summary, 'result': result, 'cleanup': cleanup}, 'History list facts')
+        same(detail['run'], {**item, 'configuration': config}, 'History detail facts')
+
+
+def maintenance(value):
+    same(value, dict(latest=dict(state='completed', deletedCount=0, historyLimit=1000,
+                                 deferredCount=0, error=None),
+                     unacknowledgedFailure=None, unacknowledgedFailureCount=0),
+         'Unexpected maintenance effects')
+
+
+def history_envelope(value, action):
+    success(value)
+    maintenance(value['maintenance'])
+    expected = dict(schemaVersion=1, command='history', action=action, operationSucceeded=True,
+                    reason='completed', exitCode=0, failure=None, maintenance=value['maintenance'],
+                    storageClose=dict(state='closed', error=None), hostCleanup='succeeded',
+                    additionalFailures=[])
+    if action == 'export':
+        expected.update(event='metadata', nextCursor=None)
+    elif action == 'list':
+        expected.update(committed=None, nextCursor=None, items=value['items'])
+    else:
+        expected.update(committed=None, run=value['run'])
+    same(value, expected, 'Unexpected History envelope')
+
+
+def ping_output(value):
+    maintenance(value['maintenance'])
+    recording = value['recording']
+    require(set(recording) == {'runId', 'registration', 'logical', 'cleanup', 'coordinationFailure',
+                               'fullySuccessful', 'saves'}
+            and recording['fullySuccessful'] is True and recording['coordinationFailure'] is None
+            and recording['saves'], 'Incomplete recording')
+    for phase in ('registration', 'logical', 'cleanup'):
+        save = recording[phase]
+        same(save, dict(phase=phase, state='committed', error=None, finalCleanup=phase == 'cleanup'),
+             'Missing recording commit')
+        require(save in recording['saves'], 'Missing save receipt')
+    for save in recording['saves']:
+        require(save['phase'] in ('registration', 'logical', 'cleanup')
+                and set(save) == {'phase', 'state', 'error', 'finalCleanup'}
+                and save['state'] == 'committed' and save['error'] is None, 'Failed save')
+    same(value, dict(schemaVersion=1, command='datagram', operation='ping', reason='completed',
+                     exitCode=0, failure=None, result=value['result'], cleanup=value['cleanup'],
+                     recording=recording, maintenance=value['maintenance'],
+                     storageClose=dict(state='closed', error=None),
+                     signalCleanup=dict(state='succeeded', error=None), additionalFailures=[]),
+         'Ping did not close cleanly')

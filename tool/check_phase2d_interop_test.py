@@ -1,0 +1,118 @@
+"""Mutation tests for the product matrix. No historical database is edited."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import interop_checks as check
+from check_phase2d_interop import Matrix
+from check_schema_compatibility import database_files
+
+
+class InteropTest(unittest.TestCase):
+    def test_missing_database_and_links(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            d = root / 'copy'
+            d.mkdir()
+            with self.assertRaises(ValueError):
+                check.private_copy(d)
+            source = root / 'source'
+            source.write_bytes(b'fixture')
+            path = d / check.DB
+            path.symlink_to(source)
+            with self.assertRaises(ValueError):
+                check.private_copy(d)
+            path.unlink()
+            path.hardlink_to(source)
+            with self.assertRaises(ValueError):
+                check.private_copy(d)
+
+    def test_wrong_producer_and_reused_copy(self):
+        with TemporaryDirectory() as temp:
+            d = Path(temp).resolve()
+            path = d / check.DB
+            path.write_bytes(b'closed')
+            sample = dict(sqlite=database_files(d), producer=dict(commit=check.PRODUCERS['dev2'][0]))
+            with self.assertRaisesRegex(ValueError, 'producer'):
+                check.original(d, 'pr79', sample, {})
+            path.write_bytes(b'upgraded')
+            with self.assertRaisesRegex(ValueError, 'bytes'):
+                check.original(d, 'dev2', sample, {})
+
+    def test_sidecar_add_delete_rewrite(self):
+        for suffix in ('-wal', '-shm', '-journal'):
+            for old, new in [(None, 'a'), ('a', None), ('a', 'b')]:
+                with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                    check.unchanged_files({'': 'db', suffix: old}, {'': 'db', suffix: new})
+
+    def test_rollback_residue_fails_before_retry(self):
+        matrix = Matrix(SimpleNamespace(evidence_root=Path('.'), dart='dart'))
+        baseline = dict(userVersion=1, schema=[], columns={}, rows={})
+        for change in (dict(schema=['residue']), dict(userVersion=2), dict(rows={'extra': []})):
+            with patch.object(matrix, 'run'), patch('check_phase2d_interop.snapshot',
+                    return_value=baseline | change), self.assertRaisesRegex(ValueError, 'rollback'):
+                matrix.rollback(baseline)
+
+    def test_busy_reason_and_missing_quit(self):
+        failure = dict(domain='storage', source='open', code='data_directory_busy',
+                       cleanupUnconfirmed=False)
+        value = dict(schemaVersion=1, command='draft', action='list', operationSucceeded=False,
+                     committed=False, reason='business_failure', exitCode=69, failure=failure,
+                     maintenance=None, storageClose=None, hostCleanup='succeeded', additionalFailures=[])
+        error = 'Error: Business operation failed: ' + json.dumps(failure)
+        check.refused(value, error, 69)
+        failure['code'] = 'conflict'
+        with self.assertRaises(ValueError):
+            check.refused(value, error, 69)
+        with self.assertRaises(ValueError):
+            check.released(dict(event='release', canExit=True))
+
+    def test_wrong_endpoint_or_extra_connection(self):
+        for a, b in ((1, 0), (1, 1), (0, 2)):
+            with self.assertRaises(ValueError):
+                check.counts(dict(event='counts', a=a, b=b, ping=1, eof=1), 1)
+
+    def test_pointer_saved_record_and_extra_run(self):
+        before = dict(stored_connections=[['a']], stored_selection=[[1, 'a']], stored_runs=[])
+        after = before | dict(stored_runs=[['run']])
+        check.addition(before, after, 'stored_runs', 'run')
+        for change in (dict(stored_connections=[['b']]), dict(stored_selection=[[1, None]]),
+                       dict(stored_runs=[['run'], ['another']])):
+            with self.assertRaises(ValueError):
+                check.addition(before, after | change, 'stored_runs', 'run')
+
+    def test_missing_export_and_wrong_profile(self):
+        data = dict(stored_runs=[['run', 'ping', 'v', 'other', '{}', 0, 1, 'settled', '{}',
+                                 '{}', None, None, 1]], stored_profiles=[['correct', '', None, 'ping']])
+        for runs, reason in [([], 'Export IDs'), ([dict(runId='run')], 'attribution')]:
+            with self.assertRaisesRegex(ValueError, reason):
+                check.projections(data, [], dict(nextCursor=None, items=[{}]), [{}], dict(runs=runs))
+
+    def test_history_cannot_substitute_another_preset_of_the_same_operation(self):
+        data = dict(stored_profiles=[['first', 'old', None, 'ping'],
+                                     ['second', 'new', None, 'ping']],
+                    stored_selection=[(1, None)], stored_settings=[(1, 'second', 1000)],
+                    stored_drafts=[], stored_runs=[('run', 'ping', 'v', 'first', '{}', 0)])
+        receipt = dict(event='ready', savedId=None, phase='manual', drafts=[],
+                       history=check.links(data), defaultProfileId='second', historyLimit=1000,
+                       profiles=[dict(id=p[0], name=p[1], portHint=None)
+                                 for p in data['stored_profiles']])
+        check.ready(receipt, data, 'read')
+        receipt['history'][0]['profileId'] = 'second'
+        with self.assertRaisesRegex(ValueError, 'business data'):
+            check.ready(receipt, data, 'read')
+
+    def test_escaped_nested_keys_values_and_bytes_are_redacted(self):
+        for value in [('row', 'secret'), r'{"items":[{"x":"secr\u0065t"}]}', {'SECRET': 1}, {'rssi': -79},
+                      [{'another': [0, 60, 62, 255]}], {'connection_id': None}]:
+            with self.assertRaises(ValueError) as caught:
+                check.scan(value, ['secret'])
+            self.assertNotIn('secret', str(caught.exception).lower())
+        check.scan({'preparedAt': '2026-12-13T00:00:00.061392Z'}, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -94,19 +94,26 @@ class _NavigationState extends State<_Navigation> {
       quit?.profiles.confirming == false &&
       quit?.profiles.deciding == false &&
       quit?.history.confirming == false &&
+      quit?.device.connectionEditor.confirming == false &&
+      quit?.device.connectionEditor.deciding == false &&
       quit != null;
   bool get canSave =>
       current &&
       !navigating &&
       auxiliary?.busy != true &&
       widget.runtime?.ordinaryAdmissionOpen == true &&
-      (selected == 0
-          ? quit?.editor.canSave == true && !quit!.editor.composing
-          : selected == 3 &&
-                auxiliary?.page != 2 &&
-                quit!.profiles.hasDocument &&
-                quit!.profiles.canOperate &&
-                !quit!.profiles.composing);
+      quit != null &&
+      switch (selected) {
+        0 => quit!.editor.canSave && !quit!.editor.composing,
+        1 => !quit!.device.composing && quit!.device.connectionEditor.canSave,
+        3 =>
+          auxiliary?.page != 2 &&
+              quit!.profiles.hasDocument &&
+              quit!.profiles.canOperate &&
+              !quit!.profiles.composing,
+        _ => false,
+      };
+
   Future<bool> save() async {
     if (!current ||
         navigating ||
@@ -114,7 +121,11 @@ class _NavigationState extends State<_Navigation> {
         widget.runtime?.ordinaryAdmissionOpen != true) {
       return false;
     }
+    // Existing editors handle marked text themselves and show a reminder.
     if (selected == 0 && quit!.editor.canSave) return quit!.editor.save();
+    if (selected == 1 && !quit!.device.composing) {
+      return quit!.device.connectionEditor.save();
+    }
     if (selected == 3 &&
         auxiliary?.page != 2 &&
         quit!.profiles.hasDocument &&
@@ -179,7 +190,11 @@ class _NavigationState extends State<_Navigation> {
       ({required bool unknown}) => showDraftLeaveDialog(
         context,
         unknown: unknown,
-        subject: quit?.auxiliaryActive == true ? 'editor' : 'draft',
+        subject: quit?.device.connectionEditor.deciding == true
+            ? 'connection'
+            : quit?.auxiliaryActive == true
+            ? 'editor'
+            : 'draft',
       );
   @override
   void initState() {
@@ -193,6 +208,8 @@ class _NavigationState extends State<_Navigation> {
             quit!.editor.confirming ||
             quit!.profiles.deciding ||
             quit!.profiles.confirming ||
+            quit!.device.connectionEditor.deciding ||
+            quit!.device.connectionEditor.confirming ||
             quit!.history.confirming);
     commands.settingsEnabled = () =>
         canNavigate &&
@@ -219,7 +236,9 @@ class _NavigationState extends State<_Navigation> {
     commandSources!.addListener(commands.refresh);
     state = runtime.snapshot;
     states = runtime.changes.listen((v) {
-      if (mounted) setState(() => state = v);
+      if (!mounted) return;
+      setState(() => state = v);
+      _restoreWhenReady(runtime);
       commands.refresh();
     });
     lifecycle = AppLifecycleListener(
@@ -230,8 +249,25 @@ class _NavigationState extends State<_Navigation> {
     unawaited(_start(runtime));
   }
 
+  bool _restoreStarted = false;
+
+  void _restoreWhenReady(AppRuntime runtime) {
+    final session = quit?.device.connections;
+    if (_restoreStarted || session == null || !runtime.ordinaryAdmissionOpen) {
+      return;
+    }
+    _restoreStarted = true;
+    // Never displace a choice made while startup was completing.
+    if (session.discoveryGeneration == 0) {
+      // The session publishes scoped read failures with the current choice.
+      unawaited(session.restore().onError<RuntimeFault>((_, _) {}));
+    }
+  }
+
   Future<void> _start(AppRuntime runtime) async {
     await runtime.start();
+    if (!mounted) return;
+    _restoreWhenReady(runtime);
     if (runtime.snapshot.phase == RuntimePhase.ready) {
       await quit!.editor.refresh();
     }
@@ -277,6 +313,13 @@ class _NavigationState extends State<_Navigation> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) commands.refresh();
     });
+    final compact = MediaQuery.sizeOf(context).width < 680;
+    Widget railLabel(String label) => compact
+        ? SizedBox(
+            width: 92,
+            child: FittedBox(fit: BoxFit.scaleDown, child: Text(label)),
+          )
+        : Text(label);
     return Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.keyS, meta: true): _SaveIntent(),
@@ -303,27 +346,33 @@ class _NavigationState extends State<_Navigation> {
             children: [
               NavigationRail(
                 labelType: NavigationRailLabelType.all,
-                leading: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: TextButton(
-                    onPressed: () => navigate(3),
-                    child: const Text('Profiles and settings'),
-                  ),
-                ),
+                leading: compact
+                    ? IconButton(
+                        tooltip: 'Profiles and settings',
+                        icon: const Icon(Icons.settings),
+                        onPressed: () => navigate(3),
+                      )
+                    : Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: TextButton(
+                          onPressed: () => navigate(3),
+                          child: const Text('Profiles and settings'),
+                        ),
+                      ),
                 selectedIndex: selected == 3 ? null : selected,
                 onDestinationSelected: navigate,
-                destinations: const [
+                destinations: [
                   NavigationRailDestination(
-                    icon: Icon(Icons.edit_note),
-                    label: Text('Drafts'),
+                    icon: const Icon(Icons.edit_note),
+                    label: railLabel('Drafts'),
                   ),
                   NavigationRailDestination(
-                    icon: Icon(Icons.usb),
-                    label: Text('Device'),
+                    icon: const Icon(Icons.usb),
+                    label: railLabel('Device'),
                   ),
                   NavigationRailDestination(
-                    icon: Icon(Icons.monitor_heart_outlined),
-                    label: Text('Diagnostics'),
+                    icon: const Icon(Icons.monitor_heart_outlined),
+                    label: railLabel('Diagnostics'),
                   ),
                 ],
               ),

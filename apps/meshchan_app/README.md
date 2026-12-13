@@ -450,9 +450,32 @@ actual marked text and candidates, using the existing shortcut if needed. Restor
 the user's latest intended mode and do not change keyboard preferences. See the
 [testing preflight](../../docs/testing.md#native-gui-preflight-storage-location-and-pinyinabc).
 
+## Saved connections (2D.5)
+
+On **Device**, choose **Manage connections** → **New connection**. Choose
+USB, TCP or BLE, enter a name and the local details, then choose **Save
+connection**. A BLE recognition hint is optional. To copy an existing manual
+USB selection or valid TCP endpoint, choose **Save manual settings as new**.
+Saving leaves a manual selection manual.
+
+Choose **Open** on a saved row to replace the current choice with a pending
+configuration. Confirm it for this session using the appropriate action.
+
+- For TCP, choose **Use this configuration**.
+- For USB, choose **Refresh** and click the exact matching path.
+- For BLE, choose **Scan** and click a device once scanning stops.
+
+Only **Check device** or **Start and record** requests a connection. Quit
+and reopen to see the last explicitly confirmed configuration awaiting
+confirmation again. **Use manual input** returns to temporary input without
+changing that reference. **Edit** requires fresh confirmation when you save
+changes to the current choice, even a rename. **Delete** clears any matching
+choice and launch reference. An operation already underway keeps its original
+target through cleanup.
+
 ## Explicit finite device checks (1D.6)
 
-Device defaults to **USB**. Click **Refresh** to list local USB port metadata,
+With no saved choice to restore, Device defaults to **USB**. Click **Refresh** to list local USB port metadata,
 then select an exact path from the fresh list. The worker runs public
 `SerialPorts.listPorts()` under a short device lease. Empty results, per-item
 warnings, failed refresh, and stale metadata have separate presentations.
@@ -635,8 +658,9 @@ canceled export. No device enumeration, preset resolution or transport is needed
 
 ## Desktop commands and window size (1D.9)
 
-File → Save / Command+S saves the current Draft, Profile or Settings form using
-its existing revision/session checks. Device, Diagnostics, History and Offline
+File → Save / Command+S saves the current draft, profile, settings or saved
+connection form. Outside the connection editor, Device has no Save action.
+Diagnostics, History and Offline
 preview have no Save action. Meshchan → Settings… / Command+comma runs the
 current unsaved-edit decision and opens Settings. A modal dialog, native Save
 sheet, live text composition or closed runtime admission prevents background

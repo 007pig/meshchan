@@ -10,158 +10,21 @@ import 'package:meshchan_app/diagnostics/model.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
-import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
-import '../tool/device_fixture.dart';
 import '../tool/device_scenario.dart' show deviceState;
 import '../tool/diagnostic_fixture.dart';
-import 'support/connection_barrier.dart';
+import 'support/connection_worker.dart';
 
-const _path = ' private-USB-marker ';
+const _path = fixturePath;
 final _tcp = TcpConnectionContent(
   name: 'private-name',
   host: 'Private.Invalid.',
   port: 62981,
 );
 
-enum _Action {
-  emptyPorts,
-  failPorts,
-  holdReply,
-  holdStart,
-  forward,
-  deliver,
-  holdCommit,
-  holdGate,
-  holdChange,
-  proceed,
-  fail,
-  counts,
-  holdOpen,
-}
-
-void Function(WorkerBootstrap) _entry(SendPort observer) => (bootstrap) {
-  final port = ReceivePort();
-  final transports = <DeviceFixtureTransport>[];
-  int enumerations = 0;
-  _Action? portResult;
-  bool holdNext = false, holdStart = false;
-  RequestEnvelope? forwarded;
-  int? heldId;
-  RequestReply? reply;
-  Completer<bool>? change, commit, gate;
-  Completer<void>? open;
-  Future<void> wait(Completer<bool>? barrier) async {
-    if (barrier == null) return;
-    observer.send('waiting');
-    if (!await barrier.future) {
-      throw const CoreException(CoreErrorCode.storageWriteFailed);
-    }
-  }
-
-  final worker = WorkerDispatcher(
-    bootstrap,
-    finish: port.close,
-    send: (event) {
-      if (event is RequestReply && event.id == heldId) {
-        reply = event;
-        observer.send('held');
-      } else {
-        bootstrap.events.send(event);
-      }
-    },
-    openStorage: (dir) async => BarrierStorage(
-      await CoreStorage.open(dataDirectory: dir),
-      beforeCommit: () => wait(commit),
-      afterGate: () => wait(gate),
-      beforeMutation: () => wait(change),
-    ),
-    enumeratePorts: () {
-      enumerations++;
-      if (portResult == _Action.emptyPorts) return const [];
-      if (portResult == _Action.failPorts) {
-        throw const SerialPortFailure('fixture');
-      }
-      return const [SerialPortDescription(path: _path)];
-    },
-    createCheckTransport: (target) {
-      final transport = DeviceFixtureTransport(openBarrier: open);
-      transports.add(transport);
-      if (open != null) {
-        unawaited(transport.opened.future.then((_) => observer.send(target)));
-      }
-      return transport;
-    },
-    createDiagnosticTransport: (target) {
-      final transport = DiagnosticFixtureTransport(closeBarrier: open);
-      if (open != null) {
-        unawaited(transport.closing.future.then((_) => observer.send(target)));
-      }
-      transports.add(transport);
-      return transport;
-    },
-  );
-  port.listen((message) {
-    switch (message) {
-      case _Action.emptyPorts || _Action.failPorts:
-        portResult = message as _Action;
-      case _Action.holdStart:
-        holdStart = true;
-      case _Action.forward:
-        worker.receive(forwarded);
-        forwarded = null;
-      case _Action.holdReply:
-        holdNext = true;
-      case _Action.deliver:
-        bootstrap.events.send(reply!);
-        bootstrap.events.send(reply!);
-        heldId = null;
-      case _Action.holdGate:
-        gate = Completer<bool>();
-      case _Action.holdCommit:
-        commit = Completer<bool>();
-      case _Action.holdChange:
-        change = Completer<bool>();
-      case _Action.holdOpen:
-        open = Completer<void>();
-      case _Action.proceed || _Action.fail:
-        change?.complete(message == _Action.proceed);
-        commit?.complete(message == _Action.proceed);
-        open?.complete();
-        gate?.complete(message == _Action.proceed);
-        change = commit = gate = null;
-        open = null;
-      case _Action.counts:
-        observer.send([
-          enumerations,
-          transports.length,
-          for (final t in transports) ...[t.opens, t.closes],
-        ]);
-      default:
-        if (holdStart &&
-            message is RequestEnvelope &&
-            message.request is DeviceStartRequest) {
-          holdStart = false;
-          forwarded = message;
-          observer.send((message.request as DeviceStartRequest).source);
-          return;
-        }
-        if (holdNext &&
-            message is RequestEnvelope &&
-            (message.request is ConnectionRequest ||
-                message.request is RefreshDevicePorts)) {
-          heldId = message.id;
-          holdNext = false;
-        }
-        worker.receive(message);
-    }
-  });
-  observer.send(port.sendPort);
-  bootstrap.events.send(WorkerHello(bootstrap.generation, port.sendPort));
-  worker.start();
-};
+typedef _Action = ConnectionAction;
 
 class _Fixture {
   final dir = Directory.systemTemp.createTempSync('meshchan-connections-');
@@ -169,7 +32,7 @@ class _Fixture {
   late final messages = StreamIterator(events);
   late final runtime = RuntimeController(
     resolveDirectory: () async => dir.path,
-    entry: _entry(events.sendPort),
+    entry: connectionWorker(events.sendPort),
   );
   late final session = runtime.connections;
   late final device = DeviceModel(runtime);

@@ -1,0 +1,650 @@
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/profiles/preview.dart';
+import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_core/meshchan_core.dart';
+
+import '../tool/diagnostic_fixture.dart';
+import 'support/connection_ui.dart';
+import 'support/connection_worker.dart';
+
+final _endpoint = TcpConnectionContent(
+  name: 'PRIVATE-25',
+  host: 'Secret.Invalid.',
+  port: 4242,
+);
+
+class _Actions {
+  _Actions(this.tester);
+  final WidgetTester tester;
+  final dir = Directory.systemTemp.createTempSync('connection-actions-');
+  late final runtime = RuntimeController(
+    resolveDirectory: () async => dir.path,
+    entry: connectionWorker(events.sendPort),
+  );
+  late final ui = ConnectionUi(tester, runtime);
+  late final session = runtime.connections;
+  late final editor = ui.quit.device.connectionEditor;
+  late final SendPort control;
+  late final LocalId a, b;
+  late final events = ReceivePort();
+  final replies = <Object>[];
+  void send(ConnectionAction action) => control.send(action);
+  Future<void> receive(Object expected) async {
+    await ui.until(() => replies.isNotEmpty);
+    expect(replies.removeAt(0), expected);
+  }
+
+  Future<void> start({bool holdRestore = false, bool holdList = false}) async {
+    await tester.runAsync(() async {
+      events.listen((dynamic event) => replies.add(event as Object));
+      final seed = await CoreStorage.open(dataDirectory: dir);
+      final row = await seed.connections.save(_endpoint);
+      a = row.id;
+      b = (await seed.connections.save(_endpoint)).id;
+      await seed.connections.confirm(row);
+      await seed.close();
+      await runtime.start();
+      control = replies.removeAt(0) as SendPort;
+      if (holdRestore) send(ConnectionAction.holdRestore);
+      if (holdList) send(ConnectionAction.holdList);
+    });
+    addTearDown(() async {
+      send(ConnectionAction.proceed);
+      if (runtime.openPortCount != 0) await runtime.shutdown();
+      events.close();
+      dir.deleteSync(recursive: true);
+    });
+    await ui.mount(waitForRestore: !holdRestore, waitForPage: !holdList);
+  }
+
+  Future<void> open(LocalId id) async {
+    await ui.tap('open', id);
+    await ui.until(() => session.candidate?.id == id);
+  }
+
+  Future<void> apply() => ui.click(find.byKey(const ValueKey('confirm-tcp')));
+  Future<void> select() async {
+    await apply();
+    await ui.until(() => session.target != null);
+    expect(ui.quit.device.canCheck, isTrue);
+    expect(ui.quit.diagnostics.canStart, isTrue);
+  }
+
+  void blocked() {
+    expect(ui.quit.device.selectedTarget, isNull);
+    expect(ui.quit.device.selectedSource, isNull);
+    expect(ui.quit.device.canCheck, isFalse);
+    expect(ui.quit.diagnostics.canStart, isFalse);
+  }
+
+  Future<void> mutate({required bool delete}) async {
+    if (delete) {
+      await ui.tap('delete', b);
+      await tester.pumpAndSettle();
+      await ui.tap('confirm-delete');
+      await tester.pumpAndSettle();
+    } else {
+      await ui.tap('edit', b);
+      await ui.enter('name', 'Renamed');
+      await ui.tap('save');
+    }
+  }
+
+  Future<void> idle() => ui.until(
+    () => !editor.pending && !editor.loading && runtime.pendingCount == 0,
+  );
+
+  Future<void> pauseWorkerOnly() async {
+    send(ConnectionAction.delayPauseSnapshot);
+    await tester.runAsync(() => runtime.request(const PauseAdmission()));
+    expect(runtime.ordinaryAdmissionOpen, isTrue);
+  }
+
+  Future<void> finish(
+    LocalId? pointer, {
+    bool opened = false,
+    int runs = 0,
+  }) async {
+    send(ConnectionAction.counts);
+    await receive(opened ? [0, 1, 1, 1] : [0, 0]);
+    await ui.close();
+    await tester.runAsync(() async {
+      final storage = await CoreStorage.open(dataDirectory: dir);
+      try {
+        expect((await storage.connections.lastUsed()).id, pointer);
+        expect((await storage.connections.restore())?.id, pointer);
+        expect((await storage.history.query()).items, hasLength(runs));
+      } finally {
+        await storage.close();
+      }
+    });
+  }
+}
+
+void main() {
+  test('Unconfirmed cleanup takes precedence over admission rejection', () {
+    const fault = RuntimeFault(
+      host: CoordinationFault.stopped,
+      cleanupUnconfirmed: true,
+    );
+    expect(fault.connectionWriteOutcomeUnknown, isTrue);
+  });
+
+  testWidgets('A stopped create keeps the form until explicit retry', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.ui.tap('new');
+    await f.ui.enter('name', 'Offline');
+    await f.ui.enter('path', ' /local ');
+    await f.pauseWorkerOnly();
+    await f.ui.tap('save');
+    await f.idle();
+    expect(f.editor.unknown, isFalse);
+    expect(f.editor.canSave, isFalse);
+    await tester.runAsync(f.runtime.resumeAdmission);
+    await tester.pump();
+    expect(f.editor.canSave, isTrue);
+    expect(f.editor.path.text, ' /local ');
+    await f.ui.tap('save');
+    await f.idle();
+    expect(f.session.page!.items, hasLength(3));
+    await f.finish(f.a);
+  });
+
+  testWidgets(
+    'A rejected create keeps input and a committed retry survives list failure',
+    (tester) async {
+      final f = _Actions(tester);
+      await f.start();
+      await f.ui.tap('new');
+      await f.ui.enter('name', 'PRIVATE-25');
+      await f.ui.type("USB");
+      await f.ui.enter('path', ' /private-path ');
+      f.send(ConnectionAction.holdChange);
+      await f.ui.tap('save');
+      await f.receive('waiting');
+      expect(f.session.creating, isTrue);
+      expect(f.editor.canSave, isFalse);
+      expect(await f.ui.commands.invoke('save'), isFalse);
+      expect(f.editor.notice, isNull);
+      f.send(ConnectionAction.fail);
+      await f.idle();
+      expect(f.editor.name.text, 'PRIVATE-25');
+      expect(f.editor.notice, endsWith('Try again.'));
+      badMarkerCheck(f.editor.notice);
+      expect(f.session.page!.items, hasLength(2));
+      f.send(ConnectionAction.failList);
+      await f.ui.tap('save');
+      await f.idle();
+      expect(f.editor.listFailed, isTrue);
+      expect(f.editor.editing, isFalse);
+      expect(f.editor.notice, contains('saved'));
+      await f.ui.tap('retry');
+      await f.idle();
+      expect(f.session.page!.items, hasLength(3));
+      f.blocked();
+      await f.finish(f.a);
+    },
+  );
+
+  testWidgets('Confirmation failure allows retry and cannot publish early', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.open(f.b);
+    f.send(ConnectionAction.holdCommit);
+    await f.apply();
+    await f.receive('waiting');
+    f.blocked();
+    f.send(ConnectionAction.fail);
+    await f.idle();
+    expect(f.session.phase, ConnectionPhase.pending);
+    expect(f.session.failure?.core, CoreErrorCode.storageWriteFailed);
+    f.blocked();
+    await f.select();
+    await f.finish(f.b);
+  });
+
+  for (final delete in [false, true]) {
+    testWidgets(
+      'Worker admission rejection permits explicit retry, delete=$delete',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start();
+        await f.open(f.b);
+        await f.select();
+        final source = f.session.source;
+        await f.pauseWorkerOnly();
+        await f.mutate(delete: delete);
+        await f.idle();
+        expect(f.session.failure?.host, CoordinationFault.stopped);
+        expect(f.runtime.ordinaryAdmissionOpen, isFalse);
+        expect(f.editor.available, isFalse);
+        expect(f.editor.unknown, isFalse);
+        expect(f.session.phase, ConnectionPhase.confirmed);
+        await tester.runAsync(f.runtime.resumeAdmission);
+        await tester.pump();
+        expect(f.session.source, source);
+        expect(f.ui.quit.device.canCheck, isTrue);
+        expect(f.ui.quit.diagnostics.canStart, isTrue);
+        expect(f.editor.notice, contains('Try again'));
+        expect(f.session.candidate?.content.name, _endpoint.name);
+        if (delete) {
+          await f.ui.tap('retry');
+          await f.idle();
+          await f.mutate(delete: true);
+        } else {
+          expect(f.editor.name.text, 'Renamed');
+          expect(f.editor.canSave, isTrue);
+          await f.ui.tap('save');
+        }
+        await f.idle();
+        f.blocked();
+        expect(f.session.candidate?.content.name, delete ? null : 'Renamed');
+        await f.finish(delete ? null : f.b);
+      },
+    );
+
+    testWidgets(
+      'Known failure restores a published choice until retry, delete=$delete',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start();
+        await f.open(f.b);
+        await f.select();
+        final source = f.session.source;
+        f.send(ConnectionAction.holdChange);
+        await f.mutate(delete: delete);
+        await f.receive('waiting');
+        f.blocked();
+        expect(f.editor.pending, isTrue);
+        f.send(ConnectionAction.fail);
+        await f.idle();
+        expect(f.session.source, source);
+        expect(f.editor.notice, contains('failed'));
+        badMarkerCheck(f.editor.notice);
+        f.send(ConnectionAction.holdReply);
+        if (delete) {
+          await f.mutate(delete: true);
+        } else {
+          await f.ui.tap('save');
+        }
+        await f.receive('held');
+        f.blocked();
+        f.send(ConnectionAction.deliver);
+        await f.idle();
+        f.blocked();
+        expect(f.session.candidate?.content.name, delete ? null : 'Renamed');
+        await f.finish(delete ? null : f.b);
+      },
+    );
+
+    for (final fail in [false, true]) {
+      testWidgets(
+        'Committed confirmation arrives during mutation, delete=$delete fail=$fail',
+        (tester) async {
+          final f = _Actions(tester);
+          await f.start();
+          await f.open(f.b);
+          f.send(ConnectionAction.holdReply);
+          await f.apply();
+          await f.receive('held');
+          f.send(ConnectionAction.holdChange);
+          await f.mutate(delete: delete);
+          await f.receive('waiting');
+          f.send(ConnectionAction.deliver);
+          await f.ui.until(() => f.runtime.pendingCount == 1);
+          f.blocked();
+          f.send(fail ? ConnectionAction.fail : ConnectionAction.proceed);
+          await f.idle();
+          f.blocked();
+          expect(f.session.candidate?.id, delete && !fail ? null : f.b);
+          if (f.editor.editing) {
+            await f.ui.tap('cancel');
+            await tester.pumpAndSettle();
+            await f.ui.click(find.text('Discard'));
+            await tester.pumpAndSettle();
+          }
+          await f.finish(delete && !fail ? null : f.b);
+        },
+      );
+    }
+  }
+  testWidgets(
+    'Quit blocks device work during an unrelated save until failure',
+    (tester) async {
+      final f = _Actions(tester);
+      await f.start();
+      await f.select();
+      final device = f.ui.quit.device;
+      final source = f.session.source;
+      f.send(ConnectionAction.holdChange);
+      await f.mutate(delete: false);
+      await f.receive('waiting');
+      expect(device.canCheck, isTrue);
+      final quit = f.ui.quit.requestQuit();
+      await tester.pump();
+      expect(f.runtime.ordinaryAdmissionOpen, isTrue);
+      expect(device.canCheck, isFalse);
+      expect(device.canDiscover, isFalse);
+      expect(f.ui.quit.diagnostics.canStart, isFalse);
+      await device.check();
+      await device.refresh();
+      await f.ui.quit.diagnostics.startDiagnostic();
+      expect(f.runtime.snapshot.deviceCheck, isNull);
+      expect(f.runtime.snapshot.operation, isNull);
+      f.send(ConnectionAction.fail);
+      await f.idle();
+      expect(await quit, isFalse);
+      expect(f.session.source, source);
+      expect(device.canCheck, isTrue);
+      expect(device.canDiscover, isTrue);
+      expect(f.ui.quit.diagnostics.canStart, isTrue);
+      await f.ui.tap('save');
+      await f.idle();
+      await f.finish(f.a);
+    },
+  );
+
+  for (final quit in [false, true]) {
+    testWidgets(
+      'Device composition during a save defers ${quit ? "Quit" : "navigation"}',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start();
+        f.send(ConnectionAction.holdChange);
+        await f.mutate(delete: false);
+        await f.receive('waiting');
+        bool? allowed;
+        if (quit) {
+          f.ui.quit.requestQuit().then((result) => allowed = result);
+        } else {
+          await f.ui.click(find.text('Diagnostics').first);
+        }
+        expect(f.editor.deciding, isTrue);
+        final request = f.ui.quit.device.request;
+        final field = find.byWidgetPredicate(
+          (widget) => widget is EditableText && widget.controller == request,
+        );
+        await tester.ensureVisible(field);
+        await tester.showKeyboard(field);
+        const marked = TextEditingValue(
+          text: 'wu',
+          selection: TextSelection.collapsed(offset: 2),
+          composing: TextRange(start: 0, end: 2),
+        );
+        tester.testTextInput.updateEditingValue(marked);
+        await tester.pump();
+        expect(f.ui.quit.device.composing, isTrue);
+        f.send(ConnectionAction.proceed);
+        await f.ui.until(() => quit ? allowed != null : !f.editor.deciding);
+        await tester.pumpAndSettle();
+        if (quit) expect(allowed, isFalse);
+        expect(field, findsOneWidget);
+        expect(request.value, marked);
+        expect(f.editor.editing, isFalse);
+        tester.testTextInput.enterText('5');
+        await tester.pump();
+        if (!quit) {
+          await f.ui.click(find.text('Diagnostics').first);
+          await tester.pumpAndSettle();
+          expect(find.text('Start and record'), findsOneWidget);
+        }
+        await f.finish(f.a);
+      },
+    );
+  }
+
+  for (final fromQuit in [false, true]) {
+    testWidgets('Quit waits for the connection save, from dialog=$fromQuit', (
+      tester,
+    ) async {
+      final f = _Actions(tester);
+      await f.start();
+      await f.open(f.b);
+      expect(f.ui.quit.device.canConfirm, isTrue);
+      await f.ui.tap('edit', f.a);
+      await f.ui.enter('name', 'Final edit');
+      f.send(ConnectionAction.holdChange);
+      if (!fromQuit) await f.ui.tap('save');
+      bool? allowed;
+      final quit = f.ui.quit.requestQuit().then((result) => allowed = result);
+      if (fromQuit) {
+        await tester.pumpAndSettle();
+        await f.ui.click(find.text('Save'));
+      }
+      await f.receive('waiting');
+      expect(allowed, isNull);
+      expect(f.editor.pending, isTrue);
+      expect(f.runtime.ordinaryAdmissionOpen, isTrue);
+      expect(f.ui.quit.device.canConfirm, isFalse);
+      await f.ui.quit.device.confirm(f.session.candidate!);
+      expect(f.session.phase, ConnectionPhase.pending);
+      f.send(ConnectionAction.proceed);
+      await f.ui.until(() => allowed != null);
+      expect(await quit, isTrue);
+      expect(f.runtime.openPortCount, 0);
+      await f.ui.unmount();
+      await tester.runAsync(() async {
+        final db = await CoreStorage.open(dataDirectory: f.dir);
+        try {
+          final row = await db.connections.restore();
+          expect(row?.id, f.a);
+          expect(row?.content.name, 'Final edit');
+        } finally {
+          await db.close();
+        }
+      });
+    });
+  }
+
+  for (final fail in [false, true]) {
+    testWidgets(
+      'A late page cannot replace the page after creation, fail=$fail',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start(holdList: true);
+        await f.receive('held');
+        await f.ui.tap('new');
+        await f.ui.enter('name', 'Third');
+        await f.ui.enter('path', 'USB');
+        await f.ui.tap('save');
+        await f.ui.until(() => f.session.page?.items.length == 3);
+        f.send(
+          fail ? ConnectionAction.deliverReadFailure : ConnectionAction.deliver,
+        );
+        await f.idle();
+        expect(f.editor.listFailed, isFalse);
+        expect(f.session.page!.items, hasLength(3));
+        await f.finish(f.a);
+      },
+    );
+
+    testWidgets('Opening a different row supersedes late read, fail=$fail', (
+      tester,
+    ) async {
+      final f = _Actions(tester);
+      await f.start();
+      f.send(ConnectionAction.holdReply);
+      await f.ui.tap('open', f.a);
+      await f.receive('held');
+      await f.open(f.b);
+      await f.select();
+      final source = f.session.source;
+      f.send(
+        fail ? ConnectionAction.deliverReadFailure : ConnectionAction.deliver,
+      );
+      await f.idle();
+      expect(f.session.source, source);
+      expect(f.session.failure, isNull);
+      expect(f.session.candidate?.id, f.b);
+      await f.finish(f.b);
+    });
+  }
+  testWidgets('A lost delete reply requires acknowledgment before departure', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.open(f.b);
+    await f.select();
+    f.send(ConnectionAction.holdReply);
+    await f.mutate(delete: true);
+    await f.receive('held');
+    await tester.pump(f.runtime.deadline);
+    await f.ui.until(() => f.editor.unknown);
+    expect(f.editor.editing, isFalse);
+    expect(f.editor.pending, isFalse);
+
+    await f.ui.click(find.text('Diagnostics').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Write result unknown'), findsOneWidget);
+    await f.ui.click(find.text('Continue editing'));
+    await tester.pumpAndSettle();
+    final quit = f.ui.quit.requestQuit();
+    await tester.pumpAndSettle();
+    expect(find.text('Write result unknown'), findsOneWidget);
+    expect(find.text('Save'), findsNothing);
+    await f.ui.click(find.text('Continue editing'));
+    await tester.pumpAndSettle();
+    expect(await quit, isFalse);
+
+    await f.ui.click(find.text('Diagnostics').first);
+    await tester.pumpAndSettle();
+    await f.ui.click(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(find.text('Start and record'), findsOneWidget);
+    expect(f.editor.unknown, isTrue);
+    expect(f.editor.locked, isTrue);
+    expect(f.editor.needsDepartureDecision, isFalse);
+    await f.finish(null);
+  });
+
+  testWidgets('A lost edit reply stays unknown until an independent reopen', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.open(f.b);
+    await f.select();
+    f.send(ConnectionAction.holdReply);
+    await f.mutate(delete: false);
+    await f.receive('held');
+    await tester.pump(f.runtime.deadline);
+    await f.ui.until(() => f.editor.unknown);
+    f.blocked();
+    expect(f.editor.canSave, isFalse);
+    expect(f.editor.notice, contains('unknown'));
+    badMarkerCheck(f.editor.notice);
+    await f.ui.unmount();
+    await tester.runAsync(() async {
+      final result = await f.runtime.shutdown();
+      expect(result.canExit, isTrue);
+      final db = await CoreStorage.open(dataDirectory: f.dir);
+      try {
+        expect((await db.connections.restore())?.content.name, 'Renamed');
+        expect((await db.history.query()).items, isEmpty);
+      } finally {
+        await db.close();
+      }
+    });
+  });
+  for (final phase in ['restore', 'open', 'before commit', 'after commit']) {
+    testWidgets('Manual withdrawal wins over late $phase replies', (
+      tester,
+    ) async {
+      final f = _Actions(tester);
+      await f.start(holdRestore: phase == 'restore');
+      if (phase == 'open') {
+        f.send(ConnectionAction.holdReply);
+        await f.ui.tap('open', f.b);
+      } else if (phase.endsWith('commit')) {
+        await f.open(f.b);
+        f.send(
+          phase == 'before commit'
+              ? ConnectionAction.holdCommit
+              : ConnectionAction.holdReply,
+        );
+        await f.apply();
+      }
+      await f.receive(phase == 'before commit' ? 'waiting' : 'held');
+      await f.ui.click(find.byKey(const ValueKey('use-manual')));
+      expect(f.session.phase, ConnectionPhase.manual);
+      f.send(
+        phase == 'before commit'
+            ? ConnectionAction.proceed
+            : ConnectionAction.deliver,
+      );
+      await f.idle();
+      expect(f.session.phase, ConnectionPhase.manual);
+      f.blocked();
+      await f.finish(phase == 'after commit' ? f.b : f.a);
+    });
+  }
+
+  for (final record in [false, true]) {
+    testWidgets(
+      'Admitted task keeps the captured target through a local change, record=$record',
+      (tester) async {
+        final f = _Actions(tester);
+        await f.start();
+        await f.open(f.b);
+        await f.select();
+        final target = f.session.target!;
+        f.send(ConnectionAction.holdOpen);
+        if (record) {
+          await f.ui.click(find.text('Diagnostics').first);
+          await tester.runAsync(() async {
+            final params = await f.runtime.resolveParameters(
+              diagnosticRequest(),
+            );
+            final profile = await f.runtime.saveProfile(
+              ProfileContent(name: 'Preset', parameters: params.parameters),
+              session: 1,
+            );
+            await f.ui.quit.diagnostics.select(profile.id.value);
+          });
+          f.ui.quit.diagnostics.mode = ContentMode.hex;
+          f.ui.quit.diagnostics.content.text = '0080ff';
+          await tester.pump();
+          await f.ui.click(find.text('Start and record'));
+        } else {
+          await f.ui.click(find.text('Check device'));
+        }
+        await f.receive(target);
+        if (record) await f.ui.click(find.text('Device').first);
+        await f.idle();
+        await f.mutate(delete: record);
+        await f.idle();
+        f.blocked();
+        expect(
+          record
+              ? f.ui.quit.diagnostics.attemptTarget
+              : f.runtime.snapshot.deviceCheck!.target,
+          target,
+        );
+        f.send(ConnectionAction.proceed);
+        await f.ui.until(
+          () => record
+              ? f.runtime.snapshot.operation?.done == true
+              : f.runtime.snapshot.deviceCheck?.settled == true,
+        );
+        await f.finish(record ? null : f.b, opened: true, runs: record ? 1 : 0);
+      },
+    );
+  }
+}
+
+void badMarkerCheck(String? message) {
+  expect(message, isNot(contains('PRIVATE-25')));
+  expect(message, isNot(contains('Secret.Invalid')));
+  expect(message, isNot(contains('private-path')));
+}

@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_core/meshchan_core.dart'
+    show BleConnectionContent, TcpConnectionContent, UsbConnectionContent;
 import 'package:meshcore_link/meshcore_link.dart'
     show
         BleTarget,
@@ -10,13 +12,32 @@ import 'package:meshcore_link/meshcore_link.dart'
 import '../ble/ble_bridge_protocol.dart';
 import '../ble/ble_discovery.dart';
 import '../profiles/choice.dart';
+import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 import '../widgets/selectable_label.dart';
 import 'model.dart';
+import 'saved_connections.dart';
 
-class DeviceView extends StatelessWidget {
+class DeviceView extends StatefulWidget {
   const DeviceView({super.key, required this.model});
   final DeviceModel model;
+
+  @override
+  State<DeviceView> createState() => _DeviceViewState();
+}
+
+class _DeviceViewState extends State<DeviceView> {
+  DeviceModel get model => widget.model;
+  final _management = GlobalKey();
+  final _targetSection = GlobalKey();
+
+  void _show(GlobalKey section) {
+    if (!mounted || !model.allowAction()) return;
+    if (section.currentContext case final context?) {
+      Scrollable.ensureVisible(context);
+    }
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: model,
@@ -46,7 +67,12 @@ class DeviceView extends StatelessWidget {
         enabled: model.canAccess,
         onSelected: model.selectMode,
       );
-      final input = tcp ? model.tcpInput : null;
+      final session = model.connections;
+      final row = session?.candidate;
+      final target = model.selectedTarget;
+      final selectedPort = target is UsbSerialTarget ? target.portPath : null;
+      final loading = session?.phase == ConnectionPhase.loading;
+      final input = tcp && row == null ? model.tcpInput : null;
       return SingleChildScrollView(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -65,20 +91,42 @@ class DeviceView extends StatelessWidget {
                     ? 'Not connected'
                     : 'Check ${attempt!.id}: ${attempt.state.name}',
               ),
-            connection,
+            Wrap(
+              key: _targetSection,
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                connection,
+                if (session != null) ...[
+                  if (session.phase != ConnectionPhase.manual)
+                    _deviceButton(
+                      'Use manual input',
+                      model.canAccess && model.allowAction()
+                          ? () => model.useManual(model.mode)
+                          : null,
+                      key: const ValueKey('use-manual'),
+                    ),
+                  TextButton(
+                    onPressed: () => _show(_management),
+                    child: const Text('Manage connections'),
+                  ),
+                ],
+              ],
+            ),
+            if (session != null) _Selection(model: model),
             if (!model.supportsBleDiscovery)
               const Text('Bluetooth discovery is unavailable in this app.'),
             const Text(
               'Check briefly connects to the selected target, initializes it, and closes the connection. No wireless test is performed.',
             ),
-            if (ble)
+            if (!loading && ble && model.supportsBleDiscovery)
               _BleControls(model: model)
-            else if (tcp) ...[
+            else if (!loading && tcp && input != null) ...[
               _field(
                 model.host,
                 'Host',
                 endpoint: true,
-                error: input!.hostError,
+                error: input.hostError,
               ),
               _field(
                 model.port,
@@ -86,9 +134,9 @@ class DeviceView extends StatelessWidget {
                 endpoint: true,
                 error: input.portError,
               ),
-              if (input.target case final target?)
+              if (target != null)
                 SelectableLabel('Selected target: ${_target(target)}'),
-            ] else ...[
+            ] else if (!loading && !ble && !tcp) ...[
               if (!model.listed && model.refreshFailure == null)
                 const Text('No ports have been listed or opened.'),
               const Text(
@@ -99,25 +147,38 @@ class DeviceView extends StatelessWidget {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   TextButton(
-                    onPressed: model.canAccess ? model.refresh : null,
+                    onPressed: model.canDiscover ? model.refresh : null,
                     child: Text(model.refreshing ? 'Refreshing…' : 'Refresh'),
                   ),
-                  GuardedChoice<String>(
-                    label: model.selected ?? 'Select a port',
-                    choices: [
-                      for (final p in model.ports)
-                        (value: p.path, label: p.path),
-                    ],
-                    allowOpen: model.allowAction,
-                    onSelected: model.select,
-                    enabled:
-                        model.ports.isNotEmpty &&
-                        !model.stale &&
-                        model.canAccess,
-                  ),
+                  if (row == null)
+                    GuardedChoice<String>(
+                      label: selectedPort ?? 'Select a port',
+                      choices: [
+                        for (final p in model.ports)
+                          (value: p.path, label: p.path),
+                      ],
+                      allowOpen: model.allowAction,
+                      onSelected: model.select,
+                      enabled:
+                          model.ports.isNotEmpty &&
+                          !model.stale &&
+                          model.canAccess,
+                    ),
                 ],
               ),
-              SelectableLabel('Selected port: ${model.selected ?? 'None'}'),
+              SelectableLabel('Selected port: ${selectedPort ?? 'None'}'),
+              if (row?.content case UsbConnectionContent(:final portPath))
+                if (model.listed && !model.stale && target == null)
+                  if (model.ports.any((p) => p.path == portPath))
+                    _deviceButton(
+                      'Use port: $portPath',
+                      model.canConfirm ? () => model.confirm(row!) : null,
+                      key: const ValueKey('confirm-usb'),
+                    )
+                  else
+                    const Text(
+                      'Saved path missing. Refresh again or use manual input to choose another port.',
+                    ),
               if (model.stale)
                 const Text(
                   'Previous metadata is stale. Refresh successfully before checking.',
@@ -194,11 +255,102 @@ class DeviceView extends StatelessWidget {
                 '${_source(info.target, bleLabel: model.lastBleInfoLabel)}\nObserved: ${_localTime(info.observedAt)}\nName: ${info.nodeName}\nModel: ${info.hardwareModel}\nFirmware: ${info.firmwareVersion}\nBuild date: ${info.firmwareBuildDate}\nReported protocol code: ${info.protocolVersion}\nInitialization app target: ${info.appTargetVersion}\nTX power: ${info.txPowerDbm} dBm · Maximum: ${info.maxTxPowerDbm} dBm\nFrequency: ${info.radioFrequencyKhz} kHz\nBandwidth: ${info.radioBandwidthHz} Hz\nSpreading factor: ${info.radioSpreadingFactor}\nCoding rate code: ${info.radioCodingRate}\nAdvert type: ${info.advertType}\nMax contacts: ${info.maxContacts} · Max channels: ${info.maxChannels}\nRepeat enabled: ${info.repeatEnabled ?? 'Unavailable'}\nPath hash mode: ${info.pathHashMode ?? 'Unavailable'}',
               ),
             ],
+            if (session != null)
+              SavedConnections(
+                key: _management,
+                model: model,
+                onOpen: () => WidgetsBinding.instance.addPostFrameCallback(
+                  (_) => _show(_targetSection),
+                ),
+              ),
           ],
         ),
       );
     },
   );
+}
+
+class _Selection extends StatelessWidget {
+  const _Selection({required this.model});
+  final DeviceModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final session = model.connections!;
+    final row = session.candidate;
+    if (session.phase == ConnectionPhase.loading) {
+      return const Text('Loading saved connection…');
+    }
+    if (session.phase == ConnectionPhase.unknown ||
+        model.snapshot.phase == RuntimePhase.fault) {
+      return const Text(
+        'The outcome is unknown. After resource release, reopen Meshchan and review saved connections.',
+      );
+    }
+    if (row == null) {
+      if (session.failure != null) {
+        return const Text(
+          'Could not load a saved connection. Open it again or use manual input.',
+        );
+      }
+      if (session.phase == ConnectionPhase.invalidated) {
+        return const Text(
+          'No target selected. Choose a saved connection or use manual input.',
+        );
+      }
+      return Text(
+        model.selectedTarget == null
+            ? 'Manual input'
+            : 'Manual input · Selected for this session',
+      );
+    }
+    final selected = model.selectedSource != null;
+    final status = switch (session.phase) {
+      ConnectionPhase.changing => 'Updating saved connection…',
+      ConnectionPhase.confirming => 'Confirming selection…',
+      ConnectionPhase.invalidated => 'Selection expired',
+      _ => selected ? 'Selected for this session' : 'Pending confirmation',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          liveRegion: true,
+          child: Text(status, style: Theme.of(context).textTheme.titleMedium),
+        ),
+        SelectableLabel('Saved connection: ${row.content.name}'),
+        if (session.failure != null)
+          const Text(
+            'The local update failed. Review the saved values and try again.',
+          ),
+        switch (row.content) {
+          TcpConnectionContent(:final host, :final port) => SelectableLabel(
+            'Host: $host\nPort: $port',
+          ),
+          UsbConnectionContent(:final portPath) => SelectableLabel(
+            'Saved path: $portPath',
+          ),
+          BleConnectionContent(:final hint) => SelectableLabel(
+            'Recognition hint: ${hint ?? 'None'}',
+          ),
+        },
+        if (!selected)
+          switch (row.content) {
+            TcpConnectionContent() => _deviceButton(
+              'Use this configuration',
+              model.canConfirm ? () => model.confirm(row) : null,
+              key: const ValueKey('confirm-tcp'),
+            ),
+            UsbConnectionContent() => const Text(
+              'Choose Refresh, then click the exact saved path.',
+            ),
+            BleConnectionContent() => const Text(
+              'Choose Scan, then click a device after scanning stops.',
+            ),
+          },
+      ],
+    );
+  }
 }
 
 class _BleControls extends StatelessWidget {
@@ -212,7 +364,11 @@ class _BleControls extends StatelessWidget {
       return const Text('Bluetooth discovery is unavailable in this app.');
     }
     final selectedId = model.selectedBleCandidate;
-    final candidates = scan.candidates;
+    final row = model.connections?.candidate;
+    final stale =
+        scan.phase == BleDiscoveryPhase.frozen &&
+        model.connections?.currentScan == false;
+    final candidates = stale ? const <BleCandidate>[] : scan.candidates;
     final selectedLabel = model.selectedBleLabel;
 
     return Column(
@@ -228,10 +384,15 @@ class _BleControls extends StatelessWidget {
             ),
           ],
         ),
-        Semantics(liveRegion: true, child: Text(_scanStatus(scan))),
+        Semantics(
+          liveRegion: true,
+          child: Text(
+            stale ? 'Choose Scan for a fresh device list.' : _scanStatus(scan),
+          ),
+        ),
         if (model.actionFailure case final failure?)
           Text(_scanAdmissionFailure(failure)),
-        if (scan.full)
+        if (!stale && scan.full)
           const Text(
             'The list has reached ${BleDiscoveryOwner.candidateLimit} devices. Devices already listed can still update.',
           ),
@@ -261,8 +422,12 @@ class _BleControls extends StatelessWidget {
                 final signal = candidate.rssi;
                 return _deviceButton(
                   '${chosen ? 'Selected · ' : ''}${bleCandidateLabel(candidate, index)}${signal == null ? '' : ' · $signal dBm'}',
-                  model.canSelectBle
+                  !model.canSelectBle
+                      ? null
+                      : row == null
                       ? () => model.selectBle(candidate.id)
+                      : model.canConfirm && !chosen
+                      ? () => model.confirm(row, bleRow: candidate.id)
                       : null,
                   key: ObjectKey(candidate.id),
                   selected: chosen,

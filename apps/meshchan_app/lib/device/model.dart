@@ -2,7 +2,11 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:meshchan_core/meshchan_core.dart'
-    show UsbConnectionContent, TcpConnectionContent, BleConnectionContent;
+    show
+        SavedConnection,
+        UsbConnectionContent,
+        TcpConnectionContent,
+        BleConnectionContent;
 import 'package:meshcore_link/meshcore_link.dart'
     show
         BleTarget,
@@ -14,6 +18,7 @@ import 'package:meshcore_link/meshcore_link.dart'
 import '../ble/ble_discovery.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
+import 'connection_editor.dart';
 
 enum DeviceConnectionMode { usb, tcp, ble }
 
@@ -27,10 +32,12 @@ final class DeviceModel extends ChangeNotifier {
     for (final c in inputs) {
       c.addListener(_changed);
     }
+    connectionEditor.addListener(_notify);
     _states = runtime.changes.listen(_observeRuntimeState);
     _bleStates = _controller?.bleChanges?.listen((_) => _notify());
   }
   final AppRuntime runtime;
+  late final connectionEditor = ConnectionEditor(runtime);
   bool _disposed = false;
   void _notify() {
     if (!_disposed) notifyListeners();
@@ -60,14 +67,33 @@ final class DeviceModel extends ChangeNotifier {
     BleConnectionContent() => DeviceConnectionMode.ble,
     null => _mode,
   };
-  DeviceFailure? refreshFailure;
-  RuntimeFault? actionFailure;
+  DeviceFailure? _refreshFailure;
+  int? _refreshDiscovery;
+  DeviceFailure? get refreshFailure =>
+      _refreshDiscovery == connections?.discoveryGeneration
+      ? _refreshFailure
+      : null;
+  RuntimeFault? _actionFailure;
+  int? _actionDiscovery;
+  RuntimeFault? get actionFailure =>
+      _actionDiscovery == connections?.discoveryGeneration
+      ? _actionFailure
+      : null;
+  set actionFailure(RuntimeFault? value) {
+    _actionDiscovery = connections?.discoveryGeneration;
+    _actionFailure = value;
+  }
+
   bool refreshing = false, listed = false, starting = false;
   int listGeneration = 0;
   int? _listedRefresh = 0;
   int get _currentRefresh =>
       connections?.usbRefreshGeneration ?? listGeneration;
-  bool get stale => listed && _listedRefresh != _currentRefresh;
+  int? _listedDiscovery;
+  bool get stale =>
+      listed &&
+      (_listedRefresh != _currentRefresh ||
+          _listedDiscovery != connections?.discoveryGeneration);
   DeviceCheckHandle? handle;
   int? cancelRequested;
   RuntimeFault? checkRequestFailure, cancelFailure;
@@ -122,6 +148,7 @@ final class DeviceModel extends ChangeNotifier {
   BleTarget? get bleTarget =>
       mode == DeviceConnectionMode.ble ? _controller?.bleTarget : null;
   BleCandidateId? get selectedBleCandidate {
+    if (connections?.candidate != null) return connections?.selectedBleRow;
     final selection = _bleSelection;
     return selection?.target == bleTarget ? selection?.candidate : null;
   }
@@ -137,12 +164,15 @@ final class DeviceModel extends ChangeNotifier {
     return '$label · Scan $scanNumber';
   }
 
-  bool get composing => inputs.any(
-    (c) => c.value.composing.isValid && !c.value.composing.isCollapsed,
-  );
+  bool get composing =>
+      connectionEditor.composing ||
+      inputs.any(
+        (c) => c.value.composing.isValid && !c.value.composing.isCollapsed,
+      );
   bool get available =>
       selected != null && ports.any((p) => p.path == selected);
-  bool get usbReady => listed && available && !stale;
+  bool get usbReady =>
+      listed && available && !stale && connections?.candidate == null;
 
   /// Current typed target shared by Device Check and recorded diagnostics.
   SavedSource? get selectedSource => connections?.source;
@@ -181,15 +211,22 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   bool get canAccess =>
+      !connectionEditor.quitting &&
       (_controller?.deviceMutationOpen ?? runtime.ordinaryAdmissionOpen) &&
       snapshot.gate == DeviceGateState.free &&
       !refreshing &&
       !starting;
-  bool get canScanBle =>
-      mode == DeviceConnectionMode.ble &&
-      supportsBleDiscovery &&
+  bool get canDiscover =>
       canAccess &&
-      allowAction();
+      allowAction() &&
+      switch (connections?.phase) {
+        ConnectionPhase.changing ||
+        ConnectionPhase.unknown ||
+        ConnectionPhase.loading => false,
+        _ => true,
+      };
+  bool get canScanBle =>
+      mode == DeviceConnectionMode.ble && supportsBleDiscovery && canDiscover;
   bool get canStopBleScan =>
       mode == DeviceConnectionMode.ble &&
       allowAction() &&
@@ -249,7 +286,7 @@ final class DeviceModel extends ChangeNotifier {
       final endpoint = (host.text, port.text);
       if (endpoint != _lastEndpoint) {
         _lastEndpoint = endpoint;
-        if (_canResumeManualTcp) connections?.useManual();
+        if (_canResumeManualTcp) connections?.useManual()?.ignore();
       }
     }
     _notify();
@@ -259,24 +296,77 @@ final class DeviceModel extends ChangeNotifier {
   void selectMode(DeviceConnectionMode value) {
     if (!canAccess || !allowAction()) return;
     if (value == mode && !_canResumeManualTcp) return;
-    if (value == DeviceConnectionMode.ble && !supportsBleDiscovery) {
+    useManual(value);
+  }
+
+  void useManual(DeviceConnectionMode value) {
+    if (!canAccess || !allowAction()) return;
+    if (value == DeviceConnectionMode.ble &&
+        !supportsBleDiscovery &&
+        value != mode) {
       return;
     }
-    if (mode == DeviceConnectionMode.ble) clearBleSelection();
-    connections?.useManual();
+    if (mode == DeviceConnectionMode.ble && connections?.candidate == null) {
+      clearBleSelection();
+    }
+    // Withdrawal takes effect immediately. Its optional ordering receipt
+    // describes the durable pointer only and must never reset a newer choice.
+    connections?.useManual()?.ignore();
+    selected = null;
     actionFailure = null;
     _mode = value;
     _notify();
   }
 
+  bool get canConfirm =>
+      canAccess &&
+      allowAction() &&
+      connections?.candidate != null &&
+      switch (connections?.phase) {
+        ConnectionPhase.pending ||
+        ConnectionPhase.invalidated ||
+        ConnectionPhase.confirmed => true,
+        _ => false,
+      };
+
+  Future<void> confirm(SavedConnection row, {BleCandidateId? bleRow}) async {
+    final session = connections;
+    if (session == null || !identical(session.candidate, row) || !canConfirm) {
+      return;
+    }
+    try {
+      switch (row.content) {
+        case TcpConnectionContent():
+          if (selectedTarget == null) await session.confirmTcp();
+        case UsbConnectionContent(:final portPath):
+          if (selectedTarget == null &&
+              listed &&
+              !stale &&
+              ports.any((p) => p.path == portPath)) {
+            await session.confirmUsb(portPath);
+          }
+        case BleConnectionContent():
+          if (bleRow != null &&
+              canSelectBle &&
+              session.currentScan &&
+              bleSnapshot!.candidates.any((c) => identical(c.id, bleRow))) {
+            await session.confirmBle(bleRow);
+          }
+      }
+    } catch (_) {
+      // The session publishes a scoped failure only for a current request.
+      // A superseded reply must never produce a second, unscoped alert.
+    }
+  }
+
   void select(String path) {
-    if (stale ||
+    if (connections?.candidate != null ||
+        stale ||
         !canAccess ||
         !allowAction() ||
         !ports.any((p) => p.path == path)) {
       return;
     }
-    connections?.useManual();
     _mode = DeviceConnectionMode.usb;
     selected = path;
     _notify();
@@ -285,6 +375,10 @@ final class DeviceModel extends ChangeNotifier {
   Future<void> scanBle() async {
     final controller = _controller;
     if (controller == null || !canScanBle) return;
+    if (controller.connections.candidate == null &&
+        controller.connections.phase == ConnectionPhase.invalidated) {
+      useManual(DeviceConnectionMode.ble);
+    }
     actionFailure = null;
     final generation = controller.connections.discoveryGeneration;
     try {
@@ -302,10 +396,9 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   BleTarget? selectBle(BleCandidateId candidate) {
-    if (!canSelectBle) return null;
+    if (!canSelectBle || connections?.candidate != null) return null;
     final target = _controller?.selectBle(candidate);
     if (target != null) {
-      connections?.useManual();
       _mode = DeviceConnectionMode.ble;
       _bleSelection = (candidate: candidate, target: target);
       _notify();
@@ -326,10 +419,16 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    if (!canAccess || !allowAction()) return;
+    if (!canDiscover) return;
+    if (connections?.candidate == null &&
+        connections?.phase == ConnectionPhase.invalidated) {
+      useManual(DeviceConnectionMode.usb);
+    }
     final discovery = connections?.discoveryGeneration;
+    if (_listedDiscovery != discovery) selected = null;
     final generation = ++listGeneration;
     refreshing = true;
+    _refreshFailure = null;
     // Keep old metadata for display, but only a current successful Refresh
     // can authorize it again, including after a switch back to manual USB.
     _listedRefresh = null;
@@ -346,8 +445,10 @@ final class DeviceModel extends ChangeNotifier {
           result.generation != listGeneration) {
         return;
       }
-      refreshFailure = result.failure;
+      _refreshDiscovery = discovery;
+      _refreshFailure = result.failure;
       if (result.failure == null) {
+        _listedDiscovery = discovery;
         _listedRefresh = refresh;
         ports = result.ports;
         listed = true;
@@ -419,6 +520,7 @@ final class DeviceModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    connectionEditor.dispose();
     unawaited(_states.cancel());
     unawaited(_bleStates?.cancel());
     for (final c in inputs) {

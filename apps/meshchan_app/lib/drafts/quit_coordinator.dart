@@ -49,8 +49,18 @@ final class DraftQuitCoordinator {
         preview.composing) {
       return false;
     }
+    final connection = device.connectionEditor;
+    if (connection.needsDepartureDecision ||
+        connection.confirming ||
+        connection.deciding) {
+      return _leaveConnection(show);
+    }
     return auxiliaryActive ? profiles.leave(show) : editor.leave(show);
   }
+
+  // Manual Device fields remain editable while a connection write settles.
+  Future<bool> _leaveConnection(LeavePrompt show) async =>
+      await device.connectionEditor.leave(show) && !device.composing;
 
   void disposeEditors() {
     editor.dispose();
@@ -84,7 +94,10 @@ final class DraftQuitCoordinator {
       return _verifyExit(result);
     }
     final quitPhase = runtime.snapshot.phase;
-    if (history.confirming ||
+    final connection = device.connectionEditor;
+    if (connection.confirming ||
+        connection.deciding ||
+        history.confirming ||
         profiles.deciding ||
         profiles.deleting ||
         profiles.confirming ||
@@ -108,9 +121,16 @@ final class DraftQuitCoordinator {
     output.cancel();
     editor.setQuitting(true);
     profiles.setQuitting(true);
+    connection.quitting = true;
     DraftDecision? decision;
     var allowed = false;
     try {
+      // Connection writes use ordinary admission. Resolve this editor before
+      // the draft decision pauses it, keeping the shared Quit attempt active.
+      if (connection.needsDepartureDecision) {
+        final show = prompt;
+        if (show == null || !await _leaveConnection(show)) return false;
+      }
       // Early startup has no document/context to wait for and owns no edits.
       final state = runtime.snapshot;
       if (state.phase == RuntimePhase.ready ||
@@ -140,6 +160,7 @@ final class DraftQuitCoordinator {
           return false;
         }
       }
+      if (device.composing) return false;
       _closing = true;
       _quitPhase = quitPhase;
       output.stop();
@@ -159,6 +180,7 @@ final class DraftQuitCoordinator {
       }
       editor.setQuitting(_closing);
       profiles.setQuitting(_closing);
+      connection.quitting = _closing;
       if (!_closing) output.paused = false;
       history.setBlocked(_closing);
       if (!_closing &&

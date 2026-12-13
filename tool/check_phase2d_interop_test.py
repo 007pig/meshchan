@@ -62,6 +62,22 @@ class InteropTest(unittest.TestCase):
                     check.scan_log(prefix + value + ' done', check.PRIVATE_HEX)
                 self.assertNotIn(value, str(caught.exception))
 
+    def test_log_messages_scan_interpolated_json_recursively(self):
+        prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
+        raw = '[0, 60, 62, 255]'
+        message = 'PONG content: ' + raw
+        for value in (dict(message=message),
+                      dict(events=[dict(message='reply ' + json.dumps(dict(text=message)) + ' done')]),
+                      dict(message='[debug] [1, 2] frame [170, 190, 145, 220, 79, 85] end'),
+                      dict(message='metrics {"rssi":-27} done')):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'diagnostics line 2') as caught:
+                    check.scan_log(prefix + json.dumps(value), check.PRIVATE_HEX)
+                self.assertNotIn(raw, str(caught.exception))
+                self.assertNotIn('message', str(caught.exception))
+        clean = dict(message='[debug] PONG content: [0, 60, 62] [255] done')
+        check.scan_log(prefix + json.dumps(clean), check.PRIVATE_HEX)
+
     def test_expanded_logs_reject_private_sequences_inside_frames(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
         for index, marker in enumerate(check.PRIVATE_HEX):

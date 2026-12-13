@@ -75,12 +75,12 @@ def success(value):
 
 
 def draft(value, data):
-    success(value)
     row, = data['stored_drafts']
-    same(value['items'], [dict(id=row[0], title=row[1], bodyUtf8ByteLength=len(row[2].encode()),
-                              createdAt=stamp(row[3]), updatedAt=stamp(row[4]), revision=row[5])],
-         'Unexpected draft')
-    require(value['nextCursor'] is None, 'Incomplete drafts')
+    item = dict(id=row[0], title=row[1], bodyUtf8ByteLength=len(row[2].encode()),
+                createdAt=stamp(row[3]), updatedAt=stamp(row[4]), revision=row[5])
+    expected = success_envelope(value, 'draft', 'list')
+    expected.update(committed=None, nextCursor=None, items=[item])
+    same(value, expected, 'Unexpected draft list response')
 
 
 def refused(value, error, code):
@@ -222,13 +222,16 @@ def maintenance(value):
          'Unexpected maintenance effects')
 
 
-def history_envelope(value, action):
-    success(value)
+def success_envelope(value, command, action):
     maintenance(value['maintenance'])
-    expected = dict(schemaVersion=1, command='history', action=action, operationSucceeded=True,
-                    reason='completed', exitCode=0, failure=None, maintenance=value['maintenance'],
-                    storageClose=dict(state='closed', error=None), hostCleanup='succeeded',
-                    additionalFailures=[])
+    return dict(schemaVersion=1, command=command, action=action, operationSucceeded=True,
+                reason='completed', exitCode=0, failure=None, maintenance=value['maintenance'],
+                storageClose=dict(state='closed', error=None), hostCleanup='succeeded',
+                additionalFailures=[])
+
+
+def history_envelope(value, action):
+    expected = success_envelope(value, 'history', action)
     if action == 'export':
         expected.update(event='metadata', nextCursor=None)
     elif action == 'list':

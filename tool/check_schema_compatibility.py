@@ -72,6 +72,7 @@ def main():
     checks.check(args.expected_version + ' AOT runCli/core records into schema-1 file',
         [str(current), '--recording-directory', str(legacy), '--expected-version', args.expected_version], folder, out='')
     product = base / 'cli/bundle/bin/meshctl'
+    product_hash = digest(product)
     checks.check('new product business commit into legacy file', [str(product), '--data-dir', str(legacy),
         'draft', 'create', '--body=new ' + args.expected_version + ' 中文😀', '--json'], folder, out='')
     nonempty_history_checks(checks, 'schema compatibility', [str(product)], folder, legacy, args.expected_version)
@@ -106,11 +107,14 @@ def main():
             raise ValueError('Rejected original database or SQLite sidecars changed')
         rejected.append({'fixture': name, 'sha256BeforeAndAfter': previous[''],
                          'sqliteFilesBeforeAndAfter': previous})
+    if digest(product) != product_hash:
+        raise ValueError('CLI changed during compatibility checks')
     write_json(base / 'schema-compatibility.json', {'status': 'PASS',
         'processPath': env['PATH'], 'dartExecutable': str(args.dart),
         'baselineCommit': BASELINE, 'baselineProductionSource': 'git archive; no production overlay',
         'legacyHarnessCommit': LEGACY_HARNESS,
         'harnessOverlays': {p: digest(old / p) for p in overlays},
+        'productCliSha256': product_hash,
         'productCompilationInputHashes': product_inputs(), 'oldDatabaseSha256': old_hash,
         'originalClosedFixture': str(folder / 'original closed fixture'),
         'newDatabaseSha256': digest(legacy / 'meshchan.sqlite'),

@@ -14,7 +14,7 @@ from subprocess import PIPE
 import sys
 import time
 
-from candidate_common import ROOT, digest
+from candidate_common import ROOT, digest, product_inputs
 from check_schema_compatibility import database_files
 import interop_checks as check
 from schema1_samples import (HARNESS, PRODUCERS, canonical, comparable, copy_closed, hashes,
@@ -35,6 +35,18 @@ CREATE = ('profile create --name=fixture-ping --operation=ping --task-timeout=15
 
 def read(path):
     return json.loads(path.read_bytes())
+
+
+def verify_compatibility(compatibility, cli):
+    require(compatibility['status'] == 'PASS'
+            and compatibility['baselineCommit'] == PRODUCERS['dev2'][0]
+            and compatibility['newUserVersion'] == 2, 'Missing compatibility evidence')
+    require(compatibility.get('productCompilationInputHashes') == product_inputs(),
+            'Product inputs differ from the compatibility report')
+    cli_hash = digest(cli)
+    require(compatibility.get('productCliSha256') == cli_hash,
+            'Missing or mismatched CLI digest. Regenerate the compatibility report.')
+    return cli_hash
 
 
 def line(stream):
@@ -373,10 +385,8 @@ class Matrix:
                 and set(dev2['harness']) == set(HARNESS)
                 and all(digest(archive / path) == dev2['harness'][path] for path in HARNESS),
                 'Wrong legacy archive')
-        require(compatibility['status'] == 'PASS'
-                and compatibility['baselineCommit'] == PRODUCERS['dev2'][0]
-                and compatibility['newUserVersion'] == 2, 'Missing compatibility evidence')
-        self.log('inputs', manifest=expected_digest, product=digest(args.cli), python=sys.executable,
+        cli_hash = verify_compatibility(compatibility, args.cli)
+        self.log('inputs', manifest=expected_digest, product=cli_hash, python=sys.executable,
                  source=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip())
         self.run('copy', [sys.executable, '-B', ROOT / 'tool/schema1_samples.py', 'copy',
                           args.samples, '--destination', args.copies])

@@ -54,6 +54,9 @@ Flutter 3.50.0 and its Dart 3.14.0. Use Apple Clang first in this shell.
 The initial LLVM 18 native hook failed to link the System library. No
 global tool or dependency settings changed. Allow local process locks and
 IPv4 loopback binding. Use fresh destinations on every run.
+Regenerate compatibility reports that predate `productCliSha256`. The
+driver checks the current product compilation inputs and the SHA-256 of
+the supplied CLI against the report before copying any sample.
 
 ```bash
 set -eu
@@ -295,3 +298,27 @@ active hardware and independent reopen remain with 2D.9. Positive ordinary
 BLE hardware Check and recorded Start, independent boot coverage,
 `A-PENDING-01` and `A-MIRROR-01` remain unverified. See the
 [2D.7 handoff](phase-2d7-ble-saved-selection.md#handoff).
+
+## Review follow-up
+
+The original driver accepted stale compilation inputs, a substituted CLI
+and extra fields in a successful draft list. The compatibility check now
+records the executable digest and checks it again after use. The matrix
+requires matching inputs and executable bytes. Draft list checks compare
+the entire response, including maintenance. Mutation tests reject an added
+saved ID, host or nested pointer without printing the injected value.
+
+Using `/opt/homebrew/bin/python3` 3.15.3, the following 39 tests passed
+with process observation available.
+
+```bash
+(cd tool && /opt/homebrew/bin/python3 -B -m unittest check_phase2d_interop_test \
+  delivery_environment_test candidate_common_test regression_1d10_test)
+```
+
+The follow-up reused copies of the original AOT bundles and the closed BLE
+fixtures. All eight compatibility checks and the complete two-producer
+matrix passed on fresh copies, including five widget reopens. The driver
+rejected both the old report without a digest and a different AOT executable.
+See `/private/tmp/meshchan-2d8-review.E4uDvz` for `unit-host.log`,
+`compat.log`, `run.log` and `results/events.jsonl`.

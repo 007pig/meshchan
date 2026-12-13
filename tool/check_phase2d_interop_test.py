@@ -7,11 +7,48 @@ import unittest
 from unittest.mock import patch
 
 import interop_checks as check
-from check_phase2d_interop import Matrix
+from candidate_common import digest, product_inputs
+from check_phase2d_interop import Matrix, verify_compatibility
 from check_schema_compatibility import database_files
 
 
 class InteropTest(unittest.TestCase):
+    def test_compatibility_binds_product_inputs_and_executable(self):
+        with TemporaryDirectory() as temp:
+            cli = Path(temp) / 'meshctl'
+            cli.write_bytes(b'validated executable')
+            report = dict(status='PASS', baselineCommit=check.PRODUCERS['dev2'][0],
+                          newUserVersion=2, productCompilationInputHashes=product_inputs(),
+                          productCliSha256=digest(cli))
+            verify_compatibility(report, cli)
+            stale = report['productCompilationInputHashes'] | {'pubspec.lock': '0' * 64}
+            with self.assertRaisesRegex(ValueError, 'Product inputs'):
+                verify_compatibility(report | dict(productCompilationInputHashes=stale), cli)
+            with self.assertRaisesRegex(ValueError, 'CLI digest'):
+                verify_compatibility({k: v for k, v in report.items() if k != 'productCliSha256'}, cli)
+            cli.write_bytes(b'replacement executable')
+            with self.assertRaises(ValueError):
+                verify_compatibility(report, cli)
+
+    def test_draft_rejects_private_fields_in_success_envelope(self):
+        data = dict(stored_drafts=[('draft', 'title', 'body', 0, 1, 1)])
+        item = dict(id='draft', title='title', bodyUtf8ByteLength=4, revision=1,
+                    createdAt=check.stamp(0), updatedAt=check.stamp(1))
+        maintenance = dict(latest=dict(state='completed', deletedCount=0, historyLimit=1000,
+                                       deferredCount=0, error=None),
+                           unacknowledgedFailure=None, unacknowledgedFailureCount=0)
+        value = dict(schemaVersion=1, command='draft', action='list', operationSucceeded=True,
+                     committed=None, reason='completed', exitCode=0, failure=None, items=[item],
+                     nextCursor=None, maintenance=maintenance, hostCleanup='succeeded',
+                     storageClose=dict(state='closed', error=None), additionalFailures=[])
+        check.draft(value, data)
+        for extra in [dict(savedConnectionId='private'), dict(host='private'),
+                      dict(maintenance=maintenance | dict(pointer='private'))]:
+            with self.subTest(field=next(iter(extra))):
+                with self.assertRaises(ValueError) as caught:
+                    check.draft(value | extra, data)
+                self.assertNotIn('private', str(caught.exception))
+
     def test_missing_database_and_links(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()

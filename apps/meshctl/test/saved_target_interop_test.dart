@@ -8,6 +8,7 @@ import 'package:meshctl/meshctl.dart';
 import 'package:test/test.dart';
 
 import '../../../packages/meshchan_core/test/history/support.dart' as f;
+import '../../../packages/meshchan_core/test/support/interop_privacy.dart';
 import 'support/audited_storage.dart';
 
 const _usb = '/synthetic/usb-8271';
@@ -16,6 +17,9 @@ const _hint = '/synthetic/preset-4817';
 const _recognition = 'remember-blue-3461';
 const _fault = 'transport-private-1864';
 const _payload = '003c3eff';
+final _containsPayload = privateByteMatcher([
+  [0, 60, 62, 255],
+]);
 final _b = TcpTarget(host: 'explicit-b.invalid', port: 61392);
 
 void main() {
@@ -67,7 +71,6 @@ void main() {
         value.keys.forEach(visit);
         value.values.forEach(visit);
       } else if (value is List) {
-        if (value.join(',') == '0,60,62,255') fail('$location: content bytes');
         value.forEach(visit);
       }
     }
@@ -76,8 +79,10 @@ void main() {
       final start = line.indexOf('{');
       if (start >= 0) visit(jsonDecode(line.substring(start)));
     }
+    final diagnostic = normalized.toString();
+    if (_containsPayload(diagnostic)) fail('$location: content bytes');
     // A timing in microseconds may coincide with either port number.
-    final rendered = normalized.toString().toLowerCase().replaceAll(
+    final rendered = diagnostic.toLowerCase().replaceAll(
       RegExp(r'"(?:firstmatchingpongelapsedus|applicationrttus)":\s*[0-9]+'),
       '',
     );
@@ -169,6 +174,22 @@ void main() {
       ]);
 
   final host = '--tcp-host=${_b.host}', port = '--tcp-port=${_b.port}';
+  test('DATA-01 rejects encoded and framed bytes in transport failures', () {
+    for (final detail in [
+      [170, 0, 60, 62, 255, 85],
+      'ADw+/w==',
+      'ADw-_w',
+      'qgA8Pv9V',
+      'received [170, 0, 60, 62, 255, 85]',
+    ]) {
+      final output = jsonEncode({
+        'failure': {'detail': detail},
+      });
+      expect(() => safe('failure', output), throwsA(isA<TestFailure>()));
+    }
+    safe('failure', '{"failure":{"detail":[170,0,60,62,254,85]}}');
+  });
+
   test(
     'MIG-05 invalid target stops before storage, recording and transport',
     () async {

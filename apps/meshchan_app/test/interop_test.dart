@@ -11,6 +11,7 @@ import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
+import '../../../packages/meshchan_core/test/support/interop_privacy.dart';
 import '../tool/ble_bridge_process.dart' show CompanionFixtureBackend;
 import '../tool/interop.dart' show readInteropHistory;
 import 'support/connection_ui.dart';
@@ -71,39 +72,6 @@ Future<void> _legacyViews(ConnectionUi ui) async {
 bool _containsPrivateMarker(String text, List<String> forbidden) {
   final normalized = text.toLowerCase();
   return forbidden.any((marker) => normalized.contains(marker.toLowerCase()));
-}
-
-bool Function(String) _privateBytes(Iterable<List<int>> sequences) {
-  final alternatives = sequences
-      .map((bytes) => bytes.join(r'\s*,\s*'))
-      .join('|');
-  final decimal = r'(?:\[|,)\s*(?:' + alternatives + r')\s*(?=,|\])';
-  // Match padded and unpadded forms without folding Base64 letter case.
-  final encoded = {
-    for (final bytes in sequences) ...[
-      base64Encode(bytes).replaceAll('=', ''),
-      base64UrlEncode(bytes).replaceAll('=', ''),
-    ],
-  };
-  final literal = RegExp([decimal, ...encoded.map(RegExp.escape)].join('|'));
-  final tokens = RegExp(r'[A-Za-z0-9+/_-]{6,}');
-  // Latin-1 maps each byte to one code unit, preserving frame boundaries.
-  final markers = sequences.map((bytes) => latin1.decode(bytes)).toList();
-  return (text) {
-    if (literal.hasMatch(text)) return true;
-    for (final match in tokens.allMatches(text)) {
-      final token = match[0]!;
-      if (token.length % 4 == 1) continue;
-      try {
-        final frame = latin1.decode(base64.decode(base64.normalize(token)));
-        if (markers.any(frame.contains)) return true;
-      } on FormatException {
-        // Ordinary words can also match the Base64 alphabet.
-        continue;
-      }
-    }
-    return false;
-  };
 }
 
 Future<void> _render(
@@ -181,7 +149,7 @@ void main() {
       expect(_containsPrivateMarker('Detail: $value', markers), isTrue);
     }
     expect(_containsPrivateMarker('Detail: 003C3E', markers), isFalse);
-    final containsPrivate = _privateBytes([
+    final containsPrivate = privateByteMatcher([
       [0, 60, 62, 255],
       [0, 249, 227, 168, 183, 193, 254],
       [190, 145, 220, 79],
@@ -238,7 +206,7 @@ void main() {
         final facts = expected[path] as Map;
         final rows = facts['history'] as List;
         final forbidden = (facts['forbidden'] as List).cast<String>();
-        final privateBytes = _privateBytes(
+        final privateBytes = privateByteMatcher(
           (facts['privateBytes'] as List).cast<List>().map(
             (v) => v.cast<int>(),
           ),

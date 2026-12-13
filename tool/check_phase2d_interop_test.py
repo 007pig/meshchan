@@ -112,7 +112,10 @@ class InteropTest(unittest.TestCase):
         check.scan_business(data, check.PRIVATE_HEX, ble=False)
 
     def test_ble_connection_fields_are_private_in_json_and_dart_maps(self):
-        for field in ('peripheral', 'dispatchToken', 'dispatch_token', 'DISPATCH_TOKEN'):
+        for field in ('peripheral', 'dispatchToken', 'dispatch_token', 'DISPATCH_TOKEN',
+                      'selectionToken', 'rowPosition', 'commandPathEvidence', 'localTestId',
+                      'peerTestId', 'selection_token', 'row_position', 'command_path_evidence',
+                      'local_test_id', 'peer_test_id'):
             for value in (json.dumps({field: 314}), f'{{{field}: 314}}'):
                 with self.subTest(field=field, value=value):
                     with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
@@ -120,6 +123,7 @@ class InteropTest(unittest.TestCase):
                     self.assertNotIn(field, str(caught.exception))
                     self.assertNotIn('314', str(caught.exception))
         for safe in ('{peripheralCount: 1, dispatchTokenCount: 0}',
+                     '{selectionTokenCount: 0, rowPositionCount: 1}',
                      '{"peripheralCount":1,"dispatchTokenCount":0}',
                      'No peripheral selected, dispatchToken unavailable'):
             check.scan_log(safe, [])
@@ -293,6 +297,23 @@ class InteropTest(unittest.TestCase):
                         check.scan({'unknown': [value]}, [])
                     self.assertNotIn(str(raw), str(caught.exception))
             check.scan({'unknown': [raw[:-1]]}, [])
+
+    def test_endpoint_ids_are_private_outside_local_preset_endpoints(self):
+        ids = dict(localTestId=123, peerTestId=456)
+        parameters = dict(operation='ping', endpoints=ids)
+        row = ['id', 'preset', None, 'ping', json.dumps(parameters), 0]
+        data = dict(stored_drafts=[], stored_settings=[], stored_runs=[], stored_profiles=[row])
+        check.scan_business(data, [], ble=False)
+        with self.assertRaisesRegex(ValueError, 'Private field'):
+            check.scan_business(data | dict(stored_runs=[(row[4],)]), [], ble=False)
+        row[4] = json.dumps(parameters | dict(other=ids))
+        with self.assertRaisesRegex(ValueError, 'Private field'):
+            check.scan_business(data, [], ble=False)
+        for invalid in (ids | dict(selectionToken='random.1'), ids | dict(localTestId=True),
+                        ids | dict(peerTestId=123), ids | dict(peerTestId=2**32)):
+            row[4] = json.dumps(parameters | dict(endpoints=invalid))
+            with self.assertRaisesRegex(ValueError, 'Invalid local preset endpoints'):
+                check.scan_business(data, [], ble=False)
 
     def test_ble_route_is_local_to_preset_parameters(self):
         route = dict(routeDescriptor=66, path=[190, 145, 220, 79])

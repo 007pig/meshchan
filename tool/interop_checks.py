@@ -27,6 +27,7 @@ PRIVATE_FIELDS = {
     'port', 'savedport', 'tcpport', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
     'peripheral', 'peripheralid', 'dispatchtoken', 'evidence', 'payload', 'content', 'advertisedname',
     'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
+    'selectiontoken', 'rowposition', 'commandpathevidence', 'localtestid', 'peertestid',
     'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
 }
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
@@ -237,6 +238,13 @@ def scan_business(data, markers, *, ble):
         scan(data[table], markers, table)
     for index, row in enumerate(data['stored_profiles']):
         parameters = json.loads(row[4])
+        # Only the local preset owns these IDs. Never exempt a run or export.
+        if 'endpoints' in parameters:
+            endpoints = parameters.pop('endpoints')
+            require(isinstance(endpoints, dict) and set(endpoints) == {'localTestId', 'peerTestId'}
+                    and all(type(v) is int and 1 <= v <= 0xffffffff for v in endpoints.values())
+                    and endpoints['localTestId'] != endpoints['peerTestId'],
+                    'Invalid local preset endpoints')
         if ble:
             # Both seeded BLE presets own this exact route. Only their local
             # parameters may contain it. Never exempt a run or export field.

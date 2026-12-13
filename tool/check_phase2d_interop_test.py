@@ -111,6 +111,19 @@ class InteropTest(unittest.TestCase):
         data['stored_runs'] = [('received [0, 60, 62] and [255]',)]
         check.scan_business(data, check.PRIVATE_HEX, ble=False)
 
+    def test_ble_connection_fields_are_private_in_json_and_dart_maps(self):
+        for field in ('peripheral', 'dispatchToken', 'dispatch_token', 'DISPATCH_TOKEN'):
+            for value in (json.dumps({field: 314}), f'{{{field}: 314}}'):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
+                        check.scan_log('loading\n[flutter] ' + value, [])
+                    self.assertNotIn(field, str(caught.exception))
+                    self.assertNotIn('314', str(caught.exception))
+        for safe in ('{peripheralCount: 1, dispatchTokenCount: 0}',
+                     '{"peripheralCount":1,"dispatchTokenCount":0}',
+                     'No peripheral selected, dispatchToken unavailable'):
+            check.scan_log(safe, [])
+
     def test_dart_map_fields_are_checked_only_in_field_positions(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
         for value in ('{rssi: -27, token: 314}', '{ok: true, token: 314}',

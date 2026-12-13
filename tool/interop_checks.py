@@ -25,7 +25,7 @@ BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/_-]{6,}')
 PRIVATE_FIELDS = {
     'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
     'port', 'savedport', 'tcpport', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
-    'peripheralid', 'evidence', 'payload', 'content', 'advertisedname',
+    'peripheral', 'peripheralid', 'dispatchtoken', 'evidence', 'payload', 'content', 'advertisedname',
     'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
     'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
 }

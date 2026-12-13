@@ -109,7 +109,13 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                     ? 'Manual input'
                     : 'Saved connection · Selected for this session',
               ),
-            if (usb && m.device.stale && session?.candidate == null)
+            if (m.runtime.snapshot.gate == DeviceGateState.occupied)
+              const Text(
+                'Device busy. Wait for release before starting another operation.',
+              )
+            else if (usb && m.device.refreshFailure != null)
+              const Text('Port listing failed. Try Refresh again on Device.')
+            else if (usb && m.device.stale && target == null)
               const Text(
                 'Port metadata is stale. Refresh on Device before starting.',
               ),

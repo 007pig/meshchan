@@ -69,6 +69,7 @@ class _DeviceViewState extends State<DeviceView> {
       );
       final session = model.connections;
       final row = session?.candidate;
+      final usbList = model.listGeneration;
       final target = model.selectedTarget;
       final selectedPort = target is UsbSerialTarget ? target.portPath : null;
       final loading = session?.phase == ConnectionPhase.loading;
@@ -82,6 +83,10 @@ class _DeviceViewState extends State<DeviceView> {
             else if (diagnosticActive)
               const Text(
                 'The current diagnostic is using the device. Release is pending.',
+              )
+            else if (model.snapshot.gate == DeviceGateState.occupied)
+              const Text(
+                'Device busy. Wait for release before starting another operation.',
               )
             else if (!ble && attempt?.target is! BleTarget)
               Text(
@@ -158,7 +163,8 @@ class _DeviceViewState extends State<DeviceView> {
                           (value: p.path, label: p.path),
                       ],
                       allowOpen: model.allowAction,
-                      onSelected: model.select,
+                      onSelected: (path) =>
+                          model.select(path, generation: usbList),
                       enabled:
                           model.ports.isNotEmpty &&
                           !model.stale &&
@@ -172,19 +178,36 @@ class _DeviceViewState extends State<DeviceView> {
                   if (model.ports.any((p) => p.path == portPath))
                     _deviceButton(
                       'Use port: $portPath',
-                      model.canConfirm ? () => model.confirm(row!) : null,
+                      model.canConfirm
+                          ? () => model.confirm(row!, usbList: usbList)
+                          : null,
                       key: const ValueKey('confirm-usb'),
                     )
-                  else
-                    const Text(
-                      'Saved path missing. Refresh again or use manual input to choose another port.',
+                  else ...[
+                    Text(
+                      model.ports.any((p) => model.validPortPath(p.path))
+                          ? 'Saved path missing. Refresh again or choose a temporary port.'
+                          : 'Saved path missing. Try Refresh again.',
                     ),
+                    for (final path in model.ports.map((p) => p.path).toSet())
+                      if (model.validPortPath(path))
+                        _deviceButton(
+                          'Use temporarily: $path',
+                          model.canConfirm
+                              ? () =>
+                                    model.useTemporaryPort(row!, path, usbList)
+                              : null,
+                          key: ValueKey('manual-usb-$path'),
+                        ),
+                  ],
               if (model.stale)
                 const Text(
                   'Previous metadata is stale. Refresh successfully before checking.',
                 ),
               if (model.refreshFailure != null)
-                Text('Metadata refresh failed: ${model.refreshFailure!.kind}'),
+                Text(
+                  'Metadata refresh failed: ${model.refreshFailure!.kind}. Try Refresh again.',
+                ),
               if (model.listed &&
                   model.ports.isEmpty &&
                   model.refreshFailure == null)

@@ -6,12 +6,15 @@ import 'package:meshcore_link/meshcore_link.dart' show CompanionTransport;
 final class BarrierStorage implements CoreStorage, ConnectionRepository {
   BarrierStorage(
     this.inner, {
+    this.afterConfirm,
+    this.onRecord,
     this.beforeCommit,
     this.afterGate,
     this.beforeMutation,
     this.beforeCreate,
   });
   final CoreStorage inner;
+  final void Function()? afterConfirm, onRecord;
   final Future<void> Function()? beforeCommit,
       afterGate,
       beforeMutation,
@@ -35,26 +38,33 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
     required String appVersion,
     required CompanionTransport Function() createTransport,
     List<RecordingSubscription> subscriptions = const [],
-  }) => inner.record(
-    parameters: parameters,
-    appVersion: appVersion,
-    createTransport: createTransport,
-    subscriptions: subscriptions,
-  );
+  }) {
+    onRecord?.call();
+    return inner.record(
+      parameters: parameters,
+      appVersion: appVersion,
+      createTransport: createTransport,
+      subscriptions: subscriptions,
+    );
+  }
 
   @override
   Future<LastUsedConnection> confirm(
     SavedConnection expected, {
     FutureOr<bool> Function()? beginCommit,
-  }) => inner.connections.confirm(
-    expected,
-    beginCommit: () async {
-      await beforeCommit?.call();
-      final allowed = await (beginCommit?.call() ?? true);
-      if (allowed) await afterGate?.call();
-      return allowed;
-    },
-  );
+  }) async {
+    final result = await inner.connections.confirm(
+      expected,
+      beginCommit: () async {
+        await beforeCommit?.call();
+        final allowed = await (beginCommit?.call() ?? true);
+        if (allowed) await afterGate?.call();
+        return allowed;
+      },
+    );
+    afterConfirm?.call();
+    return result;
+  }
 
   @override
   Future<SavedConnection> save(ConnectionContent content, {LocalId? id}) async {

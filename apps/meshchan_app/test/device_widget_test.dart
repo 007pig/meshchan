@@ -261,6 +261,29 @@ void main() {
     expect(model.starting, false);
     expect(runtime.capturedTarget, UsbSerialTarget(portPath: 'valid'));
   });
+  testWidgets('An open menu cannot select a path from a later Refresh', (
+    tester,
+  ) async {
+    runtime.ports = const [SerialPortDescription(path: 'A')];
+    await model.refresh();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    await tester.tap(find.widgetWithText(TextButton, 'Select a port'));
+    await tester.pumpAndSettle();
+    await model.refresh();
+    await tester.tap(find.text('A').last);
+    await tester.pumpAndSettle();
+    expect(model.selectedTarget, isNull);
+    model.select('A');
+    expect(model.canCheck, isTrue);
+    await model.refresh();
+    expect(model.selectedTarget, isNull);
+    expect(runtime.starts, 0);
+  });
+
   testWidgets('USB port menu stays disabled until refresh recovers', (
     tester,
   ) async {

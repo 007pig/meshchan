@@ -146,6 +146,11 @@ void main() {
     r.ports = d.ports;
     await d.refresh();
     expect(d.stale, isFalse);
+    expect(m.canStart, isFalse);
+    await m.startDiagnostic();
+    expect(r.diagnosticStarts, 0);
+    d.select(' exact ');
+    expect(m.canStart, isTrue);
     m.mode = ContentMode.text;
     m.content.text = '';
     final start = m.startDiagnostic();

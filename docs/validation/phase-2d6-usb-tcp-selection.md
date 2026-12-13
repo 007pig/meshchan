@@ -211,15 +211,50 @@ Local evidence under `/private/tmp/meshchan-2d6.ySGxa8/`:
   fatal infos. Lockfile enforcement, all 11 changed Dart file format checks,
   local Markdown link paths and the baseline whitespace check passed.
 
-### Guest limitation
+### Signed macOS guest follow-up
 
-Following the [VM guide](../macos-vm-gui-testing.md), ran
-`/opt/homebrew/bin/python3 -B .agents/skills/macos-vm-gui-testing/scripts/vm.py --config ~/.config/meshchan-vm/config.json check`.
-The guest was initially off. After startup SSH connected, but the combined
-VirtualMac model, UUID and console account guard repeatedly exited 1
-(`check-final`). The failing predicate was not isolated. No product input,
-guest deployment or native Save, navigation, IME or Quit claim is made.
-Disconnected SSH and requested orderly shutdown. The guest remained running,
-so it was paused in memory without forced power-off. There was no host GUI
-fallback. The production TCP exercise above ran as an App worker process
-on the development Mac.
+The initial guest identity and console guard exited 1. After the user
+unlocked the guest, the [VM controller](../macos-vm-gui-testing.md#meshchan-product-ui-runner)
+passed its check on VirtualMac2,1, macOS 27.2.1, SIP enabled. The product
+runner used the same signed Debug bundle from commit `230cb26` in isolated
+guest directories with `--verify-passive-ble`. Each launch verified the
+bundle on both machines. Evidence is under `vm/` in the directory above,
+including `session.json`, native focus records, AX snapshots, original PNGs,
+app logs and each closed fixture's `reopen.txt`. The local `drive.py` helper
+calls Product and Scenario. The guest run was `20261213T064842Z-product-937`.
+
+- **DebugDevice, PID 1038.** Created a USB row on an empty launch. Reviewed
+  the original preedit image and focus JSON before using Space. The name
+  field showed underlined `zhong wen` with 中文 first and no obstruction.
+  Both PIDs matched 1038, SCIM.ITABC was active and selection was [9, 0].
+  Space committed 中文 with selection [2, 0]. Switched back to US and
+  verified actual letter input. Command+S preserved the USB path including
+  both outer spaces. Open showed the pending row, Refresh, no selection and
+  disabled Check. Saved and opened TCP, explicitly applied it, then visited
+  Diagnostics and returned. Both actions became available. Reviewed
+  `usb-pending.png`, `applied.png` and `diag-applied.png` at 800 × 720.
+- **Debug, PID 3862.** Launched with the complete closed first fixture via
+  `--fixture-source`. Device restored `Lab.Invalid.` port 4242 pending with
+  disabled Check. Diagnostics directed the user to confirm on Device and
+  disabled Start. See `restore.png` and `diagnostics.png`. Direct manual
+  use showed two empty native fields. Entering `127.0.0.1` port 65535
+  enabled Check and showed manual selection on both pages. Opening the
+  saved row and returning to manual preserved only the typed values.
+  Quit with this manual target left both rows and the TCP pointer unchanged.
+- **DebugDiscard, PID 5226.** Repeated the closed-fixture launch from
+  Debug. The pending saved row returned. Switching to USB and back to TCP
+  showed empty Host and Port in native focus observations. Opening and
+  applying the saved row enabled Start in Diagnostics (`reapplied.png`).
+
+All three Command+Q exits passed `settled` and `finish` with resources
+released, worker exited, zero pending requests and zero receive ports.
+Independent `sqlite3 -readonly` queries after each exit returned identical
+rows and IDs, the same TCP pointer, `quick_check` ok and zero runs.
+Passive BLE checks reported zero central and peripheral allocations at
+registration, offline readiness and before Quit. The runner finished and
+SSH disconnected. There was no host GUI fallback.
+
+The guest exercised offline controls only. It did not issue native Refresh,
+Scan, Check or Start. USB list selection remains covered by the controlled
+worker and widgets. TCP-09 ran separately on the development Mac through the
+App worker. No guest network measurement is inferred from the screenshots.

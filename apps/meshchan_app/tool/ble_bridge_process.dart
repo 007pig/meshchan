@@ -439,6 +439,7 @@ final class CompanionFixtureBackend implements BleBackend {
   final attempts = <CompanionFixtureConnection>[];
   final _waiters = <int, Completer<CompanionFixtureConnection>>{};
   bool overflowOnEnable = false,
+      suppressResults = false,
       holdQuery = false,
       holdDisconnect = false,
       holdResponses = false,
@@ -485,6 +486,10 @@ final class CompanionFixtureBackend implements BleBackend {
   @override
   Future<void> startScan(int generation, List<String> services) async {
     nativeCalls++;
+    if (suppressResults) {
+      if (!scanning.isCompleted) scanning.complete();
+      return;
+    }
     publish(
       BleDiscovery(
         nextSequence(),

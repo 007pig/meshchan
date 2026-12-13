@@ -357,20 +357,14 @@ class _Selection extends StatelessWidget {
             'Recognition hint: ${hint ?? 'None'}',
           ),
         },
-        if (!selected)
-          switch (row.content) {
-            TcpConnectionContent() => _deviceButton(
-              'Use this configuration',
-              model.canConfirm ? () => model.confirm(row) : null,
-              key: const ValueKey('confirm-tcp'),
-            ),
-            UsbConnectionContent() => const Text(
-              'Choose Refresh, then click the exact saved path.',
-            ),
-            BleConnectionContent() => const Text(
-              'Choose Scan, then click a device after scanning stops.',
-            ),
-          },
+        if (!selected && row.content is TcpConnectionContent)
+          _deviceButton(
+            'Use this configuration',
+            model.canConfirm ? () => model.confirm(row) : null,
+            key: const ValueKey('confirm-tcp'),
+          ),
+        if (!selected && row.content is UsbConnectionContent)
+          const Text('Choose Refresh, then click the exact saved path.'),
       ],
     );
   }
@@ -389,8 +383,11 @@ class _BleControls extends StatelessWidget {
     final selectedId = model.selectedBleCandidate;
     final row = model.connections?.candidate;
     final stale =
-        scan.phase == BleDiscoveryPhase.frozen &&
-        model.connections?.currentScan == false;
+        scan.phase == BleDiscoveryPhase.frozen && !model.hasCurrentBleList;
+    final version = model.bleChoiceVersion;
+    VoidCallback guard(VoidCallback action) => () {
+      if (model.bleChoiceVersion == version) action();
+    };
     final candidates = stale ? const <BleCandidate>[] : scan.candidates;
     final selectedLabel = model.selectedBleLabel;
 
@@ -410,7 +407,13 @@ class _BleControls extends StatelessWidget {
         Semantics(
           liveRegion: true,
           child: Text(
-            stale ? 'Choose Scan for a fresh device list.' : _scanStatus(scan),
+            stale
+                ? 'Choose Scan for a fresh device list.'
+                : _scanStatus(
+                    scan,
+                    prompt:
+                        selectedId == null && (row == null || model.canConfirm),
+                  ),
           ),
         ),
         if (model.actionFailure case final failure?)
@@ -427,7 +430,7 @@ class _BleControls extends StatelessWidget {
             if (selectedLabel != null)
               _deviceButton(
                 'Clear selection',
-                model.canSelectBle ? model.clearBleSelection : null,
+                model.canSelectBle ? guard(model.clearBleSelection) : null,
               ),
           ],
         ),
@@ -448,9 +451,9 @@ class _BleControls extends StatelessWidget {
                   !model.canSelectBle
                       ? null
                       : row == null
-                      ? () => model.selectBle(candidate.id)
+                      ? guard(() => model.selectBle(candidate.id))
                       : model.canConfirm && !chosen
-                      ? () => model.confirm(row, bleRow: candidate.id)
+                      ? guard(() => model.confirm(row, bleRow: candidate.id))
                       : null,
                   key: ObjectKey(candidate.id),
                   selected: chosen,
@@ -498,22 +501,23 @@ Widget _deviceButton(
   );
 }
 
-String _scanStatus(BleDiscoverySnapshot scan) => switch (scan.phase) {
-  BleDiscoveryPhase.inactive =>
-    'Bluetooth scanning starts only when you choose Scan.',
-  BleDiscoveryPhase.preparing => 'Waiting to start the Bluetooth scan…',
-  BleDiscoveryPhase.waitingForAdapter =>
-    'Waiting for Bluetooth. Allow access in macOS if prompted.',
-  BleDiscoveryPhase.scanning => 'Scanning for Companion devices…',
-  BleDiscoveryPhase.stopping =>
-    'Stopping the Bluetooth scan and waiting for discovery to close…',
-  BleDiscoveryPhase.frozen =>
-    scan.candidates.isEmpty
-        ? 'No Companion devices found. Choose Scan to try again.'
-        : 'Scan complete. Select a Bluetooth device to check.',
-  BleDiscoveryPhase.failed => _scanFailure(scan.failure),
-  BleDiscoveryPhase.releaseUnconfirmed => 'Bluetooth scan release is unconfirmed. Device controls are unavailable while Meshchan waits for release.',
-};
+String _scanStatus(BleDiscoverySnapshot scan, {required bool prompt}) =>
+    switch (scan.phase) {
+      BleDiscoveryPhase.inactive =>
+        'Bluetooth scanning starts only when you choose Scan.',
+      BleDiscoveryPhase.preparing => 'Waiting to start the Bluetooth scan…',
+      BleDiscoveryPhase.waitingForAdapter =>
+        'Waiting for Bluetooth. Allow access in macOS if prompted.',
+      BleDiscoveryPhase.scanning => 'Scanning for Companion devices…',
+      BleDiscoveryPhase.stopping =>
+        'Stopping the Bluetooth scan and waiting for discovery to close…',
+      BleDiscoveryPhase.frozen when scan.candidates.isEmpty =>
+        'No Companion devices found. Choose Scan to try again.',
+      BleDiscoveryPhase.frozen =>
+        prompt ? 'Scan complete. Select a Bluetooth device.' : 'Scan complete.',
+      BleDiscoveryPhase.failed => _scanFailure(scan.failure),
+      BleDiscoveryPhase.releaseUnconfirmed => 'Bluetooth scan release is unconfirmed. Device controls are unavailable while Meshchan waits for release.',
+    };
 
 String _scanFailure(BleDiscoveryFailure? failure) => switch (failure) {
   BleDiscoveryFailure.bluetoothOff =>

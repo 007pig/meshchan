@@ -6,6 +6,7 @@ import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
     show BleTarget, TcpTarget, UsbSerialTarget;
 
+import '../ble/ble_discovery.dart';
 import '../device/model.dart';
 import '../profiles/choice.dart';
 import '../profiles/editor.dart';
@@ -76,6 +77,12 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
               )
             else if (session?.phase == ConnectionPhase.loading)
               const Text('Loading saved connection…')
+            else if (!tcp &&
+                !usb &&
+                target == null &&
+                session?.phase != ConnectionPhase.confirming &&
+                session?.phase != ConnectionPhase.changing)
+              Text(_bleGuidance(m.device))
             else if (session?.candidate != null && target == null)
               Text(switch (session!.phase) {
                 ConnectionPhase.confirming => 'Confirming selection on Device…',
@@ -98,11 +105,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 'Selected session port: ${target is UsbSerialTarget ? target.portPath : 'None'}',
               )
             else
-              Text(
-                target == null
-                    ? 'Scan for and select a BLE Companion on Device.'
-                    : 'Selected connection: BLE',
-              ),
+              const Text('Selected connection: BLE'),
             if (target != null && session != null)
               Text(
                 m.device.selectedSource == null
@@ -360,3 +363,21 @@ class _GuardedExpansionController extends ExpansibleController {
     super.collapse();
   }
 }
+
+String _bleGuidance(DeviceModel device) => switch (device.bleSnapshot?.phase) {
+  BleDiscoveryPhase.preparing ||
+  BleDiscoveryPhase.waitingForAdapter ||
+  BleDiscoveryPhase.scanning =>
+    'Wait for the scan to finish or stop it on Device.',
+  BleDiscoveryPhase.stopping =>
+    'Wait for the Bluetooth scan to stop on Device.',
+  BleDiscoveryPhase.releaseUnconfirmed =>
+    'Bluetooth release is unconfirmed. Review the status on Device.',
+  BleDiscoveryPhase.failed =>
+    'Review Bluetooth status on Device before scanning again.',
+  BleDiscoveryPhase.frozen
+      when device.hasCurrentBleList &&
+          device.bleSnapshot!.candidates.isNotEmpty =>
+    'Select a Bluetooth device from the completed scan on Device.',
+  _ => 'Scan for and select a BLE Companion on Device.',
+};

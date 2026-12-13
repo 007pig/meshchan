@@ -470,7 +470,14 @@ configuration. Confirm it for this session using the appropriate action.
   alternate port as manual input. The saved path and launch reference
   stay unchanged. To replace the path, use **Edit** and **Save**, open
   the updated item if needed, refresh and click the new path.
-- For BLE, choose **Scan** and click a device once scanning stops.
+- For BLE, the saved name and optional recognition hint are local reminders.
+  Choose **Scan**. Wait for the scan to finish or choose **Stop scan** and
+  wait for release. Click a device in the completed list, even if only one
+  appeared. Device numbers distinguish rows within this scan only. Each
+  admitted rescan clears the previous selection, including an empty rescan.
+  Selection does not connect or verify the Companion command path. Without
+  current evidence, both Check and recorded Start are refused. See the
+  [saved BLE checks](../../docs/testing.md#saved-ble-selection-2d7).
 
 Only **Check device** or **Start and record** requests a connection. Quit
 and reopen to see the last explicitly confirmed configuration awaiting

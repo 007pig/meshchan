@@ -18,6 +18,7 @@ import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart' show BleTarget;
 import 'package:sqlite3/sqlite3.dart';
 
 import '../../tool/ble_bridge_process.dart';
@@ -29,6 +30,8 @@ import '../../tool/device_scenario.dart' show deviceState, require;
 part 'ble_recorded_lifecycle_cases.dart';
 
 const _projectionSecrets = [
+  'SAVED_PROCESS_NAME',
+  'SAVED_PROCESS_HINT',
   '79EAA38B-0CD2-4F81-A478-DF9789FD378D',
   'DISCOVERY_ONLY_FIXTURE',
   'PROTOCOL_ONLY_FIXTURE',
@@ -91,55 +94,149 @@ void main() {
     );
   });
 
-  test(
-    'first-start-check completes finite Check and quits without recording',
-    () async {
-      final fixture = await _Fixture.open('first-start-check', [
-        RecordedPeerMode.check,
-      ]);
-      await fixture.device.check();
-      await fixture.state(
-        (s) =>
-            s.deviceCheck?.released == true && s.gate == DeviceGateState.free,
+  test('first-start-reopen rejects a replaced saved identity even with original presets', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'ble-saved-reopen-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final ids = await seedRecordedPresets(directory);
+    final original = await _Fixture._prepareSaved(directory);
+    final storage = await CoreStorage.open(dataDirectory: directory);
+    try {
+      await storage.connections.delete(original.id);
+    } finally {
+      await storage.close();
+    }
+    final replacement = await _Fixture._prepareSaved(directory);
+    require(original.id != replacement.id, 'Different saved IDs');
+    File('${directory.path}/recorded-receipt.json').writeAsStringSync(
+      jsonEncode({
+        'released': true,
+        'exited': true,
+        'runs': <String, String>{},
+        'presetIds': {
+          for (final entry in ids.entries) entry.key.name: entry.value,
+        },
+        'savedIdSha256': await savedBleDigest(original.id),
+      }),
+    );
+    await expectLater(
+      recorded_storage.main(['reopen-saved', directory.path]),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Original saved connection and last-used reference survived Quit',
+        ),
+      ),
+    );
+  });
+
+  for (final saved in [false, true]) {
+    final checkMode = saved ? 'saved-ble-check' : 'first-start-check';
+    final pingMode = saved ? 'saved-ble-ping' : 'first-start-ping';
+    test(
+      saved
+          ? checkMode
+          : '$checkMode completes finite Check and quits without recording',
+      () async {
+        final fixture = await _Fixture.open(checkMode, [
+          RecordedPeerMode.check,
+        ], saved: saved);
+        await fixture.device.check();
+        await fixture.state(
+          (s) =>
+              s.deviceCheck?.released == true && s.gate == DeviceGateState.free,
+        );
+        final check = fixture.runtime.snapshot.deviceCheck!;
+        expect(check.failure, isNull);
+        expect(check.info?.nodeName, 'PROTOCOL_ONLY_FIXTURE');
+        final native = fixture.backend.attempts.single;
+        expect(native.writeCount, 2);
+        expect(native.registeredRunsAtCreate, 0);
+        await fixture.history.apply();
+        expect(fixture.history.page?.items, isEmpty);
+        fixture.receipts['runs'] = <String, String>{};
+        fixture.receipts['checkReleased'] = check.released;
+        expect(native.query.isCompleted && native.appStart.isCompleted, isTrue);
+        expect(fixture.peer.attempts, isEmpty);
+        expect(check.sessionCleanup, DeviceCleanup.succeeded);
+        expect(check.observerCleanup, DeviceCleanup.succeeded);
+        expect(check.gateReleased, isTrue);
+        expect(check.info?.target, fixture.device.selectedTarget);
+        await fixture.finishFirstStart();
+      },
+    );
+
+    test(
+      saved ? pingMode : '$pingMode records directly in a fresh runtime',
+      () async {
+        final fixture = await _Fixture.open(pingMode, [
+          RecordedPeerMode.ping,
+        ], saved: saved);
+        final attempt = await fixture.start(DiagnosticOperation.ping);
+        final settled = await fixture.settled(attempt);
+        await fixture.readExact(settled, DiagnosticOperation.ping);
+        expect(fixture.runtime.snapshot.deviceCheck, isNull);
+        expect(fixture.peer.attempts.single.receivedPing, 1);
+        expect(fixture.backend.attempts.single.registeredRunsAtCreate, 1);
+
+        final runs = {settled.runId!: 'ping'};
+        await fixture.history.apply();
+        expect(fixture.history.page!.items.single.runId.value, settled.runId);
+        await fixture.export.start(fixture.history.selection!);
+        expect(fixture.export.job?.published, isTrue);
+        final exported = File(fixture.platform.target).readAsStringSync();
+        checkExport(jsonDecode(exported) as Map<String, dynamic>, runs);
+        fixture.checkPrivate(exported, extra: fixture.profileIds.values);
+
+        fixture.receipts['runs'] = runs;
+        fixture.receipts['startedWithoutCheck'] = true;
+        await fixture.finishFirstStart();
+        fixture.checkPersistedProjection();
+      },
+    );
+
+    test(saved ? 'saved-ble-denied' : 'ordinary worker rejects selected BLE before any recording or native connection', () async {
+      final fixture = await _Fixture.open(
+        saved ? 'saved-ble-denied' : 'default-denied',
+        [],
+        production: true,
+        saved: saved,
       );
-      final check = fixture.runtime.snapshot.deviceCheck!;
-      expect(check.failure, isNull);
-      expect(check.info?.nodeName, 'PROTOCOL_ONLY_FIXTURE');
-      final native = fixture.backend.attempts.single;
-      expect(native.writeCount, 2);
-      expect(native.registeredRunsAtCreate, 0);
+      final afterScan = fixture.backend.nativeCalls;
+      await fixture.device.check();
+      expect(
+        fixture.device.checkRequestFailure?.host,
+        CoordinationFault.commandPathUnverified,
+      );
+      expect(fixture.runtime.snapshot.deviceCheck, isNull);
+      for (final operation in [
+        DiagnosticOperation.ping,
+        DiagnosticOperation.respond,
+      ]) {
+        await fixture.configure(operation);
+        expect(fixture.diagnostics.canStart, isTrue);
+        await fixture.diagnostics.startDiagnostic();
+        expect(
+          fixture.diagnostics.actionFailure?.host,
+          CoordinationFault.commandPathUnverified,
+        );
+        expect(fixture.diagnostics.attempt, isNull);
+        await fixture.state((s) => s.gate == DeviceGateState.free);
+        fixture.checkPrivate(fixture.diagnostics.actionFailure.toString());
+      }
       await fixture.history.apply();
       expect(fixture.history.page?.items, isEmpty);
+      expect(fixture.backend.attempts, isEmpty);
+      expect(fixture.backend.nativeCalls, afterScan);
       fixture.receipts['runs'] = <String, String>{};
-      fixture.receipts['checkReleased'] = check.released;
-      await fixture.finish();
-    },
-  );
-
-  test('first-start-ping records directly in a fresh runtime', () async {
-    final fixture = await _Fixture.open('first-start-ping', [
-      RecordedPeerMode.ping,
-    ]);
-    final attempt = await fixture.start(DiagnosticOperation.ping);
-    final settled = await fixture.settled(attempt);
-    await fixture.readExact(settled, DiagnosticOperation.ping);
-    expect(fixture.runtime.snapshot.deviceCheck, isNull);
-    expect(fixture.peer.attempts.single.receivedPing, 1);
-    expect(fixture.backend.attempts.single.registeredRunsAtCreate, 1);
-
-    final runs = {settled.runId!: 'ping'};
-    await fixture.history.apply();
-    expect(fixture.history.page!.items.single.runId.value, settled.runId);
-    await fixture.export.start(fixture.history.selection!);
-    expect(fixture.export.job?.published, isTrue);
-    final exported = File(fixture.platform.target).readAsStringSync();
-    checkExport(jsonDecode(exported) as Map<String, dynamic>, runs);
-    fixture.checkPrivate(exported, extra: fixture.profileIds.values);
-
-    fixture.receipts['runs'] = runs;
-    fixture.receipts['startedWithoutCheck'] = true;
-    await fixture.finish();
-  });
+      fixture.receipts['checkRefused'] = true;
+      fixture.receipts['defaultRefused'] = true;
+      fixture.receipts['nativeConnectionAttempts'] = 0;
+      await fixture.finishFirstStart();
+    });
+  }
 
   test(
     'selected BLE runs both directions, reads exact History and exports',
@@ -357,41 +454,6 @@ void main() {
     },
   );
 
-  test('ordinary worker rejects selected BLE before any recording or native connection', () async {
-    final fixture = await _Fixture.open('default-denied', [], production: true);
-    final afterScan = fixture.backend.nativeCalls;
-    await fixture.device.check();
-    expect(
-      fixture.device.checkRequestFailure?.host,
-      CoordinationFault.commandPathUnverified,
-    );
-    expect(fixture.runtime.snapshot.deviceCheck, isNull);
-    for (final operation in [
-      DiagnosticOperation.ping,
-      DiagnosticOperation.respond,
-    ]) {
-      await fixture.configure(operation);
-      expect(fixture.diagnostics.canStart, isTrue);
-      await fixture.diagnostics.startDiagnostic();
-      expect(
-        fixture.diagnostics.actionFailure?.host,
-        CoordinationFault.commandPathUnverified,
-      );
-      expect(fixture.diagnostics.attempt, isNull);
-      await fixture.state((s) => s.gate == DeviceGateState.free);
-      fixture.checkPrivate(fixture.diagnostics.actionFailure.toString());
-    }
-    await fixture.history.apply();
-    expect(fixture.history.page?.items, isEmpty);
-    expect(fixture.backend.attempts, isEmpty);
-    expect(fixture.backend.nativeCalls, afterScan);
-    fixture.receipts['runs'] = <String, String>{};
-    fixture.receipts['checkRefused'] = true;
-    fixture.receipts['defaultRefused'] = true;
-    fixture.receipts['nativeConnectionAttempts'] = 0;
-    await fixture.finish();
-  });
-
   test('real BLE bridge keeps unmatched, stalled and truncated traffic from success', () async {
     final fixture = await _Fixture.open('protocol-negatives', [
       RecordedPeerMode.noPong,
@@ -569,6 +631,7 @@ final class _Fixture {
     String name,
     List<RecordedPeerMode> modes, {
     bool production = false,
+    bool saved = false,
     bool traceWrites = false,
     bool holdPingBeforeNative = false,
     bool failLogicalSave = false,
@@ -599,9 +662,26 @@ final class _Fixture {
       for (final entry in fixture.profileIds.entries)
         entry.key.name: entry.value,
     };
+    final prepared = saved ? await _prepareSaved(directory) : null;
     await fixture.runtime.start();
     expect(fixture.runtime.snapshot.phase, RuntimePhase.ready);
-    fixture.device.selectMode(DeviceConnectionMode.ble);
+    if (prepared == null) {
+      fixture.device.selectMode(DeviceConnectionMode.ble);
+    } else {
+      final connections = fixture.runtime.connections;
+      await connections.restore();
+      expect(connections.phase, ConnectionPhase.pending);
+      final row = connections.candidate!;
+      verifySavedBle(row);
+      require(row.id == prepared.id, 'Restored the original saved ID');
+      fixture.receipts['savedIdSha256'] = await savedBleDigest(row.id);
+      fixture.savedId = row.id;
+      expect(fixture.device.mode, DeviceConnectionMode.ble);
+      expect(fixture.device.selectedTarget, isNull);
+      expect(fixture.device.selectedSource, isNull);
+      expect(fixture.device.bleSnapshot!.candidates, isEmpty);
+      expect(fixture.runtime.resolveBleSelection(prepared.target), isNull);
+    }
     await fixture.configure(DiagnosticOperation.ping);
     await fixture.diagnostics.preview();
     expect(
@@ -612,14 +692,10 @@ final class _Fixture {
     expect(fixture.history.page?.items, isEmpty);
     expect(fixture.backend.nativeCalls, 0);
     expect(fixture.diagnostics.canStart, isFalse);
-    await fixture.device.scanBle();
-    await fixture.backend.scanning.future;
-    fixture.device.stopBleScan();
-    await fixture.state((s) => s.gate == DeviceGateState.free);
-    final candidate = fixture.device.bleSnapshot!.candidates.single;
-    fixture.selectionToken = fixture.device
-        .selectBle(candidate.id)!
-        .selectionId;
+    fixture.selectionToken = (await fixture.scanAndSelect()).selectionId;
+    if (prepared != null) {
+      expect(fixture.runtime.resolveBleSelection(prepared.target), isNull);
+    }
     expect(fixture.diagnostics.canStart, isTrue);
     fixture.receipts['scenario'] = name;
     if (failLogicalSave) {
@@ -627,6 +703,60 @@ final class _Fixture {
       addTearDown(() => _logicalSaveFault(directory, enabled: false));
     }
     return fixture;
+  }
+
+  LocalId? savedId;
+
+  // Prepare the pointer with the ordinary worker and a separate discovery
+  // owner. No Check or diagnostic runs in this session.
+  static Future<({LocalId id, BleTarget target})> _prepareSaved(
+    Directory directory,
+  ) async {
+    final prep = _Fixture(directory, [], true, null, null);
+    try {
+      await prep.runtime.start();
+      final connections = prep.runtime.connections;
+      final row = await connections.save(
+        BleConnectionContent(name: savedBleName, hint: savedBleHint),
+      );
+      await connections.read(row.id);
+      expect((await connections.lastUsed()).id, isNull);
+      expect(prep.backend.nativeCalls, 0);
+      final target = await prep.scanAndSelect();
+      return (id: row.id, target: target);
+    } finally {
+      await prep.finish(write: false);
+    }
+  }
+
+  Future<BleTarget> scanAndSelect() async {
+    await device.scanBle();
+    await backend.scanning.future;
+    device.stopBleScan();
+    await state((s) => s.gate == DeviceGateState.free);
+    final scan = device.bleSnapshot!;
+    expect(scan.phase, BleDiscoveryPhase.frozen);
+    final candidate = scan.candidates.single;
+    final row = runtime.connections.candidate;
+    if (row == null) return device.selectBle(candidate.id)!;
+    final calls = backend.nativeCalls;
+    await device.confirm(row, bleRow: candidate.id);
+    final target = device.selectedTarget as BleTarget;
+    final source = device.selectedSource!;
+    require(
+      source.id == row.id &&
+          source.generation == runtime.generation &&
+          (await runtime.connections.lastUsed()).id == row.id,
+      'Current confirmed saved source and pointer',
+    );
+    expect(
+      runtime.resolveBleSelection(target)?.scanGeneration,
+      scan.scanNumber,
+    );
+    expect(backend.nativeCalls, calls);
+    expect(backend.attempts, isEmpty);
+    expect(device.canCheck, isTrue);
+    return target;
   }
 
   Future<void> configure(DiagnosticOperation operation) async {
@@ -703,7 +833,12 @@ final class _Fixture {
   void checkPrivate(String json, {Iterable<String> extra = const []}) =>
       checkPrivateProjection(
         json,
-        secrets: [..._projectionSecrets, selectionToken, ...extra],
+        secrets: [
+          ..._projectionSecrets,
+          selectionToken,
+          if (savedId case final id?) id.value,
+          ...extra,
+        ],
         privateBytes: peer.privateBytes,
       );
 
@@ -725,7 +860,31 @@ final class _Fixture {
     }
   }
 
-  Future<void> finish() async {
+  Future<void> finishFirstStart() async {
+    if (savedId case final id?) {
+      require(
+        device.selectedSource?.id == id &&
+            (device.selectedTarget as BleTarget).selectionId ==
+                selectionToken &&
+            (await runtime.connections.lastUsed()).id == id &&
+            runtime.snapshot.gate == DeviceGateState.free &&
+            backend.attempts.every(
+              (a) =>
+                  a.connecting.isCompleted &&
+                  a.retired &&
+                  a.release == BleRelease.released,
+            ),
+        'Saved selection remains current after full release',
+      );
+      receipts['registeredRunsAtCreate'] = [
+        for (final attempt in backend.attempts) attempt.registeredRunsAtCreate,
+      ];
+      receipts['nativeConnectionAttempts'] = backend.attempts.length;
+    }
+    await finish();
+  }
+
+  Future<void> finish({bool write = true}) async {
     if (finished) return;
     finished = true;
     backend.holdDisconnect = false;
@@ -757,7 +916,7 @@ final class _Fixture {
         'ports': runtime.openPortCount,
         'pending': runtime.pendingCount,
       });
-      writeReceipt();
+      if (write) writeReceipt();
     } finally {
       await disposeFixture();
     }

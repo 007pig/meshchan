@@ -5,8 +5,26 @@ import 'dart:typed_data';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import 'ble_capacity/evidence.dart' show bytesSha256;
 import 'ble_recorded_peer.dart';
 import 'device_scenario.dart' show require;
+
+const savedBleName = 'SAVED_PROCESS_NAME 设备';
+const savedBleHint = '  SAVED_PROCESS_HINT 🛰️  ';
+
+// Compare the generated local ID across independent processes without
+// copying it or the user-written fields into the evidence directory logs.
+Future<String> savedBleDigest(LocalId id) => bytesSha256(utf8.encode(id.value));
+
+void verifySavedBle(SavedConnection row) {
+  final content = row.content;
+  require(
+    content is BleConnectionContent &&
+        content.name == savedBleName &&
+        content.hint == savedBleHint,
+    'The saved BLE fields survived normal Quit',
+  );
+}
 
 const lifecycleDraftTitle = 'BLE lifecycle fixture';
 const lifecycleDraftBody = 'Committed draft survives the owned process';
@@ -49,7 +67,7 @@ Future<void> main(List<String> args) async {
           for (final entry in ids.entries) entry.key.name: entry.value,
         }),
       );
-    case 'reopen':
+    case 'reopen' || 'reopen-saved':
       final receipt = _readReceipt(directory);
       require(
         receipt['exited'] == true && receipt['released'] == true,
@@ -67,6 +85,16 @@ Future<void> main(List<String> args) async {
       final presetIds = receipt['presetIds'] as Map<String, dynamic>?;
       final storage = await CoreStorage.open(dataDirectory: directory);
       try {
+        if (args.first == 'reopen-saved') {
+          final row = (await storage.connections.list()).items.single;
+          verifySavedBle(row);
+          require(
+            presetIds != null &&
+                await savedBleDigest(row.id) == receipt['savedIdSha256'] &&
+                (await storage.connections.lastUsed()).id == row.id,
+            'Original saved connection and last-used reference survived Quit',
+          );
+        }
         if (expected.isEmpty || presetIds != null) {
           final profiles = (await storage.profiles.list()).items;
           for (final operation in _recordedOperations) {
@@ -168,7 +196,12 @@ Future<void> main(List<String> args) async {
         await storage.close();
       }
       stdout.writeln(
-        jsonEncode({'passed': true, 'runs': expected, 'storageClosed': true}),
+        jsonEncode({
+          'passed': true,
+          'runs': expected,
+          'storageClosed': true,
+          if (args.first == 'reopen-saved') 'savedVerified': true,
+        }),
       );
     case 'reopen-lifecycle':
       await _reopenLifecycle(directory);

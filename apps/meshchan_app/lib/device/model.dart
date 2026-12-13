@@ -68,18 +68,21 @@ final class DeviceModel extends ChangeNotifier {
     null => _mode,
   };
   DeviceFailure? _refreshFailure;
-  int? _refreshDiscovery;
+  int? _refreshDiscovery, _failureRefresh;
   DeviceFailure? get refreshFailure =>
-      _refreshDiscovery == connections?.discoveryGeneration
+      _failureRefresh == _currentRefresh &&
+          _refreshDiscovery == connections?.discoveryGeneration
       ? _refreshFailure
       : null;
   RuntimeFault? _actionFailure;
-  int? _actionDiscovery;
+  int? _actionDiscovery, _actionRefresh;
   RuntimeFault? get actionFailure =>
-      _actionDiscovery == connections?.discoveryGeneration
+      _actionRefresh == _currentRefresh &&
+          _actionDiscovery == connections?.discoveryGeneration
       ? _actionFailure
       : null;
   set actionFailure(RuntimeFault? value) {
+    _actionRefresh = _currentRefresh;
     _actionDiscovery = connections?.discoveryGeneration;
     _actionFailure = value;
   }
@@ -299,7 +302,9 @@ final class DeviceModel extends ChangeNotifier {
     useManual(value);
   }
 
-  void useManual(DeviceConnectionMode value) {
+  void useManual(DeviceConnectionMode value) => _useManual(value);
+
+  void _useManual(DeviceConnectionMode value, {SerialPortDescription? port}) {
     if (!canAccess || !allowAction()) return;
     if (value == DeviceConnectionMode.ble &&
         !supportsBleDiscovery &&
@@ -315,6 +320,13 @@ final class DeviceModel extends ChangeNotifier {
     selected = null;
     actionFailure = null;
     _mode = value;
+    if (port != null) {
+      // Only the clicked row survives the switch to manual discovery.
+      ++listGeneration;
+      ports = [port];
+      _listedDiscovery = connections!.discoveryGeneration;
+      selected = port.path;
+    }
     _notify();
   }
 
@@ -329,7 +341,11 @@ final class DeviceModel extends ChangeNotifier {
         _ => false,
       };
 
-  Future<void> confirm(SavedConnection row, {BleCandidateId? bleRow}) async {
+  Future<void> confirm(
+    SavedConnection row, {
+    BleCandidateId? bleRow,
+    int? usbList,
+  }) async {
     final session = connections;
     if (session == null || !identical(session.candidate, row) || !canConfirm) {
       return;
@@ -339,7 +355,8 @@ final class DeviceModel extends ChangeNotifier {
         case TcpConnectionContent():
           if (selectedTarget == null) await session.confirmTcp();
         case UsbConnectionContent(:final portPath):
-          if (selectedTarget == null &&
+          if (usbList == listGeneration &&
+              selectedTarget == null &&
               listed &&
               !stale &&
               ports.any((p) => p.path == portPath)) {
@@ -359,8 +376,37 @@ final class DeviceModel extends ChangeNotifier {
     }
   }
 
-  void select(String path) {
-    if (connections?.candidate != null ||
+  bool validPortPath(String path) {
+    try {
+      UsbSerialTarget(portPath: path);
+      return true;
+    } on ArgumentError {
+      return false;
+    }
+  }
+
+  void useTemporaryPort(SavedConnection row, String path, int generation) {
+    final content = row.content;
+    if (!identical(connections?.candidate, row) ||
+        !canConfirm ||
+        !listed ||
+        stale ||
+        generation != listGeneration ||
+        content is! UsbConnectionContent ||
+        ports.any((p) => p.path == content.portPath) ||
+        !validPortPath(path)) {
+      return;
+    }
+    final port = ports.where((p) => p.path == path).firstOrNull;
+    if (port == null) return;
+
+    _useManual(DeviceConnectionMode.usb, port: port);
+  }
+
+  void select(String path, {int? generation}) {
+    if (generation != null && generation != listGeneration ||
+        mode != DeviceConnectionMode.usb ||
+        connections?.candidate != null ||
         stale ||
         !canAccess ||
         !allowAction() ||
@@ -425,7 +471,7 @@ final class DeviceModel extends ChangeNotifier {
       useManual(DeviceConnectionMode.usb);
     }
     final discovery = connections?.discoveryGeneration;
-    if (_listedDiscovery != discovery) selected = null;
+    selected = null;
     final generation = ++listGeneration;
     refreshing = true;
     _refreshFailure = null;
@@ -433,18 +479,21 @@ final class DeviceModel extends ChangeNotifier {
     // can authorize it again, including after a switch back to manual USB.
     _listedRefresh = null;
     actionFailure = null;
-    _notify();
+    var refresh = _currentRefresh;
     try {
       final pending = runtime.refreshDevicePorts(generation);
       // Admission advances the shared counter synchronously. A later direct
       // request must never confer its authority on this model's older list.
-      final refresh = _currentRefresh;
+      refresh = _currentRefresh;
+      _notify();
       final result = await pending;
       if (refresh != _currentRefresh ||
           discovery != connections?.discoveryGeneration ||
-          result.generation != listGeneration) {
+          generation != listGeneration ||
+          result.generation != generation) {
         return;
       }
+      _failureRefresh = refresh;
       _refreshDiscovery = discovery;
       _refreshFailure = result.failure;
       if (result.failure == null) {
@@ -452,14 +501,19 @@ final class DeviceModel extends ChangeNotifier {
         _listedRefresh = refresh;
         ports = result.ports;
         listed = true;
-        if (!available) selected = null;
       }
     } catch (e) {
-      if (discovery != connections?.discoveryGeneration) return;
+      if (generation != listGeneration ||
+          refresh != _currentRefresh ||
+          discovery != connections?.discoveryGeneration) {
+        return;
+      }
       actionFailure = RuntimeFault.from(e);
     } finally {
-      refreshing = false;
-      _notify();
+      if (generation == listGeneration) {
+        refreshing = false;
+        _notify();
+      }
     }
   }
 
@@ -468,6 +522,7 @@ final class DeviceModel extends ChangeNotifier {
     final checkOptions = options;
     if (checkOptions == null) return;
     final target = selectedTarget;
+    final source = selectedSource;
     if (target == null) {
       if (mode == DeviceConnectionMode.usb && usbReady) {
         actionFailure = const RuntimeFault(
@@ -490,7 +545,7 @@ final class DeviceModel extends ChangeNotifier {
       final next = handle = runtime.startDeviceCheck(
         target,
         checkOptions,
-        source: selectedSource,
+        source: source,
       );
       _observeRuntimeState(snapshot);
       await next.accepted;

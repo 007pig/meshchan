@@ -72,6 +72,7 @@ class TcpProcessTest(unittest.TestCase):
                 inspected = {**exercise, 'safeExport': {'runs': exported}}
                 with (
                     patch.object(sys, 'argv', args),
+                    patch.object(tcp_process, 'saved_scenario', return_value={}),
                     patch.object(tcp_process, 'run', side_effect=[exercise, inspected]),
                     contextlib.redirect_stderr(io.StringIO()),
                     contextlib.redirect_stdout(io.StringIO()) as stdout,
@@ -82,3 +83,55 @@ class TcpProcessTest(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(RuntimeError, 'Safe export differs from reopened History'):
                             tcp_process.main()
+
+    def test_saved_requires_both_releases_exact_counts_and_one_matching_ping(self):
+        exercise = {
+            'passed': True,
+            'resourcesReleased': True,
+            'workerExited': True,
+            'pendingRequests': 0,
+            'receivePorts': 0,
+            'checkAttemptIds': [1],
+            'diagnosticAttemptIds': [1],
+            'runIds': ['ping'],
+            'diagnosticReasons': ['completed'],
+            'stages': [[0, 0, 0, 0], [1, 1, 0, 0], [2, 2, 1, 1]],
+            'clientEof': 2,
+            'accepted': 2,
+        }
+        inspected = {
+            'passed': True,
+            'pendingRestore': True,
+            'runIds': ['ping'],
+            'diagnosticReasons': ['completed'],
+            'safeExport': {'runs': [{
+                'runId': 'ping', 'operation': 'ping', 'result': {'reason': 'completed'},
+                'recordState': 'settled', 'cleanup': {'aggregate': 'succeeded'},
+            }]},
+        }
+        for label, change, reopened in [
+            ('valid', {}, {}),
+            ('missing', {'checkAttemptIds': []}, {}),
+            ('excess', {'accepted': 3}, {}),
+            ('close', {'clientEof': 1}, {}),
+            ('pending', {'pendingRequests': 1}, {}),
+            ('early', {'stages': [[0, 0, 0, 0], [1, 1, 1, 1], [2, 2, 1, 1]]}, {}),
+            ('target', {}, {'pendingRestore': False}),
+            ('result', {}, {'diagnosticReasons': ['responseTimeout']}),
+            ('id', {}, {'runIds': ['other']}),
+            ('export', {}, {'safeExport': {'runs': []}}),
+            ('incomplete', {}, {'safeExport': {'runs': [
+                {'runId': 'ping', 'result': {'reason': 'completed'}},
+            ]}}),
+        ]:
+            with self.subTest(case=label), patch.object(
+                tcp_process, 'run', side_effect=[exercise | change, inspected | reopened]
+            ) as run:
+                if label == 'valid':
+                    result = tcp_process.saved_scenario('dart', DRIVER, self.root)
+                    self.assertTrue(result['independentReopen'])
+                    self.assertEqual([call.args[2] for call in run.call_args_list],
+                                     ['saved', 'inspect-saved'])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        tcp_process.saved_scenario('dart', DRIVER, self.root)

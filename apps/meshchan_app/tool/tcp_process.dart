@@ -5,21 +5,29 @@ import 'dart:io';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart' show TcpTarget;
 
 import 'tcp_fixture.dart';
 
+part 'saved_tcp_process.dart';
+
 Future<void> main(List<String> args) async {
   if (args.length != 2 ||
-      !{'exercise', 'inspect'}.contains(args[0]) ||
+      !{'exercise', 'inspect', 'saved', 'inspect-saved'}.contains(args[0]) ||
       !args[1].startsWith('/')) {
-    stderr.writeln('Usage: tcp_process <exercise|inspect> <absolute-data-dir>');
+    stderr.writeln(
+      'Usage: tcp_process <exercise|inspect|saved|inspect-saved> <absolute-data-dir>',
+    );
     exitCode = 64;
     return;
   }
   final directory = Directory(args[1]);
-  final result = args[0] == 'exercise'
-      ? await _exercise(directory)
-      : await _inspect(directory);
+  final result = await switch (args[0]) {
+    'exercise' => _exercise(directory),
+    'saved' => _exerciseSaved(directory),
+    'inspect-saved' => _inspectSaved(directory),
+    _ => _inspect(directory),
+  };
   stdout.writeln(jsonEncode({'passed': true, ...result}));
   await stdout.flush().timeout(tcpWatchdog);
 }
@@ -136,10 +144,15 @@ Future<DeviceCheckSnapshot> _check(
   RuntimeController runtime,
   OwnedTcpLoopback listener, {
   bool rejectQuery = false,
+  SavedSource? saved,
 }) async {
+  final target = saved == null
+      ? listener.target
+      : _selected(runtime, saved, listener.target);
   final attempt = runtime.startDeviceCheck(
-    listener.target,
+    target,
     const DeviceCheckOptions(),
+    source: runtime.connections.source,
   );
   await attempt.accepted.timeout(tcpWatchdog);
   final peer = await _accept(listener);
@@ -202,9 +215,13 @@ Future<OperationSnapshot> _ping(
   RuntimeController runtime,
   OwnedTcpLoopback listener, {
   bool timeout = false,
+  SavedSource? saved,
 }) async {
+  final target = saved == null
+      ? listener.target
+      : _selected(runtime, saved, listener.target);
   final attempt = runtime.startRecordedDiagnostic(
-    listener.target,
+    target,
     PingParameterRequest(
       content: tcpFixtureContent,
       overrides: PingOverrides(
@@ -216,6 +233,7 @@ Future<OperationSnapshot> _ping(
         responseTimeoutSeconds: timeout ? 1 : 4,
       ),
     ),
+    source: runtime.connections.source,
   );
   await attempt.accepted.timeout(tcpWatchdog);
   final peer = await _accept(listener);
@@ -344,7 +362,10 @@ Future<RuntimeSnapshot> _observe(
   }
 }
 
-Future<Map<String, Object>> _inspect(Directory directory) async {
+Future<Map<String, Object>> _inspect(
+  Directory directory, {
+  LocalId? savedId,
+}) async {
   final storage = await CoreStorage.open(dataDirectory: directory)
       .timeout(tcpWatchdog);
   try {
@@ -369,6 +390,14 @@ Future<Map<String, Object>> _inspect(Directory directory) async {
       ),
       'Independent open reads settled logical results and actual cleanup',
     );
+    if (savedId != null) {
+      _verifyPing(publicHistory.single);
+      requireTcpFact(
+        !safeExport.json.contains(savedId.value) &&
+            !safeExport.json.contains(_name),
+        'Safe export excludes the saved connection ID and name',
+      );
+    }
     return {
       'runIds': publicHistory.map((run) => run.runId.value).toList(),
       'diagnosticReasons': publicHistory

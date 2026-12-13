@@ -550,6 +550,14 @@ failure, and normal release. It verifies recorded History and safe export
 from an independent process after shutdown. The process check and the
 injected USB and fault harnesses cover different boundaries.
 
+The same command runs [TCP-09](validation/phase-2d6-usb-tcp-selection.md)
+in a second empty directory. Check the nested `saved` receipt for two
+connections, two client EOFs, one settled Ping and a pending restore.
+The `saved` and `inspect-saved` processes run sequentially. Run
+`test/usb_selection_test.dart` and `test/tcp_selection_test.dart` from
+the App directory with `flutter test --no-pub --concurrency=1` for the
+corresponding UI actions and controlled failure cases.
+
 Verify a complete signed Release App in the configured VM. Use normal Device
 and Diagnostics controls and a guest loopback service, inspect the actual
 bundle signature and effective entitlements, and keep separate proof of

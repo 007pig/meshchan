@@ -77,16 +77,54 @@ def main():
         if any(exercise.get(key) != value for key, value in expected.items()):
             raise RuntimeError(f'Missing actual release or EOF evidence in {evidence}')
         inspected = run(dart, entry, 'inspect', data_dir, evidence)
-        exercise_results = sorted(zip(exercise['runIds'], exercise['diagnosticReasons'], strict=True))
-        reopened_results = sorted(zip(inspected['runIds'], inspected['diagnosticReasons'], strict=True))
-        if exercise_results != reopened_results:
-            raise RuntimeError(f'Independent database results differ in {evidence}')
-        exported_results = sorted(
-            (run['runId'], run['result']['reason']) for run in inspected['safeExport']['runs']
-        )
-        if exported_results != reopened_results:
-            raise RuntimeError(f'Safe export differs from reopened History in {evidence}')
-    print(json.dumps({**exercise, 'independentReopen': True, 'runs': len(inspected['runIds'])}))
+        verify_history(exercise, inspected, evidence)
+    saved = saved_scenario(dart, entry, evidence)
+    print(json.dumps({**exercise, 'independentReopen': True,
+                      'runs': len(inspected['runIds']), 'saved': saved}))
+
+
+def verify_history(exercise, inspected, evidence):
+    exercise_results = sorted(zip(exercise['runIds'], exercise['diagnosticReasons'], strict=True))
+    reopened_results = sorted(zip(inspected['runIds'], inspected['diagnosticReasons'], strict=True))
+    if exercise_results != reopened_results:
+        raise RuntimeError(f'Independent database results differ in {evidence}')
+    exported_results = sorted(
+        (run['runId'], run['result']['reason']) for run in inspected['safeExport']['runs']
+    )
+    if exported_results != reopened_results:
+        raise RuntimeError(f'Safe export differs from reopened History in {evidence}')
+
+
+def saved_scenario(dart, entry, evidence):
+    with tempfile.TemporaryDirectory(prefix='saved-', dir=evidence) as fixture:
+        data_dir = Path(fixture)
+        exercise = run(dart, entry, 'saved', data_dir, evidence)
+        expected = {
+            'resourcesReleased': True,
+            'workerExited': True,
+            'pendingRequests': 0,
+            'receivePorts': 0,
+            'accepted': 2,
+            'clientEof': 2,
+            'diagnosticReasons': ['completed'],
+            # Accepts, client EOFs, committed registrations and History rows.
+            'stages': [[0, 0, 0, 0], [1, 1, 0, 0], [2, 2, 1, 1]],
+        }
+        if any(exercise.get(key) != value for key, value in expected.items()):
+            raise RuntimeError(f'Missing saved TCP execution or release evidence in {evidence}')
+        for field in ('checkAttemptIds', 'diagnosticAttemptIds', 'runIds'):
+            ids = exercise.get(field)
+            if not isinstance(ids, list) or len(ids) != 1 or not ids[0]:
+                raise RuntimeError(f'Missing saved TCP {field} in {evidence}')
+        inspected = run(dart, entry, 'inspect-saved', data_dir, evidence)
+        if inspected.get('pendingRestore') is not True:
+            raise RuntimeError(f'Missing pending restore after Quit in {evidence}')
+        verify_history(exercise, inspected, evidence)
+        exported, = inspected['safeExport']['runs']
+        if (exported.get('operation') != 'ping' or exported.get('recordState') != 'settled'
+                or exported.get('cleanup', {}).get('aggregate') != 'succeeded'):
+            raise RuntimeError(f'Missing settled Ping in safe export in {evidence}')
+        return {**exercise, 'independentReopen': True, 'pendingRestore': True, 'runs': 1}
 
 
 if __name__ == '__main__':

@@ -461,8 +461,15 @@ Saving leaves a manual selection manual.
 Choose **Open** on a saved row to replace the current choice with a pending
 configuration. Confirm it for this session using the appropriate action.
 
-- For TCP, choose **Use this configuration**.
-- For USB, choose **Refresh** and click the exact matching path.
+- For TCP, choose **Use this configuration**. This records your choice
+  locally. Reachability stays unknown until you run a device operation.
+  Returning to manual TCP shows only what you typed in this session.
+- For USB, choose **Refresh** and click the exact matching path. Choose
+  again after every refresh, even if the same port is the only result.
+  If the saved path is missing, **Use temporarily** selects just that
+  alternate port as manual input. The saved path and launch reference
+  stay unchanged. To replace the path, use **Edit** and **Save**, open
+  the updated item if needed, refresh and click the new path.
 - For BLE, choose **Scan** and click a device once scanning stops.
 
 Only **Check device** or **Start and record** requests a connection. Quit
@@ -476,7 +483,8 @@ target through cleanup.
 ## Explicit finite device checks (1D.6)
 
 With no saved choice to restore, Device defaults to **USB**. Click **Refresh** to list local USB port metadata,
-then select an exact path from the fresh list. The worker runs public
+then select an exact path from the fresh list. Each new refresh clears the
+manual selection too. The worker runs public
 `SerialPorts.listPorts()` under a short device lease. Empty results, per-item
 warnings, failed refresh, and stale metadata have separate presentations.
 

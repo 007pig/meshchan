@@ -17,6 +17,9 @@ enum ConnectionAction {
   holdRestore,
   holdList,
   failList,
+  holdPorts,
+  replayPorts,
+  usbCounts,
   emptyPorts,
   failPorts,
   holdReply,
@@ -38,7 +41,10 @@ void Function(WorkerBootstrap) connectionWorker(
 ) => (bootstrap) {
   final port = ReceivePort();
   final transports = <DeviceFixtureTransport>[];
-  int enumerations = 0;
+  int enumerations = 0, confirmations = 0, commits = 0, records = 0;
+  List<String> paths = const [fixturePath];
+  bool holdPorts = false;
+  RequestReply? savedPorts;
   ConnectionAction? portResult;
   bool holdRestore = false, holdList = false;
   bool failList = false, holdNext = false, holdStart = false;
@@ -67,6 +73,7 @@ void Function(WorkerBootstrap) connectionWorker(
         pauseSnapshot = event;
       } else if (event is RequestReply && event.id == heldId) {
         reply = event;
+        if (event.value is DevicePortsValue) savedPorts = event;
         observer.send('held');
       } else {
         bootstrap.events.send(event);
@@ -75,6 +82,8 @@ void Function(WorkerBootstrap) connectionWorker(
     openStorage: (dir) async => BarrierStorage(
       await CoreStorage.open(dataDirectory: dir),
       beforeCommit: () => wait(commit),
+      afterConfirm: () => commits++,
+      onRecord: () => records++,
       afterGate: () => wait(gate),
       beforeMutation: () => wait(change),
       beforeCreate: () => wait(change),
@@ -85,7 +94,7 @@ void Function(WorkerBootstrap) connectionWorker(
       if (portResult == ConnectionAction.failPorts) {
         throw const SerialPortFailure('fixture');
       }
-      return const [SerialPortDescription(path: fixturePath)];
+      return [for (final path in paths) SerialPortDescription(path: path)];
     },
     createCheckTransport: (target) {
       final transport = DeviceFixtureTransport(openBarrier: open);
@@ -114,6 +123,20 @@ void Function(WorkerBootstrap) connectionWorker(
         holdList = true;
       case ConnectionAction.failList:
         failList = true;
+      case List<String>():
+        paths = message;
+        portResult = null;
+      case ConnectionAction.holdPorts:
+        holdPorts = true;
+      case ConnectionAction.replayPorts:
+        bootstrap.events.send(savedPorts!);
+      case ConnectionAction.usbCounts:
+        observer.send((
+          enumerations: enumerations,
+          confirmations: confirmations,
+          commits: commits,
+          records: records,
+        ));
       case ConnectionAction.emptyPorts || ConnectionAction.failPorts:
         portResult = message as ConnectionAction;
       case ConnectionAction.holdStart:
@@ -193,6 +216,16 @@ void Function(WorkerBootstrap) connectionWorker(
                 holdList && message.request is ListConnections)) {
           holdNext = true;
           holdRestore = holdList = false;
+        }
+        if (message is RequestEnvelope &&
+            message.request is ConfirmConnection) {
+          confirmations++;
+        }
+        if (holdPorts &&
+            message is RequestEnvelope &&
+            message.request is RefreshDevicePorts) {
+          holdPorts = false;
+          holdNext = true;
         }
         if (holdNext &&
             message is RequestEnvelope &&

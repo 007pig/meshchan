@@ -136,6 +136,8 @@ Future<void> _render(
   );
   for (final line in [
     'RSSI: -45',
+    'runNonce: b64ce1a53a9ca4f108665fc69f3df2c0',
+    'Run nonce = B64CE1A53A9CA4F108665FC69F3DF2C0',
     'dispatchToken: 314',
     'Row 1 · RSSI -45',
     'Sender test ID: 123',
@@ -218,6 +220,9 @@ void main() {
     expect(containsPrivate('Detail: VPHCTW=='), isFalse);
     expect(containsPrivate('Content: [0, 60, 62, 255]'), isTrue);
     expect(containsPrivate('Route: [190,145,220,79]'), isTrue);
+    expect(containsPrivate('Frame: [170, 190, 145, 220, 79, ...]'), isTrue);
+    expect(containsPrivate('Frame: [170, 190, 145, 220, 79'), isTrue);
+    expect(containsPrivate('Frame: [170, 190, 145, 220, ...]'), isFalse);
     expect(containsPrivate('Frame: [170, 190,\n145, 220, 79, 85]'), isTrue);
     expect(containsPrivate('[10, 60, 62, 255]'), isFalse);
     expect(containsPrivate('[0, 60] [62, 255]'), isFalse);

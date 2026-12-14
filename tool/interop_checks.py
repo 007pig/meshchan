@@ -18,6 +18,10 @@ BLE_ROUTE_HEX = 'be91dc4f'
 PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, '0011133C3E80FF')
 PRIVATE_SEQUENCES = tuple(bytes.fromhex(marker) for marker in PRIVATE_HEX)
 PRIVATE_BYTES = tuple(map(tuple, PRIVATE_SEQUENCES))
+# A truncated frame may contain the entire private sequence but no closing bracket.
+PRIVATE_DECIMAL = re.compile(
+    r'(?:\[|,)\s*(?:' + '|'.join(r'\s*,\s*'.join(map(str, raw)) for raw in PRIVATE_BYTES)
+    + r')(?=\s*(?:,|\]|\.{3}|…|[\r\n]|$))')
 # Unpadded substrings also match padded output. Base64 is case-sensitive.
 PRIVATE_BASE64 = {encode(raw).decode('ascii').rstrip('=') for raw in PRIVATE_SEQUENCES
                   for encode in (base64.b64encode, base64.urlsafe_b64encode)}
@@ -47,6 +51,7 @@ NUMERIC_LABEL = '|'.join(label.replace(' ', r'[\s_-]*') for label in PRIVATE_NUM
 NUMERIC_ASSIGNMENT = re.compile(
     # selectedBleLabel appends this suffix. Keep ordinary "Scan 42 devices" valid.
     r'·\s*scan\s+\d+\b|'
+    r'''\brun[\s_-]*nonce\b["']?(?:\s*[:=]\s*|\s+)["']?[0-9a-f]{32}\b|'''
     rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?'''
     r'[+-]?(?:0x[\da-f]+|\d+)\b', re.I)
 
@@ -209,6 +214,7 @@ def scan(value, markers, path='diagnostics'):
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, str):
         scan_markers(value, markers, path)
+        require(not PRIVATE_DECIMAL.search(value), 'Raw content at ' + path)
         require(not NUMERIC_ASSIGNMENT.search(value), 'Private field at ' + path)
         for _, fragment in diagnostic_fragments(value):
             scan(fragment, markers, path + '.json')
@@ -251,6 +257,9 @@ def scan_log(text, markers, path='diagnostics'):
         previous = offset
         scan(fragment, markers, f'{path} line {number}')
     # Give structured diagnostics precedence so errors retain the opening line.
+    if match := PRIVATE_DECIMAL.search(text):
+        number = text.count('\n', 0, match.start()) + 1
+        raise ValueError(f'Raw content at {path} line {number}')
     if match := NUMERIC_ASSIGNMENT.search(text):
         number = text.count('\n', 0, match.start()) + 1
         raise ValueError(f'Private field at {path} line {number}')

@@ -165,6 +165,28 @@ class InteropTest(unittest.TestCase):
                      'Dispatch token: unavailable', 'Run ID: 42', 'Saved profile ID: 314'):
             check.scan_log(safe, [])
 
+    def test_hex_nonce_requires_a_nonce_label(self):
+        nonce = 'b64ce1a53a9ca4f108665fc69f3df2c0'
+        for value in (f'worker: runNonce: {nonce}', f'Run nonce = {nonce.upper()}',
+                      json.dumps(dict(detail=f'run_nonce: {nonce}'))):
+            with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
+                check.scan_log('loading\n' + value, check.PRIVATE_HEX)
+            self.assertNotIn(nonce, str(caught.exception).lower())
+        for safe in (f'Run ID: {nonce}', 'Run nonce length: 16', 'runNonce: unavailable'):
+            check.scan_log(safe, check.PRIVATE_HEX)
+
+    def test_truncated_frames_require_a_complete_private_sequence(self):
+        for raw in check.PRIVATE_BYTES:
+            frame = 'worker: frame [170, ' + ', '.join(map(str, raw))
+            for suffix in (', ...]', '…', '', '\nnext event'):
+                with self.assertRaisesRegex(ValueError, 'Raw content at diagnostics line 2') as caught:
+                    check.scan_log('loading\n' + frame + suffix, [])
+                self.assertNotIn(frame, str(caught.exception))
+                with self.assertRaisesRegex(ValueError, 'Raw content'):
+                    check.scan({'detail': frame + suffix}, [])
+            check.scan_log(frame.rsplit(',', 1)[0] + ', ...]', [])
+            check.scan_log(frame + '0, ...]', [])
+
     def test_nonce_lists_and_ble_dispatch_addresses_are_private(self):
         nonce = list(range(16))
         for value in (f'runNonce: {nonce}', f'Run nonce = {nonce}', 'run_nonce: ' + json.dumps(nonce, indent=2),

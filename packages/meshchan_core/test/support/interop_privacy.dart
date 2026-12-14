@@ -4,7 +4,8 @@ bool Function(String) privateByteMatcher(Iterable<List<int>> sequences) {
   final alternatives = sequences
       .map((bytes) => bytes.join(r'\s*,\s*'))
       .join('|');
-  final decimal = r'(?:\[|,)\s*(?:' + alternatives + r')\s*(?=,|\])';
+  final decimal =
+      r'(?:\[|,)\s*(?:' + alternatives + r')(?=\s*(?:,|\]|\.{3}|…|[\r\n]|$))';
   // Match padded and unpadded forms without folding Base64 letter case.
   final encoded = {
     for (final bytes in sequences) ...[

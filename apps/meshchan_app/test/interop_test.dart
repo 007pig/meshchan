@@ -142,11 +142,20 @@ Future<void> _render(
     'runNonce: ${List<int>.generate(16, (index) => index)}',
     'fenceDispatchAddress: 83217391',
     'Fence dispatch address: 0x4F5CAAF',
+    '{"scanNumber":42}',
+    'discoveryGeneration=17',
+    'Scan number: 42',
+    'Discovery generation 17',
+    'Device · Scan 42',
   ]) {
     expect(containsPrivate('$text\n$line'), isTrue);
   }
   expect(
     containsPrivate('$text\nRSSI: unknown\nDispatch token count: 3'),
+    isFalse,
+  );
+  expect(
+    containsPrivate('$text\nScan 42 devices\nDiscovery generation count: 17'),
     isFalse,
   );
   expect(

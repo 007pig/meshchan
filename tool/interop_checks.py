@@ -27,6 +27,7 @@ BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/_-]{6,}')
 PRIVATE_NUMERIC_LABELS = (
     'rssi', 'token', 'dispatch token', 'fence dispatch address', 'selection token', 'selection id',
     'peripheral', 'peripheral id', 'generation', 'scan generation', 'row index',
+    'scan number', 'discovery generation',
     'row position', 'run nonce', 'pointer',
     'local test id', 'peer test id', 'sender test id', 'target test id',
 )
@@ -44,6 +45,8 @@ DART_KEY = re.compile(r'\s*(\w+)\s*:')
 # Keep the expression portable to Dart's RegExp for rendered History.
 NUMERIC_LABEL = '|'.join(label.replace(' ', r'[\s_-]*') for label in PRIVATE_NUMERIC_LABELS)
 NUMERIC_ASSIGNMENT = re.compile(
+    # selectedBleLabel appends this suffix. Keep ordinary "Scan 42 devices" valid.
+    r'·\s*scan\s+\d+\b|'
     rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?'''
     r'[+-]?(?:0x[\da-f]+|\d+)\b', re.I)
 

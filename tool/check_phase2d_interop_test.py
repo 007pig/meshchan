@@ -128,6 +128,21 @@ class InteropTest(unittest.TestCase):
                      'No peripheral selected, dispatchToken unavailable'):
             check.scan_log(safe, [])
 
+    def test_ble_scan_identifiers_are_private_in_maps_logs_and_display_labels(self):
+        for field in ('scanNumber', 'scan_number', 'discoveryGeneration', 'discovery_generation'):
+            for value in (json.dumps({field: 42}), f'{{{field}: 42}}', f'{field}=42'):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
+                        check.scan_log('loading\n[flutter] ' + value, [])
+                    self.assertNotIn(field, str(caught.exception))
+                    self.assertNotIn('42', str(caught.exception))
+            check.scan_log(json.dumps({field + 'Count': 42}), [])
+        for label in ('Scan number: 42', 'Discovery generation 17', 'Device · Scan 42'):
+            with self.assertRaisesRegex(ValueError, 'Private field'):
+                check.scan_log(label, [])
+        for safe in ('Scan 42 devices', 'Scan number: unavailable', 'Discovery generation count: 17'):
+            check.scan_log(safe, [])
+
     def test_protocol_test_ids_are_private_in_maps_and_plain_text(self):
         for field in ('senderTestId', 'targetTestId', 'sender_test_id', 'TARGET_TEST_ID'):
             for value in (json.dumps({field: 314}), f'{{{field}: 314}}',

@@ -48,7 +48,7 @@ class SampleTest(unittest.TestCase):
     def test_nested_leaks(self):
         profiles = self.data['rows']['stored_profiles']
         for value in [{'profileId': None}, 'legacy send', '/synthetic/dev2',
-                      'synthetic-1b8', 'A7', '0011133c3e80ff']:
+                      'synthetic-1b8', 'A7', '0011133c3e80ff', '001180ff']:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 samples.safe({'items': [value]}, profiles)
 

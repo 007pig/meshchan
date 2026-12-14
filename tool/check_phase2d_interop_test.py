@@ -175,6 +175,20 @@ class InteropTest(unittest.TestCase):
                      'Dispatch token: unavailable', 'Run ID: 42', 'Saved profile ID: 314'):
             check.scan_log(safe, [])
 
+    def test_historical_listen_payload_is_private(self):
+        for value in ('001180ff', '[0,17,128,255]', 'ABGA/w==', 'ABGA_w'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                check.scan_log('worker: ' + value, check.PRIVATE_HEX)
+
+    def test_hex_test_ids_require_a_test_id_label(self):
+        for value in ('Local test ID: 9b5938af', 'Peer test ID: d78f3b2e',
+                      'senderTestId=9B5938AF', 'target_test_id D78F3B2E'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Private field'):
+                check.scan_log('worker: ' + value, [])
+        for safe in ('Run ID: 9b5938af', 'Peer test ID count: d78f3b2e',
+                     'Local test ID: unavailable', 'targetTestId: d78f3b2e1'):
+            check.scan_log(safe, [])
+
     def test_hex_nonce_requires_a_nonce_label(self):
         nonce = 'b64ce1a53a9ca4f108665fc69f3df2c0'
         for value in (f'worker: runNonce: {nonce}', f'Run nonce = {nonce.upper()}',

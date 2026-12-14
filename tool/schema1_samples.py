@@ -22,6 +22,7 @@ PRODUCERS = {'dev2': (BASELINE, '0.1.0-dev.2'), 'pr79': (PR79, '0.1.0-rc.1')}
 HARNESS = ['apps/meshctl/tool/datagram_acceptance.dart',
            'apps/meshctl/test/support/datagram_acceptance_scenarios.dart']
 BODY = 'legacy 中文😀\r\nbody'
+HISTORICAL_PAYLOADS = ('0011133C3E80FF', '001180FF')  # Send and bounded Listen.
 
 
 def require(condition, message):
@@ -150,7 +151,7 @@ def safe(value, profiles):
                 walk(child)
 
     walk(value)
-    markers = ['synthetic-1b8', '0011133C3E80FF', 'PRIVATE_CHAT', BODY]
+    markers = ['synthetic-1b8', *HISTORICAL_PAYLOADS, 'PRIVATE_CHAT', BODY]
     markers.extend(v for p in profiles for v in p[:3] if v)
     encoded = json.dumps(value, ensure_ascii=False).lower()
     require(not any(json.dumps(m, ensure_ascii=False)[1:-1].lower() in encoded

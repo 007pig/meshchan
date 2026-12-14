@@ -141,6 +141,13 @@ Future<void> _render(
     'dispatchToken: 314',
     'Row 1 · RSSI -45',
     'Sender test ID: 123',
+    'Local test ID: 9b5938af',
+    'Peer test ID: d78f3b2e',
+    'senderTestId=9B5938AF',
+    'target_test_id D78F3B2E',
+    '001180ff',
+    '[0,17,128,255]',
+    'ABGA/w==',
     'runNonce: ${List<int>.generate(16, (index) => index)}',
     'fenceDispatchAddress: 83217391',
     'Fence dispatch address: 0x4F5CAAF',
@@ -157,6 +164,10 @@ Future<void> _render(
   ]) {
     expect(containsPrivate('$text\n$line'), isTrue);
   }
+  expect(
+    containsPrivate('$text\nRun ID: 9b5938af\nPeer test ID count: d78f3b2e'),
+    isFalse,
+  );
   expect(
     containsPrivate('$text\n(device unavailable)\n-27 ms\nTX power: 20 dBm'),
     isFalse,

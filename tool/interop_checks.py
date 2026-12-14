@@ -7,15 +7,15 @@ import re
 import sqlite3
 
 from check_schema_compatibility import database_files, rows
-from schema1_samples import PRODUCERS, canonical, require, snapshot, validate
+from schema1_samples import HISTORICAL_PAYLOADS, PRODUCERS, canonical, require, snapshot, validate
 
 DB = 'meshchan.sqlite'
 NAME = 'Interop endpoint A'
 HOST = '127.0.0.1'
 DRAFT = ['draft', 'list', '--json']
-# TCP content, BLE Ping content and route, and the historical payload.
+# TCP content, BLE Ping content and route, and historical payloads.
 BLE_ROUTE_HEX = 'be91dc4f'
-PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, '0011133C3E80FF')
+PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, *HISTORICAL_PAYLOADS)
 PRIVATE_SEQUENCES = tuple(bytes.fromhex(marker) for marker in PRIVATE_HEX)
 PRIVATE_BYTES = tuple(map(tuple, PRIVATE_SEQUENCES))
 # A truncated frame may contain the entire private sequence but no closing bracket.
@@ -55,6 +55,7 @@ NUMERIC_ASSIGNMENT = re.compile(
     # BLE discovery rows may omit the name or signal. The separator also
     # distinguishes an unsigned RSSI from ordinary TX power metadata.
     r'\(device\s+\d+\)|(?:[+-]|·\s*)\d+\s*dBm\b|'
+    r'''\b(?:local|peer|sender|target)[\s_-]*test[\s_-]*id\b["']?(?:\s*[:=]\s*|\s+)["']?[0-9a-f]{8}\b|'''
     r'''\brun[\s_-]*nonce\b["']?(?:\s*[:=]\s*|\s+)["']?[0-9a-f]{32}\b|'''
     rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?'''
     r'[+-]?(?:0x[\da-f]+|\d+)\b', re.I)

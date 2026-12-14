@@ -22,22 +22,22 @@ PRIVATE_BYTES = tuple(map(tuple, PRIVATE_SEQUENCES))
 PRIVATE_BASE64 = {encode(raw).decode('ascii').rstrip('=') for raw in PRIVATE_SEQUENCES
                   for encode in (base64.b64encode, base64.urlsafe_b64encode)}
 BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/_-]{6,}')
-PRIVATE_FIELDS = {
-    'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
-    'port', 'savedport', 'tcpport', 'host', 'portpath', 'rssi', 'token', 'generation', 'rowindex',
-    'peripheral', 'peripheralid', 'dispatchtoken', 'evidence', 'payload', 'content', 'advertisedname',
-    'selectionid', 'scangeneration', 'pathkey', 'peeridentity', 'rawframe',
-    'selectiontoken', 'rowposition', 'commandpathevidence', 'localtestid', 'peertestid',
-    'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
-}
-DART_KEY = re.compile(r'\s*(\w+)\s*:')
 # Plain-text output also contains ordinary labels. Restrict this check to
 # numeric runtime details and leave saved ports to their fixture-specific rule.
 PRIVATE_NUMERIC_FIELDS = {
     'rssi', 'token', 'dispatchtoken', 'selectiontoken', 'selectionid',
     'peripheral', 'peripheralid', 'generation', 'scangeneration', 'rowindex',
-    'rowposition', 'localtestid', 'peertestid', 'runnonce', 'pointer',
+    'rowposition', 'runnonce', 'pointer',
+    'localtestid', 'peertestid', 'sendertestid', 'targettestid',
 }
+PRIVATE_FIELDS = PRIVATE_NUMERIC_FIELDS | {
+    'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
+    'port', 'savedport', 'tcpport', 'host', 'portpath',
+    'evidence', 'payload', 'content', 'advertisedname',
+    'pathkey', 'peeridentity', 'rawframe', 'commandpathevidence',
+    'transport', 'transporttype', 'savedconnectionid',
+}
+DART_KEY = re.compile(r'\s*(\w+)\s*:')
 NUMERIC_ASSIGNMENT = re.compile(r'''\b(\w+)\s*[:=]\s*["']?[+-]?(?:0[xX][\da-fA-F]+|\d+)\b''')
 
 

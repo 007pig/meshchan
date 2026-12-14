@@ -128,6 +128,18 @@ class InteropTest(unittest.TestCase):
                      'No peripheral selected, dispatchToken unavailable'):
             check.scan_log(safe, [])
 
+    def test_protocol_test_ids_are_private_in_maps_and_plain_text(self):
+        for field in ('senderTestId', 'targetTestId', 'sender_test_id', 'TARGET_TEST_ID'):
+            for value in (json.dumps({field: 314}), f'{{{field}: 314}}',
+                          f'worker: {field}=0x9b5938af', f'{field}: 314'):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
+                        check.scan_log('loading\n' + value, check.PRIVATE_HEX)
+                    for private in (field, '314', '0x9b5938af'):
+                        self.assertNotIn(private, str(caught.exception))
+            check.scan_log(f'{field}Count=314', [])
+            check.scan_log(json.dumps({field + 'Count': 314}), [])
+
     def test_plain_numeric_diagnostics_are_redacted(self):
         for value in ('RSSI: -27', 'dispatchToken=314', 'worker: peripheralId=42',
                       'scan_generation = 123', 'selectionToken: 0xFE',

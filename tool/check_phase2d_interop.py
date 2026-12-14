@@ -387,6 +387,7 @@ class Matrix:
         expected = self.root / 'widget.json'
         for facts in self.widget.values():
             facts['privateBytes'] = check.PRIVATE_BYTES
+            facts['privateNumericPattern'] = check.NUMERIC_ASSIGNMENT.pattern
             facts['forbidden'] = sorted(set(facts['forbidden']).union(check.PRIVATE_HEX))
         expected.write_text(canonical(self.widget))
         inputs = {Path(p): check.state(Path(p)) for p in self.widget}

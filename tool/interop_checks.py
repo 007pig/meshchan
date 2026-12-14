@@ -24,12 +24,13 @@ PRIVATE_BASE64 = {encode(raw).decode('ascii').rstrip('=') for raw in PRIVATE_SEQ
 BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/_-]{6,}')
 # Plain-text output also contains ordinary labels. Restrict this check to
 # numeric runtime details and leave saved ports to their fixture-specific rule.
-PRIVATE_NUMERIC_FIELDS = {
-    'rssi', 'token', 'dispatchtoken', 'selectiontoken', 'selectionid',
-    'peripheral', 'peripheralid', 'generation', 'scangeneration', 'rowindex',
-    'rowposition', 'runnonce', 'pointer',
-    'localtestid', 'peertestid', 'sendertestid', 'targettestid',
-}
+PRIVATE_NUMERIC_LABELS = (
+    'rssi', 'token', 'dispatch token', 'selection token', 'selection id',
+    'peripheral', 'peripheral id', 'generation', 'scan generation', 'row index',
+    'row position', 'run nonce', 'pointer',
+    'local test id', 'peer test id', 'sender test id', 'target test id',
+)
+PRIVATE_NUMERIC_FIELDS = {label.replace(' ', '') for label in PRIVATE_NUMERIC_LABELS}
 PRIVATE_FIELDS = PRIVATE_NUMERIC_FIELDS | {
     'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
     'port', 'savedport', 'tcpport', 'host', 'portpath',
@@ -38,7 +39,10 @@ PRIVATE_FIELDS = PRIVATE_NUMERIC_FIELDS | {
     'transport', 'transporttype', 'savedconnectionid',
 }
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
-NUMERIC_ASSIGNMENT = re.compile(r'''\b(\w+)\s*[:=]\s*["']?[+-]?(?:0[xX][\da-fA-F]+|\d+)\b''')
+# Keep the expression portable to Dart's RegExp for rendered History.
+NUMERIC_LABEL = '|'.join(label.replace(' ', r'[\s_-]*') for label in PRIVATE_NUMERIC_LABELS)
+NUMERIC_ASSIGNMENT = re.compile(
+    rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?[+-]?(?:0x[\da-f]+|\d+)\b''', re.I)
 
 
 def saved_port_pattern(port):
@@ -68,9 +72,6 @@ def scan_markers(text, markers, path):
             and not any(encoded in text for encoded in PRIVATE_BASE64)
             and not contains_private_frame(text),
             'Private marker at ' + path)
-    for match in NUMERIC_ASSIGNMENT.finditer(folded):
-        require(match[1].replace('_', '') not in PRIVATE_NUMERIC_FIELDS,
-                'Private field at ' + path)
 
 
 def same(actual, expected, stage):
@@ -202,6 +203,7 @@ def scan(value, markers, path='diagnostics'):
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, str):
         scan_markers(value, markers, path)
+        require(not NUMERIC_ASSIGNMENT.search(value), 'Private field at ' + path)
         for _, fragment in diagnostic_fragments(value):
             scan(fragment, markers, path + '.json')
 
@@ -242,6 +244,10 @@ def scan_log(text, markers, path='diagnostics'):
         number += text.count('\n', previous, offset)
         previous = offset
         scan(fragment, markers, f'{path} line {number}')
+    # Give structured diagnostics precedence so errors retain the opening line.
+    if match := NUMERIC_ASSIGNMENT.search(text):
+        number = text.count('\n', 0, match.start()) + 1
+        raise ValueError(f'Private field at {path} line {number}')
 
 
 def scan_business(data, markers, *, ble):

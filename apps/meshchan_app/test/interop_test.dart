@@ -80,6 +80,7 @@ Future<void> _render(
   List<String> forbidden,
   bool Function(String) privateBytes,
   RegExp? savedPort,
+  RegExp privateNumeric,
 ) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -123,12 +124,27 @@ Future<void> _render(
       reason: 'Missing or duplicate ${fact.split(':').first}',
     );
   }
+  bool containsPrivate(String detail) =>
+      _containsPrivateMarker(detail, forbidden) ||
+      privateBytes(detail) ||
+      privateNumeric.hasMatch(detail) ||
+      (savedPort?.hasMatch(detail) ?? false);
   expect(
-    _containsPrivateMarker(text, forbidden) ||
-        privateBytes(text) ||
-        (savedPort?.hasMatch(text) ?? false),
+    containsPrivate(text),
     isFalse,
     reason: 'Private value in History detail',
+  );
+  for (final line in [
+    'RSSI: -45',
+    'dispatchToken: 314',
+    'Row 1 · RSSI -45',
+    'Sender test ID: 123',
+  ]) {
+    expect(containsPrivate('$text\n$line'), isTrue);
+  }
+  expect(
+    containsPrivate('$text\nRSSI: unknown\nDispatch token count: 3'),
+    isFalse,
   );
 }
 
@@ -206,6 +222,10 @@ void main() {
         final facts = expected[path] as Map;
         final rows = facts['history'] as List;
         final forbidden = (facts['forbidden'] as List).cast<String>();
+        final privateNumeric = RegExp(
+          facts['privateNumericPattern'] as String,
+          caseSensitive: false,
+        );
         final privateBytes = privateByteMatcher(
           (facts['privateBytes'] as List).cast<List>().map(
             (v) => v.cast<int>(),
@@ -316,7 +336,14 @@ void main() {
         expect(ble.attempts, isEmpty);
         // This widget has no open session to reconstruct historical fields from.
         for (final run in runs) {
-          await _render(tester, run, forbidden, privateBytes, savedPort);
+          await _render(
+            tester,
+            run,
+            forbidden,
+            privateBytes,
+            savedPort,
+            privateNumeric,
+          );
         }
       }
     },

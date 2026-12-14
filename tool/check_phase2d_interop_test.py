@@ -140,6 +140,16 @@ class InteropTest(unittest.TestCase):
             check.scan_log(f'{field}Count=314', [])
             check.scan_log(json.dumps({field + 'Count': 314}), [])
 
+    def test_display_labels_are_private_only_with_numeric_values(self):
+        for value in ('Row 1 · RSSI -45', 'Sender test ID: 123', 'Target Test ID 0xFE',
+                      'Dispatch token = 314', 'worker: peripheral ID 42', 'Scan generation 7'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2'):
+                    check.scan_log('loading\n' + value, [])
+        for safe in ('Row 1 · RSSI unknown', 'Sender test ID count: 123', 'RSSI samples: 45',
+                     'Dispatch token: unavailable', 'Run ID: 42', 'Saved profile ID: 314'):
+            check.scan_log(safe, [])
+
     def test_plain_numeric_diagnostics_are_redacted(self):
         for value in ('RSSI: -27', 'dispatchToken=314', 'worker: peripheralId=42',
                       'scan_generation = 123', 'selectionToken: 0xFE',

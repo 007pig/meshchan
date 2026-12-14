@@ -419,6 +419,7 @@ class Matrix:
         cli_hash = verify_compatibility(compatibility, args.cli)
         self.legacy_cli_dir = self.prepare_legacy_cli(archive, inputs['samples']['dev2']['producer'])
         self.log('inputs', manifest=expected_digest, product=cli_hash, python=sys.executable,
+                 pythonVersion=sys.version,
                  source=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip())
         self.run('copy', [sys.executable, '-B', ROOT / 'tool/schema1_samples.py', 'copy',
                           args.samples, '--destination', args.copies])

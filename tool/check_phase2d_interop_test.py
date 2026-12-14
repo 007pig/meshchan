@@ -215,6 +215,20 @@ class InteropTest(unittest.TestCase):
                      'peripheralIdCount: 42', 'elapsed: 27 ms', 'worker: 42'):
             check.scan_log(safe, [])
 
+    def test_truncated_json_checks_quoted_keys_only_in_field_positions(self):
+        for value in ('{"commandPathEvidence":"private", ...',
+                      '{"ok":true,\n "command_path_evidence" :',
+                      r'{"details": {"command\u0050athEvidence": "private"',
+                      json.dumps(dict(message='{"commandPathEvidence":"private", ...'))):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line') as caught:
+                    check.scan_log('loading\n[flutter] ' + value, [])
+                self.assertNotIn('private', str(caught.exception))
+                self.assertNotIn('command', str(caught.exception))
+        for safe in ('{"message":"commandPathEvidence", ...', '{"commandPathEvidenceCount":2, ...',
+                     'worker "commandPathEvidence": unavailable', '{"message":"ok"}, "host": offline'):
+            check.scan_log(safe, [])
+
     def test_dart_map_fields_are_checked_only_in_field_positions(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
         for value in ('{rssi: -27, token: 314}', '{ok: true, token: 314}',

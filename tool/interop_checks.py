@@ -44,6 +44,7 @@ PRIVATE_FIELDS = PRIVATE_NUMERIC_FIELDS | {
     'transport', 'transporttype', 'savedconnectionid',
 }
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
+KEY_SEPARATOR = re.compile(r'\s*:')
 # Dart prints Uint8List values such as runNonce as decimal lists. Match
 # the first number after the opening bracket, even if the output is truncated.
 # Keep the expression portable to Dart's RegExp for rendered History.
@@ -224,6 +225,7 @@ def diagnostic_fragments(text):
     decoder = json.JSONDecoder()
     offset = 0
     map_depth = 0
+    field_start = False
     while offset < len(text):
         if text[offset] in '{["':
             try:
@@ -231,7 +233,11 @@ def diagnostic_fragments(text):
             except ValueError:
                 pass
             else:
+                # A truncated object can still contain a complete JSON key.
+                if field_start and isinstance(value, str) and KEY_SEPARATOR.match(text, end):
+                    value = {value: None}
                 yield offset, value
+                field_start = False
                 offset = end
                 continue
         # Dart Map.toString() emits unquoted keys. Check only field positions
@@ -241,9 +247,12 @@ def diagnostic_fragments(text):
         elif text[offset] == '}':
             map_depth = max(0, map_depth - 1)
         if map_depth and text[offset] in '{,':
+            field_start = True
             key = DART_KEY.match(text, offset + 1)
             if key:
                 yield key.start(1), {key.group(1): None}
+        elif not text[offset].isspace():
+            field_start = False
         offset += 1
 
 

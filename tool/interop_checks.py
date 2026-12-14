@@ -25,7 +25,7 @@ BASE64_TOKEN = re.compile(r'[A-Za-z0-9+/_-]{6,}')
 # Plain-text output also contains ordinary labels. Restrict this check to
 # numeric runtime details and leave saved ports to their fixture-specific rule.
 PRIVATE_NUMERIC_LABELS = (
-    'rssi', 'token', 'dispatch token', 'selection token', 'selection id',
+    'rssi', 'token', 'dispatch token', 'fence dispatch address', 'selection token', 'selection id',
     'peripheral', 'peripheral id', 'generation', 'scan generation', 'row index',
     'row position', 'run nonce', 'pointer',
     'local test id', 'peer test id', 'sender test id', 'target test id',
@@ -39,10 +39,13 @@ PRIVATE_FIELDS = PRIVATE_NUMERIC_FIELDS | {
     'transport', 'transporttype', 'savedconnectionid',
 }
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
+# Dart prints Uint8List values such as runNonce as decimal lists. Match
+# the first number after the opening bracket, even if the output is truncated.
 # Keep the expression portable to Dart's RegExp for rendered History.
 NUMERIC_LABEL = '|'.join(label.replace(' ', r'[\s_-]*') for label in PRIVATE_NUMERIC_LABELS)
 NUMERIC_ASSIGNMENT = re.compile(
-    rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?[+-]?(?:0x[\da-f]+|\d+)\b''', re.I)
+    rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?'''
+    r'[+-]?(?:0x[\da-f]+|\d+)\b', re.I)
 
 
 def saved_port_pattern(port):

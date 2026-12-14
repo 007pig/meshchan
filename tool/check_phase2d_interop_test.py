@@ -150,6 +150,21 @@ class InteropTest(unittest.TestCase):
                      'Dispatch token: unavailable', 'Run ID: 42', 'Saved profile ID: 314'):
             check.scan_log(safe, [])
 
+    def test_nonce_lists_and_ble_dispatch_addresses_are_private(self):
+        nonce = list(range(16))
+        for value in (f'runNonce: {nonce}', f'Run nonce = {nonce}', 'run_nonce: ' + json.dumps(nonce, indent=2),
+                      json.dumps(dict(message=f'worker: runNonce: {nonce}')),
+                      '{fenceDispatchAddress: 83217391}', '{"fence_dispatch_address":83217391}',
+                      'fenceDispatchAddress=83217391', 'Fence dispatch address: 0x4F5CAAF'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
+                    check.scan_log('loading\n' + value, check.PRIVATE_HEX)
+                self.assertNotIn(str(nonce), str(caught.exception))
+                self.assertNotIn('83217391', str(caught.exception))
+        for safe in (f'indices: {nonce}', 'Run nonce length: 16', 'runNonce: unavailable',
+                     'Fence dispatch address: unknown', 'fenceDispatchAddressCount=1'):
+            check.scan_log(safe, check.PRIVATE_HEX)
+
     def test_plain_numeric_diagnostics_are_redacted(self):
         for value in ('RSSI: -27', 'dispatchToken=314', 'worker: peripheralId=42',
                       'scan_generation = 123', 'selectionToken: 0xFE',

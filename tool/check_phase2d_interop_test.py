@@ -128,6 +128,19 @@ class InteropTest(unittest.TestCase):
                      'No peripheral selected, dispatchToken unavailable'):
             check.scan_log(safe, [])
 
+    def test_plain_numeric_diagnostics_are_redacted(self):
+        for value in ('RSSI: -27', 'dispatchToken=314', 'worker: peripheralId=42',
+                      'scan_generation = 123', 'selectionToken: 0xFE',
+                      json.dumps(dict(message='worker: rowPosition=42'))):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'Private field at diagnostics line 2') as caught:
+                    check.scan_log('loading\n[flutter] ' + value, [])
+                for private in ('RSSI', '-27', '314', '42', '0xFE'):
+                    self.assertNotIn(private, str(caught.exception))
+        for safe in ('token: unavailable', 'RSSI: unknown', 'dispatchTokenCount=314',
+                     'peripheralIdCount: 42', 'elapsed: 27 ms', 'worker: 42'):
+            check.scan_log(safe, [])
+
     def test_dart_map_fields_are_checked_only_in_field_positions(self):
         prefix = '00:00 +0: loading\n[flutter] 00:01 +1: '
         for value in ('{rssi: -27, token: 314}', '{ok: true, token: 314}',

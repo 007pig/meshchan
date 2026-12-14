@@ -31,6 +31,14 @@ PRIVATE_FIELDS = {
     'runnonce', 'transport', 'transporttype', 'savedconnectionid', 'pointer',
 }
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
+# Plain-text output also contains ordinary labels. Restrict this check to
+# numeric runtime details and leave saved ports to their fixture-specific rule.
+PRIVATE_NUMERIC_FIELDS = {
+    'rssi', 'token', 'dispatchtoken', 'selectiontoken', 'selectionid',
+    'peripheral', 'peripheralid', 'generation', 'scangeneration', 'rowindex',
+    'rowposition', 'localtestid', 'peertestid', 'runnonce', 'pointer',
+}
+NUMERIC_ASSIGNMENT = re.compile(r'''\b(\w+)\s*[:=]\s*["']?[+-]?(?:0[xX][\da-fA-F]+|\d+)\b''')
 
 
 def saved_port_pattern(port):
@@ -60,6 +68,9 @@ def scan_markers(text, markers, path):
             and not any(encoded in text for encoded in PRIVATE_BASE64)
             and not contains_private_frame(text),
             'Private marker at ' + path)
+    for match in NUMERIC_ASSIGNMENT.finditer(folded):
+        require(match[1].replace('_', '') not in PRIVATE_NUMERIC_FIELDS,
+                'Private field at ' + path)
 
 
 def same(actual, expected, stage):

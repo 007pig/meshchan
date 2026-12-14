@@ -13,6 +13,7 @@ import 'package:meshcore_link/meshcore_link.dart'
     show SerialPortDescription, UsbSerialTarget;
 import 'package:sqlite3/sqlite3.dart';
 
+import '../../../packages/meshchan_core/test/support/interop_privacy.dart';
 import '../tool/device_scenario.dart' show deviceState;
 import '../tool/diagnostic_fixture.dart';
 
@@ -22,6 +23,17 @@ const _preset = 'preset-name-2d8';
 const _hint = '/synthetic/profile-2d8';
 const _cause = 'transport-private-2d8';
 const _payload = 'bytes-2d8';
+
+final _payloadBytes = utf8.encode(_payload);
+final _payloadHex = _payloadBytes
+    .map((b) => b.toRadixString(16).padLeft(2, '0'))
+    .join();
+final _containsBytes = privateByteMatcher([_payloadBytes]);
+
+bool _containsPayload(String output) =>
+    output.contains(_payload) ||
+    output.toLowerCase().contains(_payloadHex) ||
+    _containsBytes(output);
 
 final class _FailedOpen extends DiagnosticFixtureTransport {
   @override
@@ -60,24 +72,30 @@ void Function(WorkerBootstrap) _entry(SendPort receipt) => (bootstrap) {
 };
 
 void main() {
+  test('DATA-01 detects USB payloads inside frames and encoded output', () {
+    final bytes = utf8.encode(_payload);
+    final frame = [255, ...bytes, 85];
+    for (final value in [
+      jsonEncode({'detail': frame}),
+      'received $frame',
+      base64Encode(frame),
+      base64UrlEncode(frame).replaceAll('=', ''),
+      '62797465732D326438',
+    ]) {
+      expect(_containsPayload(value), isTrue);
+    }
+    final other = [255, ...bytes.take(bytes.length - 1), 0, 85];
+    expect(_containsPayload(jsonEncode(other)), isFalse);
+    expect(_containsPayload(base64Encode(other)), isFalse);
+  });
+
   testWidgets(
     'DATA-01 saved USB open failure and retry preserve only diagnostic facts',
     (tester) async {
-      final markers = [
-        _name,
-        _preset,
-        _hint,
-        _path.trim(),
-        _cause,
-        _payload,
-        base64Encode(utf8.encode(_payload)),
-        utf8.encode(_payload).map((b) => b.toRadixString(16)).join(),
-        utf8.encode(_payload).toString(),
-        jsonEncode(utf8.encode(_payload)),
-      ];
+      final markers = [_name, _preset, _hint, _path.trim(), _cause];
       void check(String output, String surface) {
         expect(
-          markers.any(output.contains),
+          markers.any(output.contains) || _containsPayload(output),
           isFalse,
           reason: 'Unexpected private value in $surface',
         );
@@ -227,7 +245,7 @@ void main() {
         );
         final text = tester
             .widgetList<Text>(find.byType(Text))
-            .map((w) => w.data)
+            .map((w) => w.data ?? w.textSpan!.toPlainText())
             .join('\n');
         check(text, 'HistoryDetail');
         expect(

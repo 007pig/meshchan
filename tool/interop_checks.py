@@ -52,6 +52,9 @@ NUMERIC_LABEL = '|'.join(label.replace(' ', r'[\s_-]*') for label in PRIVATE_NUM
 NUMERIC_ASSIGNMENT = re.compile(
     # selectedBleLabel appends this suffix. Keep ordinary "Scan 42 devices" valid.
     r'·\s*scan\s+\d+\b|'
+    # BLE discovery rows may omit the name or signal. The separator also
+    # distinguishes an unsigned RSSI from ordinary TX power metadata.
+    r'\(device\s+\d+\)|(?:[+-]|·\s*)\d+\s*dBm\b|'
     r'''\brun[\s_-]*nonce\b["']?(?:\s*[:=]\s*|\s+)["']?[0-9a-f]{32}\b|'''
     rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?'''
     r'[+-]?(?:0x[\da-f]+|\d+)\b', re.I)

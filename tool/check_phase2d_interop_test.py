@@ -143,6 +143,16 @@ class InteropTest(unittest.TestCase):
         for safe in ('Scan 42 devices', 'Scan number: unavailable', 'Discovery generation count: 17'):
             check.scan_log(safe, [])
 
+    def test_ble_discovery_row_and_signal_are_private_independently(self):
+        for scan in (check.scan, check.scan_log):
+            for label in ('(device 2) · -27 dBm', '(device 2)', '-27 dBm', '+3 dBm', '· 0 dBm'):
+                with self.subTest(scan=scan.__name__, label=label):
+                    with self.assertRaisesRegex(ValueError, 'Private field') as caught:
+                        scan('worker: ' + label, [])
+                    self.assertNotIn(label, str(caught.exception))
+            for safe in ('Scan 2 devices', '(device unavailable)', '-27 ms', 'TX power: 20 dBm'):
+                scan(safe, [])
+
     def test_protocol_test_ids_are_private_in_maps_and_plain_text(self):
         for field in ('senderTestId', 'targetTestId', 'sender_test_id', 'TARGET_TEST_ID'):
             for value in (json.dumps({field: 314}), f'{{{field}: 314}}',

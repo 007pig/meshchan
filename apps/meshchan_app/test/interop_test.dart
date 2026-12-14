@@ -149,9 +149,18 @@ Future<void> _render(
     'Scan number: 42',
     'Discovery generation 17',
     'Device · Scan 42',
+    '(device 2) · -27 dBm',
+    '(device 2)',
+    '-27 dBm',
+    '+3 dBm',
+    '· 0 dBm',
   ]) {
     expect(containsPrivate('$text\n$line'), isTrue);
   }
+  expect(
+    containsPrivate('$text\n(device unavailable)\n-27 ms\nTX power: 20 dBm'),
+    isFalse,
+  );
   expect(
     containsPrivate('$text\nRSSI: unknown\nDispatch token count: 3'),
     isFalse,

@@ -369,9 +369,9 @@ class Matrix:
             require(not err, 'Unexpected BLE verifier stderr')
             check.same(json.loads(out), dict(passed=True, runs=receipt['runs'], storageClosed=True,
                                              savedVerified=True), 'BLE verification failed')
+            check.scan_ble_log((self.args.ble_evidence / (mode + '.log')).read_text(),
+                               [*self.markers, *receipt['presetIds'].values()], mode)
             self.log(mode, fixturePid=pid, registrations=registrations, runs=len(receipt['runs']))
-            check.scan_log((self.args.ble_evidence / (mode + '.log')).read_text(),
-                           [*self.markers, *receipt['presetIds'].values()], mode)
             if suffix == 'ping':
                 row, = data['stored_runs']
                 require(row[3] == receipt['presetIds']['ping'] and len({saved[0], row[0], row[3]}) == 3,

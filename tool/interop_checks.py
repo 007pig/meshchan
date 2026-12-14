@@ -55,6 +55,8 @@ NUMERIC_ASSIGNMENT = re.compile(
     # BLE discovery rows may omit the name or signal. The separator also
     # distinguishes an unsigned RSSI from ordinary TX power metadata.
     r'\(device\s+\d+\)|(?:[+-]|·\s*)\d+\s*dBm\b|'
+    # BleDiscoveryOwner._mintTarget encodes 18 random bytes and a base-36 counter.
+    r'''\bselection[\s_-]*(?:id|token)\b["']?(?:\s*[:=]\s*|\s+)["']?[a-z0-9_-]{24}\.[a-z0-9]+\b|'''
     r'''\b(?:local|peer|sender|target)[\s_-]*test[\s_-]*id\b["']?(?:\s*[:=]\s*|\s+)["']?[0-9a-f]{8}\b|'''
     r'''\brun[\s_-]*nonce\b["']?(?:\s*[:=]\s*|\s+)["']?[0-9a-f]{32}\b|'''
     rf'''\b(?:{NUMERIC_LABEL})\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?'''
@@ -258,6 +260,16 @@ def diagnostic_fragments(text):
         elif not text[offset].isspace():
             field_start = False
         offset += 1
+
+
+def scan_ble_log(text, markers, mode):
+    """The saved BLE producer runs one named test per expanded reporter log."""
+    events = re.findall(r'^\d+:\d+(?::\d+)? (\+\d+.*)$', text, re.MULTILINE)
+    require(len(events) == 3
+            and re.fullmatch(r'\+0: loading (?:.*/)?test/ble/ble_recorded_process_test\.dart', events[0])
+            and events[1] == f'+0: {mode}'
+            and events[2] == '+1: All tests passed!', 'Incomplete or mismatched BLE log: ' + mode)
+    scan_log(text, markers, mode)
 
 
 def scan_log(text, markers, path='diagnostics'):

@@ -139,6 +139,8 @@ Future<void> _render(
     'runNonce: b64ce1a53a9ca4f108665fc69f3df2c0',
     'Run nonce = B64CE1A53A9CA4F108665FC69F3DF2C0',
     'dispatchToken: 314',
+    'selectionId: AbCdEfGhIjKlMnOpQrStUvWx.1',
+    'Selection ID = "_-CdEfGhIjKlMnOpQrStUvWx.z1"',
     'Row 1 · RSSI -45',
     'Sender test ID: 123',
     'Local test ID: 9b5938af',
@@ -164,6 +166,7 @@ Future<void> _render(
   ]) {
     expect(containsPrivate('$text\n$line'), isTrue);
   }
+  expect(containsPrivate('$text\nRun ID: AbCdEfGhIjKlMnOpQrStUvWx.1'), isFalse);
   expect(
     containsPrivate('$text\nRun ID: 9b5938af\nPeer test ID count: d78f3b2e'),
     isFalse,

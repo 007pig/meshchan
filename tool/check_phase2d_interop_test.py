@@ -180,6 +180,18 @@ class InteropTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 check.scan_log('worker: ' + value, check.PRIVATE_HEX)
 
+    def test_ble_selection_token_in_messages(self):
+        token = 'AbCdEfGhIjKlMnOpQrStUvWx.1'
+        for scan in (check.scan, check.scan_log):
+            for value in (f'selectionId: {token}', 'Selection ID = "_-CdEfGhIjKlMnOpQrStUvWx.z1"',
+                          f'selection_token={token}'):
+                with self.subTest(scan=scan.__name__, value=value):
+                    with self.assertRaisesRegex(ValueError, 'Private field') as caught:
+                        scan('worker: ' + value, [])
+                    self.assertNotIn(token, str(caught.exception))
+            for safe in (f'Run ID: {token}', 'selectionId: unavailable', 'Selection ID count: 2'):
+                scan(safe, [])
+
     def test_hex_test_ids_require_a_test_id_label(self):
         for value in ('Local test ID: 9b5938af', 'Peer test ID: d78f3b2e',
                       'senderTestId=9B5938AF', 'target_test_id D78F3B2E'):
@@ -348,6 +360,23 @@ class InteropTest(unittest.TestCase):
                 check.scan_log(prefix + json.dumps([*raw[:2], 42, *raw[2:]]), check.PRIVATE_HEX)
                 check.scan_log(prefix + json.dumps([raw[:2], raw[2:]]), check.PRIVATE_HEX)
 
+    @staticmethod
+    def ble_log(mode):
+        return ('00:00 +0: loading /app/test/ble/ble_recorded_process_test.dart\n'
+                f'00:00 +0: {mode}\n00:03 +1: All tests passed!\n')
+
+    def test_ble_log_requires_the_completed_scenario(self):
+        mode = 'saved-ble-check'
+        log = self.ble_log(mode)
+        check.scan_ble_log(log, [], mode)
+        for invalid in ('', log.split('00:03')[0], self.ble_log('saved-ble-ping'),
+                        log.replace('ble_recorded_process', 'other'), log + log,
+                        log.replace('All tests passed!', 'Some tests failed.')):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'BLE log'):
+                check.scan_ble_log(invalid, [], mode)
+        with self.assertRaisesRegex(ValueError, 'Private marker'):
+            check.scan_ble_log(log.replace('00:03', 'private-value\n00:03'), ['private-value'], mode)
+
     def test_zero_run_ble_business_rows_are_scanned(self):
         saved = 'saved-id'
         clean = dict(stored_connections=[(saved, 'SAVED_PROCESS_NAME 设备', 'ble', None, None, None,
@@ -361,7 +390,7 @@ class InteropTest(unittest.TestCase):
             for index, (suffix, fact, runs) in enumerate([('denied', 'checkRefused', []),
                                                          ('check', 'checkReleased', [0])]):
                 mode = 'saved-ble-' + suffix
-                (root / (mode + '.log')).write_text('passed')
+                (root / (mode + '.log')).write_text(self.ble_log(mode))
                 receipt = dict(scenario=mode, fixturePid=index, released=True, exited=True,
                                ports=0, pending=0, nativeConnectionAttempts=len(runs),
                                registeredRunsAtCreate=runs, runs={}, presetIds={},

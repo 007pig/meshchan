@@ -30,6 +30,13 @@ recorded Start and declines both when that evidence is absent.
 [BLE support by build](docs/releases/phase-2c-delivery.md) ·
 [2C development plan](docs/releases/phase-2c-plan.md)
 
+Phase 2D source saves USB, TCP and BLE configurations in the macOS App.
+On restart, confirm the last choice again before using it. **Back up the
+entire closed data directory before upgrading.** Opening storage upgrades
+schema 1 to 2. Older clients cannot open that upgraded directory.
+[Upgrade and connection guide](docs/releases/phase-2d-delivery.md) ·
+[Desktop acceptance and hardware gaps](docs/validation/phase-2d9-integration-regression.md)
+
 The [Build 9 user guide](docs/releases/rc1-engineering-guide.md),
 [release notes](docs/releases/rc1-engineering-release-notes.md), and
 [source and license index](docs/releases/rc1-engineering-source-materials.md)

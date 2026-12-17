@@ -162,6 +162,37 @@ class _Usb {
 }
 
 void main() {
+  testWidgets('USB-02 retains a confirmed fixture for passive restore', (
+    tester,
+  ) async {
+    final f = _Usb(tester);
+    await f.start();
+    await f.refresh();
+    await f.select();
+    await f.counts(1, 1, pointer: f.id);
+    await f.ui.close();
+    await tester.runAsync(() async {
+      final storage = await CoreStorage.open(dataDirectory: f.dir);
+      try {
+        expect((await storage.connections.restore())?.id, f.id);
+        expect((await storage.history.query()).items, isEmpty);
+      } finally {
+        await storage.close();
+      }
+      // Only export a closed copy when preparing a separate guest run.
+      final path = Platform.environment['MESHCHAN_USB_RESTORE_FIXTURE'];
+      if (path == null) return;
+      final output = Directory(path);
+      expect(output.isAbsolute, isTrue);
+      expect(await output.exists(), isFalse);
+      await output.create();
+      await for (final file in f.dir.list(followLinks: false)) {
+        expect(file, isA<File>());
+        await (file as File).copy('$path/${file.uri.pathSegments.last}');
+      }
+    });
+  });
+
   testWidgets(
     'USB-09 requires a fresh click and commit for the same sole path',
     (tester) async {

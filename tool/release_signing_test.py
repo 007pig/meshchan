@@ -176,6 +176,8 @@ class SigningPolicyTests(unittest.TestCase):
 
     def test_non_signature_resource_mode_link_and_metadata_changes_are_rejected(self):
         original = self.product()
+        # Ensure the mode mutation below changes a byte-identical resource.
+        (original/'Meshchan.app/Contents/ordinary-resource.txt').chmod(0o644)
         for mode in ('resource', 'mode', 'link'):
             with self.subTest(mode=mode):
                 candidate = self.root/('candidate-'+mode)

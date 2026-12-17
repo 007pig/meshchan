@@ -146,7 +146,20 @@ class _Actions {
       try {
         expect((await storage.connections.lastUsed()).id, pointer);
         expect((await storage.connections.restore())?.id, pointer);
-        expect((await storage.history.query()).items, hasLength(runs));
+        final history = (await storage.history.query()).items;
+        expect(history, hasLength(runs));
+        if (opened) {
+          final rows = (await storage.connections.list()).items;
+          expect(rows, hasLength(pointer == null ? 1 : 2));
+          expect(
+            rows.where((row) => row.id == b).map((row) => row.content.name),
+            pointer == null ? isEmpty : equals(['Renamed']),
+          );
+          if (runs == 1) {
+            final run = await storage.history.read(history.single.runId);
+            expect(run.recordState, DiagnosticRecordState.settled);
+          }
+        }
       } finally {
         await storage.close();
       }
@@ -638,55 +651,85 @@ void main() {
   }
 
   for (final record in [false, true]) {
-    testWidgets(
-      'Admitted task keeps the captured target through a local change, record=$record',
-      (tester) async {
-        final f = _Actions(tester);
-        await f.start();
-        await f.open(f.b);
-        await f.select();
-        final target = f.session.target!;
-        f.send(ConnectionAction.holdOpen);
-        if (record) {
-          await f.ui.click(find.text('Diagnostics').first);
-          await tester.runAsync(() async {
-            final params = await f.runtime.resolveParameters(
-              diagnosticRequest(),
-            );
-            final profile = await f.runtime.saveProfile(
-              ProfileContent(name: 'Preset', parameters: params.parameters),
-              session: 1,
-            );
-            await f.ui.quit.diagnostics.select(profile.id.value);
-          });
-          f.ui.quit.diagnostics.mode = ContentMode.hex;
-          f.ui.quit.diagnostics.content.text = '0080ff';
-          await tester.pump();
-          await f.ui.click(find.text('Start and record'));
-        } else {
-          await f.ui.click(find.text('Check device'));
-        }
-        await f.receive(target);
-        if (record) await f.ui.click(find.text('Device').first);
-        await f.idle();
-        await f.mutate(delete: record);
-        await f.idle();
-        f.blocked();
-        expect(
-          record
-              ? f.ui.quit.diagnostics.attemptTarget
-              : f.runtime.snapshot.deviceCheck!.target,
-          target,
-        );
-        f.send(ConnectionAction.proceed);
-        await f.ui.until(
-          () => record
-              ? f.runtime.snapshot.operation?.done == true
-              : f.runtime.snapshot.deviceCheck?.settled == true,
-        );
-        await f.finish(record ? null : f.b, opened: true, runs: record ? 1 : 0);
-      },
-    );
+    for (final delete in [false, true]) {
+      testWidgets(
+        'Admitted task keeps its target, record=$record delete=$delete',
+        (tester) async {
+          final f = _Actions(tester);
+          await f.start();
+          await f.open(f.b);
+          await f.select();
+          final target = f.session.target!;
+          expect(f.session.source!.id, f.b);
+          f.send(ConnectionAction.holdOpen);
+          if (record) {
+            await f.ui.click(find.text('Diagnostics').first);
+            await tester.runAsync(() async {
+              final params = await f.runtime.resolveParameters(
+                diagnosticRequest(),
+              );
+              final profile = await f.runtime.saveProfile(
+                ProfileContent(name: 'Preset', parameters: params.parameters),
+                session: 1,
+              );
+              await f.ui.quit.diagnostics.select(profile.id.value);
+            });
+            f.ui.quit.diagnostics.mode = ContentMode.hex;
+            f.ui.quit.diagnostics.content.text = '0080ff';
+            await tester.pump();
+            await f.ui.click(find.text('Start and record'));
+          } else {
+            await f.ui.click(find.text('Check device'));
+          }
+          await f.receive(target);
+          int? attempt() => record
+              ? f.runtime.snapshot.operation?.attemptId
+              : f.runtime.snapshot.deviceCheck?.id;
+          await f.ui.until(() => attempt() != null);
+          final captured = attempt();
+          if (record) await f.ui.click(find.text('Device').first);
+          await f.idle();
+          await f.mutate(delete: delete);
+          f.blocked();
+          await f.idle();
+          f.blocked();
+          expect(f.session.candidate?.id, delete ? null : f.b);
+          expect(attempt(), captured);
+          f.send(ConnectionAction.usbCounts);
+          await f.receive((
+            enumerations: 0,
+            confirmations: 1,
+            commits: 1,
+            records: record ? 1 : 0,
+          ));
+          expect(
+            record
+                ? f.ui.quit.diagnostics.attemptTarget
+                : f.runtime.snapshot.deviceCheck!.target,
+            target,
+          );
+          f.send(ConnectionAction.proceed);
+          await f.ui.until(
+            () => record
+                ? f.runtime.snapshot.operation?.done == true
+                : f.runtime.snapshot.deviceCheck?.settled == true,
+          );
+          expect(attempt(), captured);
+          expect(
+            record
+                ? f.runtime.snapshot.operation!.resourcesReleased
+                : f.runtime.snapshot.deviceCheck!.gateReleased,
+            isTrue,
+          );
+          f.blocked();
+          await f.finish(
+            delete ? null : f.b,
+            opened: true,
+            runs: record ? 1 : 0,
+          );
+        },
+      );
+    }
   }
 }
 

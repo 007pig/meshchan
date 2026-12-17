@@ -452,6 +452,11 @@ the user's latest intended mode and do not change keyboard preferences. See the
 
 ## Saved connections (2D.5)
 
+This feature is in current source. The public Build 10 predates it.
+Back up the whole closed data directory before the first schema 2 open.
+See the [upgrade and connection guide](../../docs/releases/phase-2d-delivery.md)
+and [signed desktop results](../../docs/validation/phase-2d9-integration-regression.md).
+
 On **Device**, choose **Manage connections** → **New connection**. Choose
 USB, TCP or BLE, enter a name and the local details, then choose **Save
 connection**. A BLE recognition hint is optional. To copy an existing manual

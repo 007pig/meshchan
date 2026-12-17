@@ -1,0 +1,310 @@
+{
+  "base": "20dcb1be91bcfd80ddf4143dd420989a43c9d55a",
+  "date": "2026-12-17",
+  "ordinaryRelease": {
+    "executableSha256": "0ae5784ebf9a777fe02749c24d12d5e382c688c0499e721f2705054343d3501c",
+    "aotSha256": "9149118c0d32f63ec365ee58212ab2afa5389b1fc67f73aca3b3ebfc841ba2d4"
+  },
+  "guest": {
+    "sessions": [
+      {
+        "group": "vm",
+        "mode": "ReleaseDevice",
+        "pid": 1569,
+        "databaseSha256": "c708ba2af2ff95746c270aa169d3008aa77cde8c080e2dab355c9ad815fb7b51",
+        "connections": 0,
+        "runs": 4,
+        "passive": true
+      },
+      {
+        "group": "vm",
+        "mode": "Release",
+        "pid": 3415,
+        "databaseSha256": "7b8031a33330d22f4fcf9610457d6d3de645d605d4f5a26bf3ff1da62c6555c2",
+        "connections": 1,
+        "runs": 4,
+        "passive": true
+      },
+      {
+        "group": "vm",
+        "mode": "ReleaseDiscard",
+        "pid": 5651,
+        "databaseSha256": "8e8bb67fe225c358d07242848cabf01f2bfcefd5e14195d833cbfda917d235d6",
+        "connections": 1,
+        "runs": 5,
+        "passive": false
+      },
+      {
+        "group": "offline",
+        "mode": "ReleaseDevice",
+        "pid": 8856,
+        "databaseSha256": "7a19167fe66cdbfe26d3886e9b75f473074bba6c1a80233120ccbe45744b98f9",
+        "connections": 1,
+        "runs": 5,
+        "passive": true
+      },
+      {
+        "group": "offline",
+        "mode": "Release",
+        "pid": 10455,
+        "databaseSha256": "aeabe88e4314dcba1cc8db1ac922adc4839d020f9face9fccc18acca63598f0a",
+        "connections": 1,
+        "runs": 0,
+        "passive": true
+      },
+      {
+        "group": "offline",
+        "mode": "ReleaseDiscard",
+        "pid": 11208,
+        "databaseSha256": "87736fe085602ce54e2ed39a16992159f7dfbb05a493eeae5e18cabb9a31f35d",
+        "connections": 2,
+        "runs": 5,
+        "passive": true
+      },
+      {
+        "group": "delete",
+        "mode": "Release",
+        "pid": 13109,
+        "databaseSha256": "397fedb3a7d2542f87d157e15195a20ece36191d0289f72f1c3412e7ef196528",
+        "connections": 0,
+        "runs": 5,
+        "passive": true
+      },
+      {
+        "group": "delete",
+        "mode": "ReleaseDiscard",
+        "pid": 13775,
+        "databaseSha256": "397fedb3a7d2542f87d157e15195a20ece36191d0289f72f1c3412e7ef196528",
+        "connections": 0,
+        "runs": 5,
+        "passive": true
+      },
+      {
+        "group": "delete",
+        "mode": "ReleaseDevice",
+        "pid": 14306,
+        "databaseSha256": "fea43d9114b10921ce6059052f677b05c4bcbe9290d1063aec38a74bcb69b516",
+        "connections": 1,
+        "runs": 0,
+        "passive": true
+      }
+    ],
+    "sharedShutdown": {
+      "runtime": "meshchan.shutdown.1d3",
+      "quitPhase": "ready",
+      "resourcesReleased": true,
+      "workerExited": true,
+      "workerWasSpawned": true,
+      "owner": "released",
+      "error": null,
+      "maintenanceFailureCount": 0,
+      "pendingRequests": 0,
+      "receivePorts": 0
+    },
+    "passiveObservations": [
+      {
+        "verification": "meshchan.ble.passive.2c2",
+        "stage": "registered",
+        "passed": true,
+        "state": "uninitialized",
+        "authorization": "unknown",
+        "centralAllocations": 0,
+        "peripheralAllocations": 0
+      },
+      {
+        "verification": "meshchan.ble.passive.2c2",
+        "stage": "offlineReady",
+        "passed": true,
+        "state": "uninitialized",
+        "authorization": "unknown",
+        "centralAllocations": 0,
+        "peripheralAllocations": 0,
+        "clockDomainVerified": true
+      },
+      {
+        "verification": "meshchan.ble.passive.2c2",
+        "stage": "beforeQuit",
+        "passed": true,
+        "state": "uninitialized",
+        "authorization": "unknown",
+        "centralAllocations": 0,
+        "peripheralAllocations": 0
+      }
+    ],
+    "peer": [
+      {
+        "stage": "ready",
+        "accepted": 0,
+        "eof": 0
+      },
+      {
+        "stage": "check",
+        "accepted": 1,
+        "eof": 0
+      },
+      {
+        "stage": "closed",
+        "accepted": 1,
+        "eof": 1
+      },
+      {
+        "stage": "ping",
+        "accepted": 2,
+        "eof": 1
+      },
+      {
+        "stage": "matched",
+        "accepted": 2,
+        "eof": 1
+      },
+      {
+        "stage": "closed",
+        "accepted": 2,
+        "eof": 2
+      },
+      {
+        "stage": "complete",
+        "accepted": 2,
+        "eof": 2
+      }
+    ],
+    "peerExit": 0,
+    "historyRunIds": [
+      "90da77e68edc5000ed16ea48aff0261d",
+      "04be720a2442cfcb0c7d2827b55ac9f1",
+      "4a8b93241b801f6440d6d3608a057d43",
+      "d19f94e4ae4229bf668bce22fce7cdd4",
+      "df19aa0294feca85b11f79038b94f05b"
+    ]
+  },
+  "tcpSavedWorker": {
+    "passed": true,
+    "runIds": [
+      "227b6aa45273a2ba4a4ea892d6ff382f"
+    ],
+    "checkAttemptIds": [
+      1
+    ],
+    "diagnosticAttemptIds": [
+      1
+    ],
+    "diagnosticReasons": [
+      "completed"
+    ],
+    "resourcesReleased": true,
+    "workerExited": true,
+    "pendingRequests": 0,
+    "receivePorts": 0,
+    "stages": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        1,
+        1,
+        0,
+        0
+      ],
+      [
+        2,
+        2,
+        1,
+        1
+      ]
+    ],
+    "accepted": 2,
+    "clientEof": 2
+  },
+  "tcpIndependentReader": {
+    "passed": true,
+    "runIds": [
+      "227b6aa45273a2ba4a4ea892d6ff382f"
+    ],
+    "pendingRestore": true
+  },
+  "controlledBle": [
+    {
+      "scenario": "saved-ble-check",
+      "fixturePid": 86324,
+      "nativeConnectionAttempts": 1,
+      "registeredRunsAtCreate": [
+        0
+      ],
+      "released": true,
+      "exited": true,
+      "ports": 0,
+      "pending": 0,
+      "runCount": 0
+    },
+    {
+      "scenario": "saved-ble-denied",
+      "fixturePid": 86139,
+      "nativeConnectionAttempts": 0,
+      "registeredRunsAtCreate": [],
+      "released": true,
+      "exited": true,
+      "ports": 0,
+      "pending": 0,
+      "runCount": 0
+    },
+    {
+      "scenario": "saved-ble-ping",
+      "fixturePid": 86546,
+      "nativeConnectionAttempts": 1,
+      "registeredRunsAtCreate": [
+        1
+      ],
+      "released": true,
+      "exited": true,
+      "ports": 0,
+      "pending": 0,
+      "runCount": 1
+    }
+  ],
+  "finalInterop": {
+    "projectionCounts": [
+      1,
+      2,
+      4,
+      5,
+      1
+    ],
+    "expectedNonzeroExits": [
+      {
+        "role": "AOT draft list",
+        "pid": 9426,
+        "code": 69
+      },
+      {
+        "role": "dev2 draft list",
+        "pid": 9780,
+        "code": 74
+      },
+      {
+        "role": "AOT datagram ping",
+        "pid": 9924,
+        "code": 64
+      },
+      {
+        "role": "AOT draft list",
+        "pid": 10084,
+        "code": 69
+      },
+      {
+        "role": "dev2 draft list",
+        "pid": 10562,
+        "code": 74
+      },
+      {
+        "role": "AOT datagram ping",
+        "pid": 10717,
+        "code": 64
+      }
+    ]
+  },
+  "hostUsb": "NOT_RUN",
+  "hostBle": "NOT_RUN"
+}

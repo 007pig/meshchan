@@ -3054,7 +3054,9 @@ with (patch.object(b, 'check_app'),
         app, cli = b.product_paths(self.out)
         for bundle in (app, cli):
             bundle.mkdir(parents=True);(bundle/'payload').write_bytes(b'compiled product')
-        (cli/'lib').mkdir(mode=0o755)
+        (cli/'lib').mkdir()
+        # Pin the recorded mode even when the caller uses a private umask.
+        (cli/'lib').chmod(0o755)
         lock = self.root/'pubspec.lock'
         lock.write_text('locked fixture')
         before = {'source.dart': digest(self.root/'source.dart'), 'pubspec.lock': digest(lock)}

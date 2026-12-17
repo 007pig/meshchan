@@ -326,7 +326,7 @@ def scan_business(data, markers, *, ble):
         scan([*row[:4], parameters, *row[5:]], markers, f'stored_profiles[{index}]')
 
 
-def ping_shape(configuration, result, cleanup, ble):
+def ping_shape(configuration, result, cleanup, ble, *, app_tcp=False):
     def keys(item, names):
         require(set(item) == set(names.split()), 'Unexpected Ping projection fields')
     budgets = dict(requestTimeoutSeconds=2 if ble else 7,
@@ -352,11 +352,11 @@ def ping_shape(configuration, result, cleanup, ble):
             and all(result['send'][k] is True for k in ('localOkObserved', 'deviceAcceptanceConfirmed')),
             'Unconfirmed Ping')
     scope = dict(state='succeeded', failures=[])
-    host = dict(state='not_required', failures=[]) if ble else scope
+    host = dict(state='not_required', failures=[]) if ble or app_tcp else scope
     same(cleanup, dict(aggregate='succeeded', core=scope, hostSubscriptions=host), 'Ping cleanup')
 
 
-def projections(data, markers, page, details, export, legacy=None):
+def projections(data, markers, page, details, export, legacy=None, *, app_tcp=False):
     """Match all three bounded projections, including every historical failure."""
     for output in (page, details, export):
         scan(output, markers)
@@ -377,7 +377,7 @@ def projections(data, markers, page, details, export, legacy=None):
             same([item, detail], legacy[rid], 'Legacy History changed')
             continue
         require(op == 'ping' and config['operation'] == result['operation'] == op, 'Expected Ping')
-        ping_shape(config, result, cleanup, legacy is None)
+        ping_shape(config, result, cleanup, legacy is None, app_tcp=app_tcp)
         result.pop('operation')
         config.pop('operation')
         for scope in ('core', 'hostSubscriptions'):

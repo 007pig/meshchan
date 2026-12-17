@@ -12,6 +12,13 @@ original image. The commands below describe the repository checkout, which
 keeps that version string and adds explicit direct TCP to the six Companion
 commands. [Phase 2B source delivery](releases/phase-2b-delivery.md)
 
+With [2D source](releases/phase-2d-delivery.md), opening business storage
+upgrades a schema 1 directory to schema 2. Back up the entire closed directory
+first. The CLI ignores the App's last-used connection. Supply an explicit
+endpoint for each Companion operation. Direct `info` and `watch`, along with
+`ports` and `port-check`, still work without opening business storage.
+CLI JSON and NDJSON schema versions and the summary format remain at 1.
+
 The CLI includes the 1A `ports`, `port-check`, `info`, and `watch` diagnostics
 and the 1B.7 finite `datagram send/listen/ping/respond` commands. 1B.8 adds
 [shared serial-byte source/AOT acceptance](testing.md#datagram-cross-layer-coverage-audit-1b8)

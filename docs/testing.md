@@ -1,5 +1,12 @@
 # Hardware-free testing
 
+For saved connections, follow the [2D.9 acceptance record](validation/phase-2d9-integration-regression.md)
+and [reproduction steps](validation/phase-2d9-integration-regression.md#reproduce).
+Use separate closed copies for Core, App/CLI interoperability and the signed
+guest upgrade. Keep the guest peer on guest loopback. The empty History TCP
+gate is a separate process test. USB-08 requires a host Mac and a path
+explicitly selected for the current task. See the [user handoff](releases/phase-2d-delivery.md).
+
 The Link suite discovers the Phase 2B.2 TCP adapter, Session, finite task,
 and reply ownership tests. The network fixtures bind IPv4 loopback on
 system-assigned ports. Deterministic tests control backpressure and the

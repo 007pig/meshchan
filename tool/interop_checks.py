@@ -7,7 +7,8 @@ import re
 import sqlite3
 
 from check_schema_compatibility import database_files, rows
-from schema1_samples import HISTORICAL_PAYLOADS, PRODUCERS, canonical, require, snapshot, validate
+from schema1_samples import (HISTORICAL_PAYLOADS, PRODUCERS, canonical, hex_dump_pattern,
+                             require, snapshot, validate)
 
 DB = 'meshchan.sqlite'
 NAME = 'Interop endpoint A'
@@ -18,6 +19,7 @@ BLE_ROUTE_HEX = 'be91dc4f'
 PRIVATE_HEX = ('003c3eff', '00f9e3a8b7c1fe', BLE_ROUTE_HEX, *HISTORICAL_PAYLOADS)
 PRIVATE_SEQUENCES = tuple(bytes.fromhex(marker) for marker in PRIVATE_HEX)
 PRIVATE_BYTES = tuple(map(tuple, PRIVATE_SEQUENCES))
+PRIVATE_HEX_DUMP = hex_dump_pattern(PRIVATE_HEX)
 # A truncated frame may contain the entire private sequence but no closing bracket.
 PRIVATE_DECIMAL = re.compile(
     r'(?:\[|,)\s*(?:' + '|'.join(r'\s*,\s*'.join(map(str, raw)) for raw in PRIVATE_BYTES)
@@ -221,7 +223,8 @@ def scan(value, markers, path='diagnostics'):
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, str):
         scan_markers(value, markers, path)
-        require(not PRIVATE_DECIMAL.search(value), 'Raw content at ' + path)
+        require(not PRIVATE_DECIMAL.search(value) and not PRIVATE_HEX_DUMP.search(value),
+                'Raw content at ' + path)
         require(not NUMERIC_ASSIGNMENT.search(value), 'Private field at ' + path)
         for _, fragment in diagnostic_fragments(value):
             scan(fragment, markers, path + '.json')
@@ -282,7 +285,7 @@ def scan_log(text, markers, path='diagnostics'):
         previous = offset
         scan(fragment, markers, f'{path} line {number}')
     # Give structured diagnostics precedence so errors retain the opening line.
-    if match := PRIVATE_DECIMAL.search(text):
+    if match := PRIVATE_DECIMAL.search(text) or PRIVATE_HEX_DUMP.search(text):
         number = text.count('\n', 0, match.start()) + 1
         raise ValueError(f'Raw content at {path} line {number}')
     if match := NUMERIC_ASSIGNMENT.search(text):

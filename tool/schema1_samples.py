@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -22,7 +23,16 @@ PRODUCERS = {'dev2': (BASELINE, '0.1.0-dev.2'), 'pr79': (PR79, '0.1.0-rc.1')}
 HARNESS = ['apps/meshctl/tool/datagram_acceptance.dart',
            'apps/meshctl/test/support/datagram_acceptance_scenarios.dart']
 BODY = 'legacy 中文😀\r\nbody'
-HISTORICAL_PAYLOADS = ('0011133C3E80FF', '001180FF')  # Send and bounded Listen.
+# Send, bounded Listen and the ordinary chat frame received during Listen.
+HISTORICAL_PAYLOADS = ('0011133C3E80FF', '001180FF', b'PRIVATE_CHAT'.hex())
+
+
+def hex_dump_pattern(markers):
+    pairs = (bytes.fromhex(marker).hex(' ').split() for marker in markers)
+    return re.compile(r'\b(?:' + '|'.join(r'\s+'.join(row) for row in pairs) + r')\b', re.I)
+
+
+HISTORICAL_DUMP = hex_dump_pattern(HISTORICAL_PAYLOADS)
 
 
 def require(condition, message):
@@ -146,6 +156,7 @@ def safe(value, profiles):
                 walk(child)
         elif isinstance(item, str):
             require(item.upper() != 'A7', 'Raw route path')
+            require(not HISTORICAL_DUMP.search(item), 'Private History value')
         elif isinstance(item, list):
             for child in item:
                 walk(child)

@@ -180,6 +180,22 @@ class InteropTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 check.scan_log('worker: ' + value, check.PRIVATE_HEX)
 
+    def test_ordinary_chat_and_spaced_hex_frames(self):
+        chat = b'PRIVATE_CHAT'
+        frame = bytes.fromhex('3E 17 00 11 00 00 00 00 00 00 00 00 00 00') + chat
+        for value in (chat.hex(), str(list(chat)), base64.b64encode(chat).decode(),
+                      frame.hex(' '), base64.b64encode(frame).decode(),
+                      '3C 0D 00 3E 03 01 A7 34 12 00 11 13 3C 3E 80 FF',
+                      '00 f9 E3 a8 b7 c1 fe', 'BE\t91\nDC  4F'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'diagnostics line 2') as caught:
+                    check.scan_log('loading\nframe: ' + value, check.PRIVATE_HEX)
+                self.assertNotIn(value, str(caught.exception))
+                with self.assertRaises(ValueError):
+                    check.scan({'detail': value}, check.PRIVATE_HEX)
+        for safe in ('00 f9 e3 a8 b7 c1 ff', '1BE 91 DC 4F', 'BE 91 DC 4F0'):
+            check.scan_log(safe, check.PRIVATE_HEX)
+
     def test_ble_selection_token_in_messages(self):
         token = 'AbCdEfGhIjKlMnOpQrStUvWx.1'
         for scan in (check.scan, check.scan_log):

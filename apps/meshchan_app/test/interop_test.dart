@@ -150,6 +150,9 @@ Future<void> _render(
     '001180ff',
     '[0,17,128,255]',
     'ABGA/w==',
+    '505249564154455f43484154',
+    'UFJJVkFURV9DSEFU',
+    '00 f9 e3 a8 b7 c1 fe',
     'runNonce: ${List<int>.generate(16, (index) => index)}',
     'fenceDispatchAddress: 83217391',
     'Fence dispatch address: 0x4F5CAAF',
@@ -213,7 +216,19 @@ void main() {
       [0, 249, 227, 168, 183, 193, 254],
       [190, 145, 220, 79],
       [0, 17, 19, 60, 62, 128, 255],
+      utf8.encode('PRIVATE_CHAT'),
     ]);
+    expect(containsPrivate('00 f9 E3 a8 b7 c1 fe'), isTrue);
+    expect(containsPrivate('BE\t91\nDC  4F'), isTrue);
+    expect(
+      containsPrivate('3C 0D 00 3E 03 01 A7 34 12 00 11 13 3C 3E 80 FF'),
+      isTrue,
+    );
+    expect(containsPrivate('00 f9 e3 a8 b7 c1 ff'), isFalse);
+    expect(containsPrivate('1BE 91 DC 4F'), isFalse);
+    expect(containsPrivate('BE 91 DC 4F0'), isFalse);
+    expect(containsPrivate('UFJJVkFURV9DSEFU'), isTrue);
+    expect(containsPrivate(utf8.encode('PRIVATE_CHAT').toString()), isTrue);
     for (final value in [
       'ADw+/w==',
       'ADw-_w',

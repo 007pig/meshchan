@@ -4,7 +4,7 @@ December 17, 2026 · [Frozen cases](../releases/phase-2d-plan.md#acceptance-matr
 [Upgrade guide and handoff](../releases/phase-2d-delivery.md)
 
 **Partial acceptance.** The ordinary signed guest upgrade and the software
-gates below passed. USB-08 and the current physical BLE control are NOT_RUN.
+gates below passed, as did USB-08 on the host. The current physical BLE control remains NOT_RUN.
 BLE-10 is a historical review. No positive ordinary BLE qualification,
 remote quiescence, deployment acceptance or new distribution follows.
 
@@ -163,7 +163,7 @@ an invalidated choice.
 | USE-01 | PASS D/F manual TCP, [saved widgets][saved] and [BLE widgets][ble-ui]. Same endpoint and Save as new preserved the prior pointer. USB/BLE temporary choices came from controlled current lists. |
 | USB-02 | PASS I plus USB-02 and saved widgets. One controlled enumeration and one committed click produced the seed with zero Opens or recordings. On restart exact path pending, no selected target or enumeration. |
 | USB-04 | PASS [USB-04][usb]. Delete the selected row even with a same-path spare. Matching pointer cleared atomically. Normal restart restored neither target, source nor candidate. Native deletion NOT_RUN. |
-| USB-08 | NOT_RUN on the host. See [host acceptance](#host-acceptance). |
+| USB-08 | PASS on the host with Companion USB v1.19.0-a292187. See [host acceptance](#host-acceptance). |
 | TCP-02 | PASS B → C → D. Original host and port pending. Check and Start unavailable for prefill. Reapplication required. |
 | TCP-04 | PASS G → H and [TCP tests][tcp]. After selected deletion the list and matching pointer cleared. Reopening yielded no prefill or target. |
 | TCP-07 | PASS injected unreachable domain. Save, restore and apply reached zero resolver/connector entries. One connector entry per explicit domain Check. Safe failure, prior successful information and committed selection survived. Gate reusable, zero recordings. |
@@ -352,24 +352,54 @@ publication interval. Test-only receipts and editor captures remain local.
 
 ## Host acceptance
 
-**USB-08 NOT_RUN.** No exact Companion path was designated in this task.
-No host enumeration or connection was attempted. Native counts and
-serial ownership are unknown for normal Check, active Cancel and active
-Quit. [1D.6](phase-1d6-device-check.md#physical-usb-outcomes) covers older
-Release successes and Debug failures. Those checks predate saved restore.
+**USB-08 PASS, December 17 follow-up.** The original run lacked a
+designated path. The operator then specified an exact callout path and
+reported flashing official Companion USB 1.19. At checkout `d327a98` the
+complete ordinary Release above passed strict all-architecture verification
+at `W/usb08/Meshchan.app` with both hashes unchanged. All three launches
+used that directory's parent as cwd and the same new private database.
+Follow [host setup](../development.md#reusable-macos-gui-fixture-and-input-setup)
+and [finite checks](../testing.md#finite-device-checks-1d6). Run once per
+session, waiting for normal exit before each independent read.
 
-To finish 2D, use [host setup](../development.md#reusable-macos-gui-fixture-and-input-setup)
-and [finite checks](../testing.md#finite-device-checks-1d6) with Computer
-Use on the designated Mac. Use a fresh private directory and the complete
-verified App. Confirm the operator's exact path in a fresh list, quit,
-check the pointer and reopen pending. Refresh and click that precise path.
-Stop on missing, stale or failed results. Obtain successful initialization
-and close. In two new live attempts observe the active port before Cancel
-and before normal Quit respectively. Retain attempt IDs, observer and
-Session cleanup, port release, subsequent acquisition, shutdown receipt
-and OS exit. Reopen independently for zero added runs and unchanged
-pointer, then in the App for fresh confirmation. A missed active window
-requires another authorized attempt.
+```bash
+cd "$W/usb08"
+"$PWD/Meshchan.app/Contents/MacOS/Meshchan" --data-dir="$PWD/fixture"
+sqlite3 -readonly fixture/meshchan.sqlite 'PRAGMA quick_check; PRAGMA foreign_key_check; SELECT count(*) FROM stored_connections; SELECT id, name, transport, port_path, id=connection_id FROM stored_connections, stored_selection; SELECT count(*) FROM stored_runs;'
+```
+
+Computer Use drove the host Device window. PID 61234 started with no
+ports listed. Refresh returned four entries. The operator-designated one
+was a USB JTAG/serial debug unit (VID 12346, PID 4097). Manual selection
+and **Save manual settings as new** created 0819. Open invalidated the
+list. A second Refresh left the target empty until **Use port** on the
+exact path. The App showed Selected for this session. Command+Q released
+ownership. PID 64624 restored the name and path with no ports listed or
+opened and no target. Only after Refresh and another explicit exact click
+was Check available. These are UI observations, without native call tracing.
+
+| Check on PID 64624 | Request / initialization / startup | Observation (UTC) |
+| --- | --- | --- |
+| 1 · normal | 5 s / 15 s / 0 ms | At 09:24:31 the App reported Heltec V4.3 OLED, v1.19.0-a292187, build 03-Dec-2026, protocol code 14 and app target 3. Closed, Cancel false, Session and host observer cleanup succeeded. The short open fell between samples. The next Check acquired the port. |
+| 2 · Cancel | 5 s / 90 s / 60000 ms | Initializing, both cleanups pending, FD 16u observed at 09:25:12. Cancel check applied to Check 2. Canceled during initialization, closed, both cleanups succeeded, handle absent at 09:25:27. |
+| 3 · normal Quit | 5 s / 90 s / 60000 ms | Reacquired FD 16u at 09:25:40. Still initializing with both cleanups pending immediately before Command+Q. Normal ready shutdown, OS exit 0 and no serial owner before reopening. The shutdown receipt reports aggregate release, without a separate terminal UI result for each cleanup. |
+
+Only the in-session GUI options changed for checks 2 and 3. A parallel
+`lsof -nP -a -p "$pid" /dev/cu.…` loop sampled the designated node with
+a 250 ms sleep. Its last sample was active before exit. Separate callout
+and dial-in handle checks found no owner before PID 67317 or after its
+exit. That last launch again showed 0819, the same saved path, no listing,
+no target and no enabled Check. It exited via Command+Q.
+
+Each PID exited with status 0, ready, resources released, worker exited,
+owner released, zero pending requests and zero receive ports. After each
+OS exit the read above returned ok, no foreign key errors, one USB row,
+the same ID and matching pointer, and zero runs. All three projections
+matched byte for byte. No inbox read, RF test, settings change or firmware
+authentication was performed. The private sibling archive `usb08.tar.gz`
+(SHA-256 `194091639019691416ae346e58b7654568edaecf83a0672d93f108864174ebb4`)
+contains the full bundle, process arguments, logs, port samples, closed
+fixture, readbacks and transcribed UI observations.
 
 **Current ordinary BLE hardware NOT_RUN.** No current physical test
 target and scan authorization were supplied. Discovery, authorization,

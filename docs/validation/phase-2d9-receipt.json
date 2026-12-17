@@ -305,6 +305,33 @@
       }
     ]
   },
-  "hostUsb": "NOT_RUN",
-  "hostBle": "NOT_RUN"
+  "hostUsb": "PASS",
+  "hostBle": "NOT_RUN",
+  "hostUsbEvidence": {
+    "pids": [
+      61234,
+      64624,
+      67317
+    ],
+    "model": "Heltec V4.3 OLED",
+    "reportedFirmware": "v1.19.0-a292187",
+    "attempts": [
+      "initializedAndClosed",
+      "canceledWhileInitializing",
+      "quitWhileInitializing"
+    ],
+    "activeHandleObserved": [
+      null,
+      true,
+      true
+    ],
+    "normalExits": 3,
+    "matchingSelection": true,
+    "runCounts": [
+      0,
+      0,
+      0
+    ],
+    "pendingOnBothRestarts": true
+  }
 }

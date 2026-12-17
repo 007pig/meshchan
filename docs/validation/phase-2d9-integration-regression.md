@@ -3,10 +3,17 @@
 December 17, 2026 · [Frozen cases](../releases/phase-2d-plan.md#acceptance-matrix) ·
 [Upgrade guide and handoff](../releases/phase-2d-delivery.md)
 
-**Partial acceptance.** The ordinary signed guest upgrade and the software
-gates below passed, as did USB-08 on the host. The current physical BLE control remains NOT_RUN.
-BLE-10 is a historical review. No positive ordinary BLE qualification,
-remote quiescence, deployment acceptance or new distribution follows.
+**Phase 2D is complete within its defined scope.** The signed App upgrade
+in the guest, storage interoperability, TCP loopback, software regression
+tests and [USB-08 on the host](#host-acceptance) passed.
+
+The ordinary worker passed BLE-08 in software. The conditional refusal
+check on physical BLE hardware remains `NOT_RUN` because this run lacked
+scan authorization and a designated BLE target. BLE-10 passed as a
+[historical review](#historical-review). Phase 2F retains the physical
+qualification work, including successful Check and recording in the
+ordinary App. These results establish neither remote command completion
+nor deployment readiness. No new build was distributed.
 
 [Run ledger and corrections](#run-ledger-and-corrections) ·
 [Machine-readable observations](phase-2d9-receipt.json)

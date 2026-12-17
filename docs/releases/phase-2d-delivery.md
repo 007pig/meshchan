@@ -1,6 +1,7 @@
 # Phase 2D saved connections and data upgrade
 
-**Source handoff, December 17, 2026.** This checkout adds saved USB, TCP
+**Phase 2D is complete within its defined scope as of December 17, 2026.**
+This checkout adds saved USB, TCP
 and BLE configurations to the macOS App. The public [Build 10](../../README.md)
 was built from `c5cd502` and predates these changes. Both can display
 `0.1.0-rc.1+10`. Check the source or distribution record before upgrading.
@@ -65,11 +66,22 @@ establish that a remote command has ended.
   and summaries. The App shows the saved preset ID in run details. CLI
   History and default export omit that ID. Treat summaries as private.
 
-## Remaining acceptance and owners
+## Acceptance and handoff
+
+[USB-08 passed](../validation/phase-2d9-integration-regression.md#host-acceptance)
+on a Heltec V4.3 OLED reporting v1.19.0-a292187. After restart the App
+required explicit port confirmation. Check, active Cancel and active Quit
+preserved the saved selection and added no recordings.
+
+The ordinary BLE worker refused Check and Start as expected in software.
+The conditional hardware refusal check remains `NOT_RUN` for this build.
+It requires scan authorization and an identifiable test device. The
+[historical BLE review](../validation/phase-2d9-integration-regression.md#historical-review)
+preserves the earlier hardware limits. Successful BLE Check and recording
+in the ordinary App remain unverified on hardware.
 
 | Owner | Work and evidence required |
 | --- | --- |
-| 2D maintainer and host operator | [USB-08 passed](../validation/phase-2d9-integration-regression.md#host-acceptance) on a Heltec V4.3 OLED reporting v1.19.0-a292187. Saved restore, explicit port confirmation, Check, active Cancel and active Quit preserved the selection with zero recordings. The current ordinary BLE hardware control still needs an authorized scan and designated target. |
 | 2E runtime | Design reconnect, retry with backoff, in-flight switching and worker recovery. Keep generation and attempt identity through Prepare, Commit, cancellation and release. Separate current selection, admission and the captured target. Preserve an admitted mapping through cleanup. Confirm observer, transport, gate and owner release independently. Establish remote command disposition and attribution or discard of late replies before admitting replacements. |
 | 2F release and hardware | Give changed distributables a new build number and follow the [engineering release workflow](../development.md#release-tooling). Cover more boards and firmware, pairing, actual disconnect, notification and TX Read boundaries, and ordinary BLE Check and first recorded Start with qualified evidence. Verify connected Cancel, Quit, recovery, History and export. Keep the [2C limits](phase-2c-delivery.md#handoff) and historical waiver scoped to their original trials. |
 

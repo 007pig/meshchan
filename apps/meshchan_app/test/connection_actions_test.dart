@@ -615,6 +615,12 @@ void main() {
               : ConnectionAction.holdReply,
         );
         await f.apply();
+        if (phase == 'after commit') {
+          // Leave the reply pending just inside the request deadline.
+          await tester.pump(
+            f.runtime.deadline - const Duration(milliseconds: 1),
+          );
+        }
       }
       await f.receive(phase == 'before commit' ? 'waiting' : 'held');
       await f.ui.click(find.byKey(const ValueKey('use-manual')));

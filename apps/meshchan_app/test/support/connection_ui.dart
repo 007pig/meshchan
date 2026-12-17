@@ -47,7 +47,9 @@ final class ConnectionUi {
     final elapsed = Stopwatch()..start();
     do {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-      await tester.pump(const Duration(milliseconds: 16));
+      // Real isolate latency must not consume the fake request deadline.
+      // Tests that exercise timeouts advance the clock explicitly.
+      await tester.pump();
       if (done()) {
         await tester.pump();
         return;

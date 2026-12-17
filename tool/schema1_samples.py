@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -22,6 +23,17 @@ PRODUCERS = {'dev2': (BASELINE, '0.1.0-dev.2'), 'pr79': (PR79, '0.1.0-rc.1')}
 HARNESS = ['apps/meshctl/tool/datagram_acceptance.dart',
            'apps/meshctl/test/support/datagram_acceptance_scenarios.dart']
 BODY = 'legacy 中文😀\r\nbody'
+HISTORICAL_TEXT = ('synthetic-1b8', 'PRIVATE_CHAT')
+# Send, bounded Listen and the ordinary chat frame received during Listen.
+HISTORICAL_PAYLOADS = ('0011133C3E80FF', '001180FF', b'PRIVATE_CHAT'.hex())
+
+
+def hex_dump_pattern(markers):
+    pairs = (bytes.fromhex(marker).hex(' ').split() for marker in markers)
+    return re.compile(r'\b(?:' + '|'.join(r'\s+'.join(row) for row in pairs) + r')\b', re.I)
+
+
+HISTORICAL_DUMP = hex_dump_pattern(HISTORICAL_PAYLOADS)
 
 
 def require(condition, message):
@@ -29,17 +41,23 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def prepare(source, name, dart):
-    commit, version = PRODUCERS[name]
+def extract_source(source, name):
+    commit, _ = PRODUCERS[name]
     harness = LEGACY_HARNESS if commit == BASELINE else commit
     source.mkdir()
     archives = [[commit]]
     if commit == BASELINE:
         archives.append([harness, *HARNESS])
     for args in archives:
-        data = subprocess.check_output(['git', 'archive', *args], cwd=ROOT)
+        data = subprocess.check_output(['git', 'archive', *args], cwd=ROOT, timeout=60)
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
             archive.extractall(source, filter='data')
+    return harness
+
+
+def prepare(source, name, dart):
+    commit, version = PRODUCERS[name]
+    harness = extract_source(source, name)
     subprocess.run([dart, 'pub', 'get', '--enforce-lockfile'], cwd=source, check=True,
                    stdout=subprocess.DEVNULL)
     return dict(commit=commit, appVersion=version, harnessCommit=harness,
@@ -139,12 +157,13 @@ def safe(value, profiles):
                 walk(child)
         elif isinstance(item, str):
             require(item.upper() != 'A7', 'Raw route path')
+            require(not HISTORICAL_DUMP.search(item), 'Private History value')
         elif isinstance(item, list):
             for child in item:
                 walk(child)
 
     walk(value)
-    markers = ['synthetic-1b8', '0011133C3E80FF', 'PRIVATE_CHAT', BODY]
+    markers = [*HISTORICAL_TEXT, *HISTORICAL_PAYLOADS, BODY]
     markers.extend(v for p in profiles for v in p[:3] if v)
     encoded = json.dumps(value, ensure_ascii=False).lower()
     require(not any(json.dumps(m, ensure_ascii=False)[1:-1].lower() in encoded

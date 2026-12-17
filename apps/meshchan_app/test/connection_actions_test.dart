@@ -99,6 +99,34 @@ class _Actions {
     () => !editor.pending && !editor.loading && runtime.pendingCount == 0,
   );
 
+  Future<void> beforeRetry(LocalId pointer, String message) async {
+    expect(find.text(message), findsOneWidget);
+    final target = session.target;
+    final source = session.source;
+    final candidate = session.candidate?.id;
+    final rows = await tester.runAsync(() => session.list());
+    expect(rows!.items, hasLength(2));
+    for (final id in [a, b]) {
+      final row = rows.items.singleWhere((record) => record.id == id);
+      final tcp = row.content as TcpConnectionContent;
+      expect(tcp.name == _endpoint.name, isTrue);
+      expect(tcp.host == _endpoint.host, isTrue);
+      expect(tcp.port == _endpoint.port, isTrue);
+    }
+    expect((await tester.runAsync(session.lastUsed))!.id == pointer, isTrue);
+    expect(session.target == target, isTrue);
+    expect(session.source == source, isTrue);
+    expect(session.candidate?.id == candidate, isTrue);
+    send(ConnectionAction.counts);
+    await receive([0, 0]);
+    send(ConnectionAction.usbCounts);
+    await ui.until(() => replies.isNotEmpty);
+    final counts = replies.removeAt(
+      0,
+    ) as ({int enumerations, int confirmations, int commits, int records});
+    expect(counts.records, 0);
+  }
+
   Future<void> pauseWorkerOnly() async {
     send(ConnectionAction.delayPauseSnapshot);
     await tester.runAsync(() => runtime.request(const PauseAdmission()));
@@ -180,6 +208,11 @@ void main() {
       expect(f.editor.notice, endsWith('Try again.'));
       badMarkerCheck(f.editor.notice);
       expect(f.session.page!.items, hasLength(2));
+      f.blocked();
+      await f.beforeRetry(
+        f.a,
+        'Save failed (storage_write_failed). Try again.',
+      );
       f.send(ConnectionAction.failList);
       await f.ui.tap('save');
       await f.idle();
@@ -209,6 +242,10 @@ void main() {
     expect(f.session.phase, ConnectionPhase.pending);
     expect(f.session.failure?.core, CoreErrorCode.storageWriteFailed);
     f.blocked();
+    await f.beforeRetry(
+      f.a,
+      'The local update failed. Review the saved values and try again.',
+    );
     await f.select();
     await f.finish(f.b);
   });
@@ -271,6 +308,10 @@ void main() {
         expect(f.session.source, source);
         expect(f.editor.notice, contains('failed'));
         badMarkerCheck(f.editor.notice);
+        await f.beforeRetry(
+          f.b,
+          '${delete ? "Delete" : "Save"} failed (storage_write_failed). Try again.',
+        );
         f.send(ConnectionAction.holdReply);
         if (delete) {
           await f.mutate(delete: true);
@@ -574,6 +615,12 @@ void main() {
               : ConnectionAction.holdReply,
         );
         await f.apply();
+        if (phase == 'after commit') {
+          // Leave the reply pending just inside the request deadline.
+          await tester.pump(
+            f.runtime.deadline - const Duration(milliseconds: 1),
+          );
+        }
       }
       await f.receive(phase == 'before commit' ? 'waiting' : 'held');
       await f.ui.click(find.byKey(const ValueKey('use-manual')));
@@ -644,7 +691,10 @@ void main() {
 }
 
 void badMarkerCheck(String? message) {
-  expect(message, isNot(contains('PRIVATE-25')));
-  expect(message, isNot(contains('Secret.Invalid')));
-  expect(message, isNot(contains('private-path')));
+  expect(message, isNotNull);
+  expect(
+    ['PRIVATE-25', 'Secret.Invalid', 'private-path'].any(message!.contains),
+    isFalse,
+    reason: 'Unexpected private value in the editor notice.',
+  );
 }

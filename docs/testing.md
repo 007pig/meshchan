@@ -1411,6 +1411,13 @@ checks explicit future/corrupt-file rejection and preservation. Existing recover
 retention and native ownership/process suites remain the detailed contract gate.
 The controlled fixture is not a product import or backup facility.
 
+For Phase 2D.8, follow the [two-producer product matrix](validation/phase-2d8-storage-interop-privacy.md#reproduce).
+Run `tool/check_phase2d_interop.py` with verified originals, a new copy destination,
+the compatibility build and its archived dev.2 CLI, and closed saved BLE fixtures.
+It exercises both first owners, rollback, older-client refusal, a recorded TCP
+Ping and real-store widgets. The ordinary App suite skips that widget case
+without the driver's private expectations. Keep the evidence outside Git.
+
 The 1C.9 delivery-tool review adds `tool/delivery_environment_test.py`. It sends
 an explicit environment to a real child, checks that compatibility passes its
 prepared environment, exercises relative smoke evidence paths across different

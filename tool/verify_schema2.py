@@ -38,7 +38,7 @@ def verify_v2(directory, baseline=None, expected_schema=None):
     return schema
 
 
-def replay(cli, directory, folder):
+def replay(cli, directory, folder, *, invoke=None):
     history = json.loads((folder / 'history.json').read_bytes())
     export = json.loads((folder / 'export.json').read_bytes())
     ids = [row['runId'] for row in history['page']['items']]
@@ -46,12 +46,18 @@ def replay(cli, directory, folder):
     require(queries == history['queries'], 'Unexpected historical queries')
     for query, expected in zip(queries, [history['page'], *history['details'], export], strict=True):
         start = datetime.now(UTC)
-        process = subprocess.run([cli, '--data-dir', directory, 'history', *query],
-                                 capture_output=True, check=True)
+        if invoke is None:
+            process = subprocess.run([cli, '--data-dir', directory, 'history', *query],
+                                     capture_output=True, check=True, timeout=60)
+            actual = json.loads(process.stdout)
+            if query == ['export']:
+                closed(json.loads(process.stderr))
+            else:
+                require(not process.stderr, 'Unexpected History diagnostic')
+        else:
+            actual = invoke(['history', *query])
         end = datetime.now(UTC)
-        actual = json.loads(process.stdout)
         if query == ['export']:
-            closed(json.loads(process.stderr))
             instant = datetime.fromisoformat(actual['exportedAt'])
             require(start <= instant <= end, 'Stale export timestamp')
             actual, expected = comparable(actual), comparable(expected)

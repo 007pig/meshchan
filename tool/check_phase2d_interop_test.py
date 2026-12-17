@@ -485,6 +485,36 @@ class InteropTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Invalid local preset endpoints'):
                 check.scan_business(data, [], ble=False)
 
+    def test_historical_route_is_private_outside_local_preset(self):
+        for value in ('worker: {pathHex: A7}', 'Route path: a7', 'Path: [167]',
+                      'route=0xA7', 'Path hex: A7', '{"path":"A7"}'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Private field'):
+                check.scan_log(value, [])
+        for value in ({'pathHex': 'A7'}, {'path_hex': 'a7'}, {'path': [167]}, {'path': 'A7'}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'Private field'):
+                check.scan(value, [])
+        for safe in ('Run ID: a7b52da7', 'Run ID: A7', 'Route path bytes: 1', 'Path: A70'):
+            check.scan_log(safe, [])
+        check.scan(dict(route=dict(routeDescriptor=1, pathByteCount=1)), [])
+        preset = dict(operation='send', route=dict(routeDescriptor=1, path=[167]))
+        row = ['id', 'preset', None, 'send', json.dumps(preset), 0]
+        check.scan_business(dict(stored_drafts=[], stored_settings=[], stored_runs=[],
+                                 stored_profiles=[row]), [], ble=False)
+
+    def test_empty_selection_widgets_reject_historical_text(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            matrix = Matrix(SimpleNamespace(evidence_root=root, flutter='flutter'))
+            for name in ('dev2', 'pr79'):
+                matrix.widget[str(root / name)] = dict(history=[], forbidden=[check.NAME, check.HOST])
+            with (patch.object(check, 'state', return_value=dict(stored_profiles=[])),
+                  patch.object(matrix, 'run', return_value=('+2: All tests passed!', ''))):
+                matrix.widgets()
+            for facts in json.loads((root / 'widget.json').read_text()).values():
+                for marker in ('PRIVATE_CHAT', 'synthetic-1b8'):
+                    with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, 'Private marker'):
+                        check.scan_log('detail: ' + marker, facts['forbidden'])
+
     def test_ble_route_is_local_to_preset_parameters(self):
         route = dict(routeDescriptor=66, path=[190, 145, 220, 79])
         parameters = dict(operation='ping', route=route)

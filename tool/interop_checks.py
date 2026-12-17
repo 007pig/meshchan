@@ -42,7 +42,7 @@ PRIVATE_FIELDS = PRIVATE_NUMERIC_FIELDS | {
     'profileid', 'porthint', 'connectionid', 'savedid', 'lastused', 'endpoint',
     'port', 'savedport', 'tcpport', 'host', 'portpath',
     'evidence', 'payload', 'content', 'advertisedname',
-    'pathkey', 'peeridentity', 'rawframe', 'commandpathevidence',
+    'pathkey', 'pathhex', 'peeridentity', 'rawframe', 'commandpathevidence',
     'transport', 'transporttype', 'savedconnectionid',
 }
 DART_KEY = re.compile(r'\s*(\w+)\s*:')
@@ -51,7 +51,10 @@ KEY_SEPARATOR = re.compile(r'\s*:')
 # the first number after the opening bracket, even if the output is truncated.
 # Keep the expression portable to Dart's RegExp for rendered History.
 NUMERIC_LABEL = '|'.join(label.replace(' ', r'[\s_-]*') for label in PRIVATE_NUMERIC_LABELS)
+# The one-byte historical Send route is only sensitive in a route context.
+SEND_PATH = r'(?:0xA7|A7|167)'
 NUMERIC_ASSIGNMENT = re.compile(
+    rf'''\b(?:route|path)(?:[\s_-]*hex)?\b["']?(?:\s*[:=]\s*|\s+)["']?(?:\[\s*)?{SEND_PATH}\b|'''
     # selectedBleLabel appends this suffix. Keep ordinary "Scan 42 devices" valid.
     r'·\s*scan\s+\d+\b|'
     # BLE discovery rows may omit the name or signal. The separator also
@@ -212,7 +215,12 @@ def scan(value, markers, path='diagnostics'):
     if isinstance(value, dict):
         for i, (key, child) in enumerate(value.items()):
             scan(key, markers, f'{path}.key[{i}]')
-            require(key.lower().replace('_', '') not in PRIVATE_FIELDS, f'Private field at {path}[{i}]')
+            field = key.lower().replace('_', '')
+            require(field not in PRIVATE_FIELDS, f'Private field at {path}[{i}]')
+            if field in ('path', 'route'):
+                raw = child == [167] or child == 167 or (
+                    isinstance(child, str) and re.fullmatch(SEND_PATH, child, re.I))
+                require(not raw, f'Private field at {path}[{i}]')
             scan(child, markers, f'{path}[{i}]')
     elif isinstance(value, (list, tuple)):
         for i, child in enumerate(value):
@@ -311,6 +319,10 @@ def scan_business(data, markers, *, ble):
             same(parameters.pop('route', None),
                  dict(routeDescriptor=66, path=list(bytes.fromhex(BLE_ROUTE_HEX))),
                  'Unexpected BLE preset route')
+        elif (parameters.get('operation') == 'send'
+              and parameters.get('route') == dict(routeDescriptor=1, path=[167])):
+            # Only the historical Send preset may retain this raw path.
+            parameters.pop('route')
         scan([*row[:4], parameters, *row[5:]], markers, f'stored_profiles[{index}]')
 
 

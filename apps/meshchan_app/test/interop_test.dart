@@ -153,6 +153,11 @@ Future<void> _render(
     '505249564154455f43484154',
     'UFJJVkFURV9DSEFU',
     '00 f9 e3 a8 b7 c1 fe',
+    'PRIVATE_CHAT',
+    'synthetic-1b8',
+    'pathHex: A7',
+    'Route path: a7',
+    'Path: [167]',
     'runNonce: ${List<int>.generate(16, (index) => index)}',
     'fenceDispatchAddress: 83217391',
     'Fence dispatch address: 0x4F5CAAF',
@@ -170,6 +175,10 @@ Future<void> _render(
     expect(containsPrivate('$text\n$line'), isTrue);
   }
   expect(containsPrivate('$text\nRun ID: AbCdEfGhIjKlMnOpQrStUvWx.1'), isFalse);
+  expect(
+    containsPrivate('$text\nRun ID: a7b52da7\nRoute path bytes: 1'),
+    isFalse,
+  );
   expect(
     containsPrivate('$text\nRun ID: 9b5938af\nPeer test ID count: d78f3b2e'),
     isFalse,

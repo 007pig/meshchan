@@ -18,8 +18,8 @@ import time
 from candidate_common import ROOT, digest, product_inputs
 from check_schema_compatibility import build_identity, database_files
 import interop_checks as check
-from schema1_samples import (HARNESS, PRODUCERS, canonical, comparable, copy_closed, extract_source, hashes,
-                             require, snapshot)
+from schema1_samples import (HARNESS, HISTORICAL_TEXT, PRODUCERS, canonical, comparable, copy_closed,
+                             extract_source, hashes, require, snapshot)
 from smoke_cli import executable
 from verify_schema2 import replay, verify_v2
 
@@ -253,7 +253,7 @@ class Matrix:
 
     def privacy(self, data):
         markers = [*PRIVATE_FIXTURE_MARKERS, check.HOST, check.NAME, *check.PRIVATE_HEX,
-                   'synthetic-1b8', 'PRIVATE_CHAT']
+                   *HISTORICAL_TEXT]
         saved, = data['stored_connections']
         markers.append(saved[0])
         port = check.saved_port_pattern(saved[5]) if saved[2] == 'tcp' else None
@@ -388,7 +388,7 @@ class Matrix:
         for facts in self.widget.values():
             facts['privateBytes'] = check.PRIVATE_BYTES
             facts['privateNumericPattern'] = check.NUMERIC_ASSIGNMENT.pattern
-            facts['forbidden'] = sorted(set(facts['forbidden']).union(check.PRIVATE_HEX))
+            facts['forbidden'] = sorted(set(facts['forbidden']).union(check.PRIVATE_HEX, HISTORICAL_TEXT))
         expected.write_text(canonical(self.widget))
         inputs = {Path(p): check.state(Path(p)) for p in self.widget}
         out, err = self.run('widgets', [self.args.flutter, 'test', '--no-pub', '--concurrency=1',

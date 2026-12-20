@@ -55,6 +55,7 @@ final class AuditedStorage implements CoreStorage {
 
   @override
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -62,6 +63,7 @@ final class AuditedStorage implements CoreStorage {
   }) {
     events.add('record');
     final op = inner.record(
+      evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,
       createTransport: () {

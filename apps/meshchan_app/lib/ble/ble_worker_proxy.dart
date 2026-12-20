@@ -223,7 +223,17 @@ final class _WorkerPreflight {
 }
 
 /// A single-use Companion transport attached to one authorized worker lease.
-final class BleWorkerProxy implements DeadlineCompanionTransport {
+final class BleWorkerProxy
+    implements DeadlineCompanionTransport, EvidenceTransport {
+  LinkEvidence? _evidence;
+
+  @override
+  void bindEvidence(LinkEvidence evidence) {
+    _evidence = evidence;
+    // The proxy can still refuse a Session request before bridge handoff.
+    evidence.deferredDispatch = true;
+  }
+
   BleWorkerProxy._(
     this._peer,
     this._grant,
@@ -254,6 +264,8 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
   final BleWorkerBridge _peer;
   final BleBridgeGrant _grant;
   final int _attempt;
+  int get attempt => _attempt;
+  int? get nativeGeneration => _nativeGeneration;
   final Duration _evidenceCutoff;
   final void Function() _onOpened;
   final void Function(int write) _onWriteDispatched;
@@ -325,6 +337,7 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     final replies = _dataReplies = ReceivePort('BLE attempt data');
     _peer._opened = this;
     replies.listen(_receiveData);
+    _evidence?.opens++;
     _peer.endpoint.ordered.send(
       BleBridgeOpen(
         grant: _grant,
@@ -396,6 +409,7 @@ final class BleWorkerProxy implements DeadlineCompanionTransport {
     );
     // The DeviceGate can only become available after this command has either
     // semantically settled or been reconciled with the actual Release.
+    _evidence?.current?.dispatch();
     _onWriteDispatched(pending.write);
     _peer.endpoint.ordered.send(message);
     _scheduleExpiry(pending);

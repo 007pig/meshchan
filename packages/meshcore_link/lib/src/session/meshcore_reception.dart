@@ -130,6 +130,7 @@ final class MeshCoreReception {
     }
     // Establish the lease, observation gate, and deadline atomically before
     // scheduling the sole initial check. A paused listener still consumes time.
+    _session.evidence?.resources[LinkResource.inbox] = ReleaseState.acquired;
     _session._reception = this;
     _state = _ReceptionState.running;
     _deadline = Timer(timerDelay(duration), () {
@@ -275,6 +276,9 @@ final class MeshCoreReception {
       return done;
     }
     _reason = reason;
+    if (identical(_session._reception, this)) {
+      _session.evidence?.resources[LinkResource.inbox] = ReleaseState.releasing;
+    }
     _state = _ReceptionState.stopping;
     _demand = false;
     _deadline?.cancel();
@@ -290,7 +294,10 @@ final class MeshCoreReception {
 
   void _finishStop() {
     if (_state != _ReceptionState.stopping || _read != null) return;
-    if (identical(_session._reception, this)) _session._reception = null;
+    if (identical(_session._reception, this)) {
+      _session._reception = null;
+      _session.evidence?.resources[LinkResource.inbox] = ReleaseState.released;
+    }
     _state = _ReceptionState.stopped;
     _done.complete(
       MeshCoreReceptionResult._(

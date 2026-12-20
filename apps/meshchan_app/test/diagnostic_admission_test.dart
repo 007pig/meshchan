@@ -46,6 +46,7 @@ final class ControlledStorage implements CoreStorage {
 
   @override
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -56,6 +57,7 @@ final class ControlledStorage implements CoreStorage {
     final result =
         operation ??
         inner.record(
+          evidence: evidence,
           parameters: parameters,
           appVersion: appVersion,
           createTransport: () {
@@ -321,6 +323,11 @@ void main() {
       StartRecordedDiagnostic(1, ble, parameters),
     );
     expect(rejected.error?.host, CoordinationFault.invalidState);
+    final intent = dispatcher.worker.attempts.lastRequest!;
+    expect(
+      (intent.runtime, intent.id, intent.operation),
+      (1, 1, DiagnosticOperation.ping),
+    );
     expect(
       dispatcher.send(diagnostic, id: rejected.id).error?.host,
       CoordinationFault.staleRequest,
@@ -367,7 +374,10 @@ void main() {
     );
     rejects(diagnostic, CoordinationFault.deviceBusy);
     expect(gate.generation, 1);
-    expect(dispatcher.send(const CancelDeviceCheck(1)).value, isA<Accepted>());
+    expect(
+      dispatcher.send(const CancelDeviceCheck(1, 1)).value,
+      isA<Accepted>(),
+    );
     await dispatcher.when(
       (s) => s.deviceCheck!.settled && s.gate == DeviceGateState.free,
     );
@@ -442,6 +452,14 @@ void main() {
                 s.deviceCheck?.info != null &&
                 s.deviceCheck!.sessionCleanup == DeviceCleanup.pending,
           );
+          final attempts = dispatcher.worker.attempts;
+          final a = attempts.latest!;
+          final observed = a.observedAt;
+          expect(observed, isNotNull);
+          expect(
+            a.link.resources[LinkResource.transport],
+            ReleaseState.releasing,
+          );
           expect(checking.deviceCheck!.info!.target, checkTarget);
           expect(checking.deviceCheck!.options, same(options));
           expect(checking.gate, DeviceGateState.occupied);
@@ -456,11 +474,13 @@ void main() {
           expect((enumerations, storage.resolves, storage.records), (0, 0, 0));
           expect(diagnosticTargets, isEmpty);
           expect(
-            dispatcher.send(const CancelDeviceCheck(1)).value,
+            dispatcher.send(const CancelDeviceCheck(1, 1)).value,
             isA<Accepted>(),
           );
           expect(dispatcher.worker.snapshot.deviceCheck!.cancelApplied, isTrue);
           expect(dispatcher.worker.snapshot.gate, DeviceGateState.occupied);
+          expect(attempts.children, 1);
+          expect(a.link.resources[LinkResource.lease], ReleaseState.acquired);
           checkClose.complete();
           final checked = await dispatcher.when(
             (s) => s.gate == DeviceGateState.free,
@@ -470,7 +490,18 @@ void main() {
           expect(checkTargets, [checkTarget]);
           expect(checkTransport.closes, 1);
 
+          final before = (
+            attempts.children,
+            storage.records,
+            a.link.submissions,
+          );
+          expect(before, (1, 0, 2));
+          expect(a.link.resources[LinkResource.lease], ReleaseState.released);
           expect(dispatcher.send(diagnostic).value, isA<Accepted>());
+          final b = attempts.latest!;
+          expect(b.key.id, a.key.id);
+          expect(b.key.kind, isNot(a.key.kind));
+          expect(b.lease, isNot(a.lease));
           await diagnosticTransport.closing.future.timeout(
             const Duration(seconds: 10),
           );
@@ -487,7 +518,7 @@ void main() {
             CoordinationFault.deviceBusy,
           );
           expect(
-            dispatcher.send(const CancelDeviceCheck(1)).value,
+            dispatcher.send(const CancelDeviceCheck(1, 1)).value,
             isA<Accepted>(),
           );
           expect(
@@ -496,11 +527,36 @@ void main() {
           );
           expect(dispatcher.worker.snapshot.gate, DeviceGateState.occupied);
           expect((enumerations, storage.resolves, storage.records), (0, 1, 1));
+          final run = b.recording!.runId;
+          expect(run, isNotNull);
+          dispatcher.worker.gate.settle(
+            a.lease,
+            released: true,
+            lateEvidence: true,
+          );
+          dispatcher.worker.gate.settle(a.lease, released: false);
+          expect(dispatcher.worker.gate.state, DeviceGateState.occupied);
+          expect(b.link.resources[LinkResource.lease], ReleaseState.acquired);
+          expect(attempts.retained, [a, b]);
+          expect(a.observedAt, observed);
+          expect(a.link.submissions, before.$3);
+          expect(a.link.unverifiedMatches, {0x16: 1, 1: 1});
+          expect(a.link.unresolvedCount, 2);
+          expect(a.outstanding, isTrue);
           diagnosticClose.complete();
           final recorded = await dispatcher.when(
             (s) => s.gate == DeviceGateState.free,
           );
           expect(recorded.operation!.fullySuccessful, isTrue);
+          expect(recorded.operation!.runId, run!.value);
+          expect(
+            (attempts.children - before.$1, storage.records - before.$2),
+            (1, 1),
+          );
+          expect(b.link.datagrams, 1);
+          expect(b.link.submissions, diagnosticTransport.sent.length);
+          expect(b.link.resources[LinkResource.lease], ReleaseState.released);
+          expect(a.link.submissions, before.$3);
           expect(recorded.lastDeviceInfo!.target, checkTarget);
           expect(diagnosticTargets, [diagnosticTarget]);
           expect(diagnosticTransport.closes, 1);
@@ -512,6 +568,100 @@ void main() {
       },
     );
   }
+
+  test('each run retains its resolved parameters across profile edits and deletion', () async {
+    final fixture = Fixture();
+    addTearDown(fixture.close);
+    final inner = await fixture.open();
+    final storage = ControlledStorage(inner);
+    final dispatcher = _AdmissionDispatcher(
+      storage,
+      fixture.directory.path,
+      enumeratePorts: () => [],
+      createCheckTransport: (_) => throw StateError('Unexpected Check'),
+      createDiagnosticTransport: (_) => DiagnosticFixtureTransport(),
+    );
+    await dispatcher.start();
+    final target = TcpTarget(host: 'owned.invalid', port: 4321);
+    final initial =
+        (await inner.resolveParameters(diagnosticRequest())).parameters
+            as PingProfileParameters;
+    final profile = await inner.profiles.save(
+      ProfileContent(name: 'Test', parameters: initial),
+    );
+    final request = PingParameterRequest(
+      profileId: profile.id,
+      content: [1, 2],
+    );
+    late final PingSummary firstSummary;
+    for (final id in [1, 2]) {
+      if (id == 2) {
+        final updated = await inner.resolveParameters(
+          PingParameterRequest(
+            profileId: profile.id,
+            content: [1, 2],
+            overrides: const PingOverrides(
+              responseTimeoutSeconds: 4,
+              sendChannelIndex: 6,
+            ),
+          ),
+        );
+        await inner.profiles.save(
+          ProfileContent(name: 'Edited', parameters: updated.parameters),
+          id: profile.id,
+        );
+      }
+      expect(
+        dispatcher.send(StartRecordedDiagnostic(id, target, request)).value,
+        isA<Accepted>(),
+      );
+      await dispatcher.when(
+        (s) =>
+            s.operation?.attemptId == id &&
+            s.operation!.done &&
+            s.gate == DeviceGateState.free,
+      );
+      if (id == 1) {
+        final captured =
+            dispatcher.worker.attempts.latest!.request
+                as StartRecordedDiagnostic;
+        final metadata = captured.parameters as PingParameterRequest;
+        expect(metadata.content, isNull);
+        expect(metadata.profileId, profile.id);
+        expect(request.content, [1, 2]);
+        firstSummary =
+            dispatcher.worker.attempts.latest!.operation!.summary!
+                as PingSummary;
+      }
+    }
+    await inner.profiles.delete(profile.id);
+    final attempts = dispatcher.worker.attempts.retained;
+    expect(attempts.first.terminalOperation, isNull);
+    expect(attempts.first.recording!.logicalSummary, same(firstSummary));
+    expect(attempts.first.link.commands, isEmpty);
+    expect(
+      attempts.first.link.unresolvedCount,
+      attempts.first.link.submissions,
+    );
+    expect(attempts.first.link.datagrams, 1);
+    expect(attempts.first.outstanding, isTrue);
+    expect(
+      attempts.map((a) {
+        final p = a.resolvedParameters! as PingProfileParameters;
+        return (
+          p.sendChannelIndex,
+          p.responseTimeoutSeconds,
+          p.route.routeDescriptor,
+        );
+      }),
+      [(3, 2, 255), (6, 4, 255)],
+    );
+    expect(
+      attempts.first.recording!.runId,
+      isNot(attempts.last.recording!.runId),
+    );
+    await dispatcher.shutdown();
+  });
 
   test('each recorded factory starts after registration commits', () async {
     final fixture = Fixture();
@@ -591,6 +741,7 @@ void main() {
     'resolve failure',
     'cancel during resolve',
     'registration failure',
+    'cancel after durable registration',
     'cancel during commit',
     'cancel before record returns',
   ]) {
@@ -644,6 +795,8 @@ void main() {
               control.beforeCommit = () async =>
                   throw StateError('private commit');
             };
+          case 'cancel after durable registration':
+            storage.beforeRecord = () => control.afterCommit = cancel;
           case 'cancel during commit':
             storage.beforeRecord = () => control.beforeCommit = hold;
           case 'cancel before record returns':
@@ -692,6 +845,7 @@ void main() {
               operation.cleanupSave!.state,
               RecordingSaveState.notAttempted,
             );
+          case 'cancel after durable registration':
           case 'cancel during commit':
           case 'cancel before record returns':
             expect(storage.records, 1);
@@ -699,7 +853,38 @@ void main() {
             expect(operation.logical, LogicalReason.canceled);
             expect(operation.resourcesReleased, isTrue);
         }
+        final attempts = dispatcher.worker.attempts;
+        expect((attempts.requests, attempts.children), (1, 1));
+        final child = attempts.retained.single;
+        expect(child.key.runtime, 1);
+        expect(child.key.id, operation.attemptId);
+        expect(child.lease, operation.generation);
+        expect(
+          (child.link.opens, child.link.deliveries, child.link.submissions),
+          (0, 0, 0),
+        );
+        expect(child.link.resources[LinkResource.session], ReleaseState.unused);
+        expect(child.link.resources[LinkResource.lease], ReleaseState.released);
+        final recording = child.recording!;
         await dispatcher.shutdown();
+        if (mode == 'cancel after durable registration') {
+          expect(child.factoryCalls, 0);
+          expect(recording.logicalReason, LogicalReason.canceled);
+          expect(recording.runId!.value, operation.runId);
+          expect(recording.saves.map((s) => (s.phase, s.finalCleanup)), [
+            (RecordingPhase.registration, false),
+            (RecordingPhase.logical, false),
+            (RecordingPhase.cleanup, false),
+            (RecordingPhase.cleanup, true),
+          ]);
+          expect(
+            recording.saves.every((s) => s.state == SaveOutcome.committed),
+            isTrue,
+          );
+          final reader = await fixture.open();
+          expect(await fixture.ids(reader), [recording.runId]);
+          expect((factories, subscriptions, storage.records), (0, 0, 1));
+        }
       },
     );
   }

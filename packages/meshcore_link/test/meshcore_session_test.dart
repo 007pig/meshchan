@@ -12,6 +12,50 @@ import 'support/session_test_support.dart';
 const second = Duration(seconds: 1);
 
 void main() {
+  for (final closed in [false, true]) {
+    test('session evidence rejects a second owner, closed=$closed', () {
+      fakeAsync((clock) {
+        final first = ReadyHarness(clock);
+        final evidence = first.session.evidence!;
+        if (closed) first.close();
+        final resources = Map.of(evidence.resources);
+        final current = evidence.current;
+        final inner = FakeCompanionTransport();
+        expect(
+          () => MeshCoreSession(
+            transport: UsbInitializationTransport(inner),
+            evidence: evidence,
+          ),
+          throwsStateError,
+        );
+        expect(inner.calls, isEmpty);
+        expect(evidence.usb, isFalse);
+        expect(evidence.resources, resources);
+        expect(evidence.current, same(current));
+        expect(evidence.opens, 1);
+        expect(evidence.openSucceeded, isTrue);
+        expect(evidence.submissions, 2);
+        if (!closed) first.close();
+      });
+    });
+  }
+
+  test('invalid session arguments leave evidence available', () async {
+    final evidence = LinkEvidence();
+    final transport = FakeCompanionTransport();
+    expect(
+      () => MeshCoreSession(
+        transport: transport,
+        evidence: evidence,
+        maxQueuedCommands: -1,
+      ),
+      throwsArgumentError,
+    );
+    final session = MeshCoreSession(transport: transport, evidence: evidence);
+    expect(transport.calls, isEmpty);
+    await session.close();
+  });
+
   test('timer quantization preserves zero and never wraps long delays', () {
     const large = Duration(microseconds: 0x7fffffffffffffff);
     expect(timerDelay(Duration.zero), Duration.zero);

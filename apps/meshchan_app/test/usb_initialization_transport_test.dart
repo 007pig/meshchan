@@ -4,11 +4,111 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/runtime/device_check.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
 import '../tool/device_fixture.dart';
 
 void main() {
+  test(
+    'USB Checks preserve recent handshake identities and bound older history',
+    () async {
+      final attempts = DeviceAttempts(7);
+      final target = UsbSerialTarget(portPath: 'owned-fixture');
+      const options = DeviceCheckOptions();
+      Future<DeviceAttempt> run(int id) async {
+        final attempt = attempts.admit(
+          StartDeviceCheck(id, target, options),
+          envelope: 10 + id,
+          lease: 20 + id,
+        );
+        final raw = _Device();
+        final check = FiniteDeviceCheck(
+          id,
+          target,
+          options,
+          evidence: attempt.link,
+          createTransport: (_) => UsbInitializationTransport(raw),
+          publish: (_) {},
+        );
+        await check.run();
+        expect(check.snapshot.released, isTrue);
+        expect(check.snapshot.info, isNotNull);
+        expect(raw.opcodes, [0x16, 0x16, 1, 0x16]);
+        attempt.link.resources[LinkResource.lease] = ReleaseState.released;
+        return attempt;
+      }
+
+      final first = await run(1);
+      final original = first.link.commands
+          .map(
+            (c) => (
+              c.ordinal,
+              c.opcode,
+              c.parent,
+              c.commandId,
+              c.writeCalls,
+              c.bytes,
+              c.writeOrder,
+              c.responseOrder,
+              c.settlementOrder,
+            ),
+          )
+          .toList();
+      expect(first.link.commands.map((c) => (c.ordinal, c.opcode, c.parent)), [
+        (1, 0x16, null),
+        (2, 0x16, 1),
+        (3, 1, null),
+        (4, 0x16, 3),
+      ]);
+      final second = await run(2);
+      expect(attempts.retained, [first, second]);
+      expect(first.link.commands, isEmpty);
+      expect(
+        first.link.compactedMatches.map(
+          (c) => (
+            c.ordinal,
+            c.opcode,
+            c.parent,
+            c.commandId,
+            c.writeCalls,
+            c.bytes,
+            c.writeOrder,
+            c.responseOrder,
+            c.settlementOrder,
+          ),
+        ),
+        original,
+      );
+      expect(first.link.unverifiedMatches, {0x16: 3, 1: 1});
+      expect(first.link.unresolvedCount, 4);
+      expect(first.link.submissions, 4);
+      expect(second.link.compactedMatches, isEmpty);
+      expect(second.link.commands.map((c) => c.ordinal), [1, 2, 3, 4]);
+      // Keep admitting successful Checks without polling the history.
+      const total = DeviceAttempts.historyAttemptLimit + 6;
+      for (var id = 3; id <= total; id++) {
+        await run(id);
+      }
+      expect(attempts.retained.length, DeviceAttempts.historyAttemptLimit + 1);
+      expect(attempts.latest!.key.id, total);
+      expect(attempts.retained.first.key.id, 6);
+      expect(attempts.historyIncomplete, isTrue);
+      final old = attempts.summarizedHolds[target]!;
+      expect(old.attempts, 5);
+      expect(old.unresolvedCount, 20);
+      expect(old.submissions, 20);
+      expect(old.otherHolds, 0);
+      expect(
+        attempts.retained.fold<int>(
+          old.unresolvedCount,
+          (sum, a) => sum + a.link.unresolvedCount,
+        ),
+        total * 4,
+      );
+    },
+  );
+
   test(
     'production factory constructs an unopened compatible USB transport',
     () {
@@ -24,10 +124,24 @@ void main() {
     () async {
       final raw = _Device();
       final transport = UsbInitializationTransport(raw);
-      final session = _session(transport);
+      final evidence = LinkEvidence();
+      final session = _session(transport, evidence);
       final info = await session.connect();
       expect(info.deviceInfo.protocolVersion, 14);
       expect(raw.opcodes, [22, 22, 1, 22]);
+      expect(evidence.submissions, 4);
+      expect(evidence.commands.map((command) => command.opcode), raw.opcodes);
+      expect(evidence.commands.map((command) => command.parent), [
+        null,
+        1,
+        null,
+        3,
+      ]);
+      for (final command in evidence.commands) {
+        expect(command.localWriteCompleted, isTrue);
+        expect(command.responseObserved, isTrue);
+        expect(command.attributable, isFalse);
+      }
       expect(raw.sent[0], raw.sent[1]);
       expect(raw.sent[2], encodeAppStart(appName: 'Meshchan'));
       expect(raw.sent[3], raw.sent[0]);
@@ -42,10 +156,12 @@ void main() {
     'finite Device Check uses the complete compatible handshake and closes',
     () async {
       final raw = _Device();
+      final evidence = LinkEvidence();
       final check = FiniteDeviceCheck(
         1,
         UsbSerialTarget(portPath: 'explicit-owned-test-port'),
         const DeviceCheckOptions(requestSeconds: 15, initializationSeconds: 30),
+        evidence: evidence,
         createTransport: (_) => UsbInitializationTransport(raw),
         publish: (_) {},
       );
@@ -53,6 +169,8 @@ void main() {
       expect(check.snapshot.info, isNotNull);
       expect(check.snapshot.released, isTrue);
       expect(check.snapshot.failure, isNull);
+      expect(evidence.submissions, 4);
+      expect(evidence.resources[LinkResource.usbReader], ReleaseState.released);
       expect(raw.opcodes, [22, 22, 1, 22]);
       expect(raw.closes, 1);
     },
@@ -63,10 +181,13 @@ void main() {
     () async {
       final raw = _Device();
       final transport = UsbInitializationTransport(raw);
-      final session = _session(transport);
+      final evidence = LinkEvidence();
+      final session = _session(transport, evidence);
       await session.connect();
       final command = encodeSyncNextMessage();
-      await transport.sendFrame(command);
+      expect(await session.readNextMessage(), isA<NoMoreMessagesResponse>());
+      expect(evidence.submissions, 5);
+      expect(evidence.commands.last.parent, isNull);
       expect(raw.opcodes, [22, 22, 1, 22, 10]);
       expect(raw.sent.last, command);
       expect(raw.listeners, 1);
@@ -112,16 +233,32 @@ void main() {
     () async {
       final raw = _Device()..writeBarrier = Completer<void>();
       final transport = UsbInitializationTransport(raw);
-      final frames = transport.frames.listen((_) {});
-      await transport.open();
-      final sending = transport.sendFrame(
-        encodeDeviceQuery(appTargetVersion: 3),
+      final evidence = LinkEvidence();
+      final session = _session(transport, evidence);
+      final failed = expectLater(
+        session.connect(),
+        throwsA(isA<MeshCoreSessionFailure>()),
       );
-      final failed = expectLater(sending, throwsStateError);
-      await transport.close();
-      raw.writeBarrier!.complete();
+      await raw.firstWrite.future;
+      expect(evidence.submissions, 1);
+      expect(evidence.commands.single.localWriteCompleted, isFalse);
+      await session.close();
       await failed;
-      await frames.cancel();
+      final command = evidence.commands.single;
+      final settlement = command.settlementOrder;
+      expect(settlement, isNotNull);
+      expect(command.succeeded, isFalse);
+      raw.writeBarrier!.complete();
+      // Drain the pending inner write continuation after Session shutdown.
+      await Future<void>.delayed(Duration.zero);
+      expect(command.localWriteCompleted, isTrue);
+      expect(command.settlementOrder, settlement);
+      expect(command.succeeded, isFalse);
+      expect(evidence.submissions, 1);
+      expect(
+        evidence.commands.single.disposition,
+        CommandDisposition.unresolved,
+      );
       expect(raw.opcodes, [22]);
       expect(raw.closes, 1);
     },
@@ -131,7 +268,8 @@ void main() {
     'cancel during held replies closes the same session without later writes',
     () async {
       final raw = _Device()..releaseHeld = false;
-      final session = _session(UsbInitializationTransport(raw));
+      final evidence = LinkEvidence();
+      final session = _session(UsbInitializationTransport(raw), evidence);
       final result = expectLater(
         session.connect(),
         throwsA(
@@ -146,6 +284,8 @@ void main() {
       await session.close();
       await result;
       expect(raw.opcodes, [22, 22]);
+      expect(evidence.submissions, 2);
+      expect(evidence.unresolved, hasLength(2));
       expect(raw.closes, 1);
     },
   );
@@ -159,7 +299,11 @@ void main() {
   });
 }
 
-MeshCoreSession _session(CompanionTransport transport) => MeshCoreSession(
+MeshCoreSession _session(
+  CompanionTransport transport, [
+  LinkEvidence? evidence,
+]) => MeshCoreSession(
+  evidence: evidence,
   transport: transport,
   appName: 'Meshchan',
   requestTimeout: const Duration(seconds: 15),
@@ -175,6 +319,7 @@ final class _Device implements CompanionTransport {
   }
   late final StreamController<Uint8List> received;
   final sent = <Uint8List>[];
+  final firstWrite = Completer<void>();
   final secondQuery = Completer<void>();
   Completer<void>? writeBarrier;
   var releaseHeld = true, selfReply = true, lastQueryReply = true;
@@ -187,11 +332,14 @@ final class _Device implements CompanionTransport {
   @override
   Future<void> sendFrame(Uint8List frame) async {
     sent.add(Uint8List.fromList(frame));
+    if (sent.length == 1) firstWrite.complete();
     if (writeBarrier != null) {
       await writeBarrier!.future;
       return;
     }
-    if (sent.length == 2) {
+    if (frame.first == 10) {
+      received.add(Uint8List.fromList([10]));
+    } else if (sent.length == 2) {
       secondQuery.complete();
       if (releaseHeld) {
         received.add(fixtureDeviceInfo());

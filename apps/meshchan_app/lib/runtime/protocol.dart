@@ -606,6 +606,14 @@ final class DevicePortsValue extends ReplyValue {
 bool _supportedDeviceTarget(ConnectionTarget target) =>
     target is UsbSerialTarget || target is TcpTarget || target is BleTarget;
 
+/// Local correlation only, including requests refused before admission.
+typedef DeviceIntent = ({
+  int runtime,
+  BleBridgeStartKind kind,
+  int id,
+  DiagnosticOperation? operation,
+});
+
 sealed class DeviceStartRequest extends RuntimeRequest {
   const DeviceStartRequest({this.source});
   final SavedSource? source;
@@ -613,6 +621,16 @@ sealed class DeviceStartRequest extends RuntimeRequest {
   ConnectionTarget get target;
   bool get validInputs;
   BleBridgeStartKind get kind;
+
+  DeviceIntent intent(int runtime) => (
+    runtime: runtime,
+    kind: kind,
+    id: id,
+    operation: switch (this) {
+      StartDeviceCheck() => null,
+      StartRecordedDiagnostic(:final parameters) => parameters.operation,
+    },
+  );
 }
 
 final class StartDeviceCheck extends DeviceStartRequest {
@@ -629,8 +647,8 @@ final class StartDeviceCheck extends DeviceStartRequest {
 }
 
 final class CancelDeviceCheck extends RuntimeRequest {
-  const CancelDeviceCheck(this.id);
-  final int id;
+  const CancelDeviceCheck(this.generation, this.id);
+  final int generation, id;
 }
 
 /// Admission, registration and settlement are independent observations.

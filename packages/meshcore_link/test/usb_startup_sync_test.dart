@@ -74,6 +74,7 @@ class _Device implements NativeSerialConnection {
 
 class _Run {
   final _Device device;
+  final evidence = LinkEvidence();
   final trace = <Map<String, Object?>>[];
   late final MeshCoreSession session;
   late final Future<MeshCoreSessionInfo> connecting;
@@ -88,6 +89,7 @@ class _Run {
     String appName = 'Meshchan',
   }) : device = _Device(app ? 2 : 1, beforeQuery, splitWriteNumber) {
     session = MeshCoreSession(
+      evidence: evidence,
       transport: usbInitializationTransportForTest(
         metadata: SerialPortDescription(
           path: '/dev/fixture',
@@ -302,13 +304,27 @@ void main() {
         run.device.receive(Uint8List.sublistView(stale, split));
         await Future<void>.delayed(Duration.zero);
         expect(run.session.state, MeshCoreSessionState.initializing);
+        final completion = run.evidence.commands.last;
+        expect(completion.parent, app ? 3 : 2);
+        expect(completion.writeCalls, 2);
+        expect(completion.bytes, 5);
+        expect(completion.responseObserved, isFalse);
         run.device.receive(deviceInfo());
         expect(
           (await run.connecting).deviceInfo.hardwareModel,
           'Heltec V4.3 OLED',
         );
         expect(run.session.state, MeshCoreSessionState.ready);
+        expect(completion.responseObserved, isTrue);
+        expect(run.evidence.submissions, app ? 4 : 3);
         await run.close();
+        for (final resource in [
+          LinkResource.serialConnection,
+          LinkResource.serialReader,
+          LinkResource.usbReader,
+        ]) {
+          expect(run.evidence.resources[resource], ReleaseState.released);
+        }
       }
     }
   });

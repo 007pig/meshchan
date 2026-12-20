@@ -626,6 +626,31 @@ void main() {
     },
   );
 
+  test('synchronous ERR survives a late successful write receipt', () {
+    fakeAsync((clock) {
+      final h = ReadyHarness(clock);
+      final write = Completer<void>();
+      h.transport.sending = (_, _) {
+        h.transport.receive([1, 4]);
+        return write.future;
+      };
+      final send = Outcome(sendData(h.session));
+      clock.flushMicrotasks();
+      final fact = h.session.evidence!.commands.last;
+      expect(fact.disposition, CommandDisposition.rejected);
+      expect(fact.succeeded, isFalse);
+      expect(fact.localWriteCompleted, isFalse);
+      final terminal = fact.settlementOrder;
+      write.complete();
+      clock.flushMicrotasks();
+      expect(fact.writeOrder, greaterThan(terminal!));
+      expect(fact.settlementOrder, terminal);
+      expect(send.completionCount, 1);
+      expect(send.error, isA<MeshCoreSessionCommandFailure>());
+      h.close();
+    });
+  });
+
   test(
     'terminal input stops the queue and preserves the first root failure',
     () {
@@ -683,7 +708,13 @@ void main() {
           });
           if (trigger == 'device') {
             expect(failure.sessionFailure.deviceErrorCode, 254);
+            final fact = h.session.evidence!.commands[2];
+            expect(fact.responseOrder, lessThan(fact.rejectionOrder!));
+            expect(fact.succeeded, isFalse);
           }
+          final facts = h.session.evidence!;
+          expect(facts.commands[2].disposition, CommandDisposition.unresolved);
+          expect(facts.commands[3].disposition, CommandDisposition.unsubmitted);
           if (trigger == 'stream' || trigger == 'send-sync') {
             expect(failure.sessionFailure.cause, same(cause));
           }

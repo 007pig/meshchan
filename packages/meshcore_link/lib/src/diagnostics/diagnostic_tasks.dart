@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../link_evidence.dart';
 import '../protocol/companion_messages.dart';
 import '../session/meshcore_session.dart';
 import '../timer_delay.dart';
@@ -148,6 +149,8 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
     _watch.start();
     _origin = _elapsed?.call() ?? Duration.zero;
     _taskTimer = Timer(timerDelay(options.taskTimeout), () => _check());
+    session.evidence?.resources[LinkResource.taskEvents] =
+        ReleaseState.acquired;
     _events = session.events.listen(
       (event) {
         if (!_terminal && event is MeshCoreSessionFailed) _check();
@@ -259,6 +262,8 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
       maxEntries: options.maxEntries,
       maxReadsPerBatch: options.maxReadsPerBatch,
     );
+    session.evidence?.resources[LinkResource.taskEntries] =
+        ReleaseState.acquired;
     _entries = receiver.entries.listen(
       (entry) {
         try {
@@ -406,21 +411,41 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
     _done.complete(_result());
   }
 
-  Future<void> _observeCleanup(Future<void> future) => future.then<void>(
-    (_) {},
-    onError: (Object error, StackTrace stack) {
-      _cleanupFailures.add(DiagnosticTaskFailure(_terminalStage, error, stack));
-    },
-  );
+  Future<void> _observeCleanup(Future<void> future, [LinkResource? resource]) =>
+      future.then<void>(
+        (_) {
+          if (resource != null) {
+            session.evidence?.resources[resource] = ReleaseState.released;
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          if (resource != null) {
+            session.evidence?.resources[resource] = ReleaseState.failed;
+          }
+          _cleanupFailures.add(
+            DiagnosticTaskFailure(_terminalStage, error, stack),
+          );
+        },
+      );
 
   Future<void> _clean(Future<void> closing) async {
     // Cancel both owned application subscriptions even if native close failed.
     // Install every cancellation observer immediately.
     final entries = _entries;
     final events = _events;
+    if (entries != null) {
+      session.evidence?.resources[LinkResource.taskEntries] =
+          ReleaseState.releasing;
+    }
+    if (events != null) {
+      session.evidence?.resources[LinkResource.taskEvents] =
+          ReleaseState.releasing;
+    }
     final cancellations = <Future<void>>[
-      if (entries != null) _observeCleanup(Future.sync(entries.cancel)),
-      if (events != null) _observeCleanup(Future.sync(events.cancel)),
+      if (entries != null)
+        _observeCleanup(Future.sync(entries.cancel), LinkResource.taskEntries),
+      if (events != null)
+        _observeCleanup(Future.sync(events.cancel), LinkResource.taskEvents),
     ];
     await closing;
     await Future.wait(cancellations);

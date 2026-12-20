@@ -83,6 +83,7 @@ final class TcpOwnershipFixture {
   Future<OwnershipAttempt> open(Owner owner, {Duration? sendTimeout}) async {
     final session = MeshCoreSession(
       transport: _factory(endpoint.target),
+      evidence: LinkEvidence(),
       sendTimeout: sendTimeout,
     );
     _sessions.add(session);

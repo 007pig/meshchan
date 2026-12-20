@@ -60,7 +60,7 @@ Future<void> runDeviceScenario(
   );
   if (delayedAck) {
     await deviceState(runtime, (s) => s.deviceCheck?.info != null);
-    await runtime.cancelDeviceCheck(handle.id); // Before start reply delivery.
+    await runtime.cancelDeviceCheck(handle.key); // Before start reply delivery.
     await deviceState(runtime, (s) => s.deviceCheck?.cancelApplied == true);
   } else {
     await handle.accepted;
@@ -129,8 +129,8 @@ Future<void> runDeviceScenario(
     );
   }
   await runtime.readSettings();
-  await runtime.cancelDeviceCheck(handle.id);
-  await runtime.cancelDeviceCheck(handle.id);
+  await runtime.cancelDeviceCheck(handle.key);
+  await runtime.cancelDeviceCheck(handle.key);
   await whileHeld?.call();
   if (delayedAck) {
     control.send(DeviceFixtureControl.release);
@@ -145,7 +145,7 @@ Future<void> runDeviceScenario(
       const DeviceCheckOptions(),
     );
     await next.accepted;
-    await rejects(runtime.cancelDeviceCheck(handle.id));
+    await rejects(runtime.cancelDeviceCheck(handle.key));
     await deviceState(
       runtime,
       (s) => s.deviceCheck?.id == next.id && s.deviceCheck!.settled,

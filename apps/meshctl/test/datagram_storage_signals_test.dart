@@ -64,6 +64,7 @@ final class StorageGates implements CoreStorage {
   DiagnosticHistory get history => inner.history;
   @override
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -71,6 +72,7 @@ final class StorageGates implements CoreStorage {
   }) {
     recordings++;
     return inner.record(
+      evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,
       createTransport: createTransport,

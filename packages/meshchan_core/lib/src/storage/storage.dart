@@ -58,6 +58,7 @@ abstract interface class CoreStorage {
   /// only after prepared commits. No port hint authorizes this factory.
   /// Invalid input or a closing handle is rejected before device construction.
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -305,6 +306,7 @@ final class StorageHandle implements CoreStorage {
 
   @override
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -317,6 +319,7 @@ final class StorageHandle implements CoreStorage {
       throw const CoreException(CoreErrorCode.storageWriteFailed);
     }
     final recording = Recording(
+      evidence: evidence,
       input: parameters,
       appVersion: appVersion,
       createTransport: createTransport,

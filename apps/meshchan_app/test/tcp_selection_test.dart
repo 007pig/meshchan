@@ -28,7 +28,11 @@ class _Observed implements CompanionTransport {
   @override
   Stream<Uint8List> get frames => inner.frames;
   @override
-  Future<void> sendFrame(Uint8List content) => inner.sendFrame(content);
+  Future<void> sendFrame(Uint8List content) {
+    events.send('dispatch');
+    return inner.sendFrame(content);
+  }
+
   @override
   Future<void> open() {
     events.send('open');
@@ -42,8 +46,8 @@ class _Observed implements CompanionTransport {
   }
 }
 
-// Observe both start envelopes before worker admission. The failing connector
-// replaces the combined resolve/connect boundary before any OS networking.
+// Observe both start envelopes before admission. The controlled lookup and
+// connector never contact an external service.
 void Function(WorkerBootstrap) _entry(SendPort events) => (bootstrap) {
   final port = ReceivePort();
   CompanionTransport observe(
@@ -63,6 +67,10 @@ void Function(WorkerBootstrap) _entry(SendPort events) => (bootstrap) {
       target == _target
           ? TcpTransport(
               target as TcpTarget,
+              resolver: (host) async {
+                events.send('lookup');
+                return InternetAddress.loopbackIPv4;
+              },
               connector: (host, port) async {
                 events.send((host, port));
                 throw const SocketException('private connector detail');
@@ -224,7 +232,13 @@ class _Launch {
     await sample([
       target,
       'open',
-      if (target == _target) (_host, 65535),
+      if (target == _target) ...[
+        'lookup',
+        ('127.0.0.1', 65535),
+      ] else ...[
+        'dispatch',
+        'dispatch',
+      ],
       'closed',
     ]);
   }
@@ -325,6 +339,25 @@ void main() {
     },
   );
 
+  testWidgets('restored TCP confirmation ends with no access or new History', (
+    tester,
+  ) async {
+    final dir = _directory(tester);
+    final first = _Launch(tester, dir);
+    await first.start();
+    final id = await first.save();
+    await first.apply(id);
+    await first.close(id);
+    final restored = _Launch(tester, dir);
+    await restored.start();
+    expect(restored.ui.session.phase, ConnectionPhase.pending);
+    await restored.apply(id);
+    await restored.sample();
+    expect(restored.ui.runtime.snapshot.operation, isNull);
+    expect(restored.ui.runtime.snapshot.deviceCheck, isNull);
+    await restored.close(id);
+  });
+
   testWidgets(
     'TCP restore and apply stay offline and both buttons forward the restored source',
     (tester) async {
@@ -386,7 +419,12 @@ void main() {
         (f.diagnostics.handle!.id, _target, source),
       );
       expect(f.diagnostics.attemptTarget, _target);
-      await f.sample([_target, 'open', 'closed']);
+      await f.sample([
+        _target,
+        'open',
+        ...List.filled(5, 'dispatch'),
+        'closed',
+      ]);
       await f.close(id, runs: 1);
     },
   );

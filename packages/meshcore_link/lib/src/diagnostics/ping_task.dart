@@ -109,9 +109,11 @@ final class MeshchanPingTask extends _DiagnosticTask<DiagnosticPingResult> {
     if (!_check()) return;
     if (_firstPong != null) {
       _duplicates++;
+      session.evidence?.duplicatePongs = _duplicates;
       return;
     }
     _firstPong = _now - _sendOrigin!;
+    session.evidence?.pongMatches = 1;
     _responseTimer?.cancel();
     _maybeSucceed();
   }

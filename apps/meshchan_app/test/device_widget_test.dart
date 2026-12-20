@@ -48,12 +48,16 @@ class DeviceRuntime implements AppRuntime {
     starts++;
     capturedTarget = target;
     capturedOptions = options;
-    return DeviceCheckHandle(starts, ack?.future ?? Future.value());
+    return DeviceCheckHandle(
+      snapshot.generation,
+      starts,
+      ack?.future ?? Future.value(),
+    );
   }
 
   @override
-  Future<void> cancelDeviceCheck(int id) async {
-    cancels.add(id);
+  Future<void> cancelDeviceCheck(DeviceCheckKey key) async {
+    cancels.add(key.id);
     await cancelAck?.future;
   }
 }

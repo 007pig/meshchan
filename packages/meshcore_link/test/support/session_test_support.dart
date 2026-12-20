@@ -83,6 +83,7 @@ final class ReadyHarness {
   ReadyHarness(this.clock, {int capacity = 8}) {
     session = MeshCoreSession(
       transport: transport,
+      evidence: LinkEvidence(exclusive: true),
       maxQueuedCommands: capacity,
     );
     final connected = Outcome(session.connect());

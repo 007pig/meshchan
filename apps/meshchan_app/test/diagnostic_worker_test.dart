@@ -57,20 +57,43 @@ void main() {
       CoordinationFault.deviceBusy,
     );
     await expectLater(duplicate.accepted, throwsA(busy));
+    expect(runtime.lastDeviceIntent?.operation, DiagnosticOperation.ping);
+    expect(runtime.lastDeviceIntent?.id, duplicate.id);
     await expectLater(
       runtime.startDeviceCheck(tcp, const DeviceCheckOptions()).accepted,
       throwsA(busy),
     );
-    final third = runtime.startRecordedDiagnostic(tcp, SendParameterRequest());
+    final third = runtime.startRecordedDiagnostic(
+      tcp,
+      SendParameterRequest(payload: [42]),
+    );
     final thirdObserved = expectLater(third.accepted, throwsA(busy));
     expect(runtime.pendingCount, 1);
     await thirdObserved;
+    expect(runtime.deviceIntentCount, 4);
+    expect(runtime.lastDeviceIntent?.id, third.id);
+    expect(runtime.lastDeviceIntent?.operation, DiagnosticOperation.send);
+    expect(runtime.lastDeviceIntent?.runtime, runtime.generation);
+    await expectLater(
+      runtime.cancelDeviceCheck((generation: runtime.generation - 1, id: 1)),
+      throwsA(
+        isA<RuntimeFault>().having(
+          (e) => e.host,
+          'scope',
+          CoordinationFault.staleRequest,
+        ),
+      ),
+    );
     // The bridge is still usable, although no occupied snapshot or ACK arrived.
     await runtime.request(const GetStatus());
     await firstSeen.future;
     expect(observed, hasLength(1));
     expect(observed.single.target, tcp);
-    expect(observed.single.parameters, isA<PingParameterRequest>());
+    expect((observed.single.parameters as PingParameterRequest).content, [
+      0,
+      128,
+      255,
+    ]);
     (await control.future).send(true);
     await first.accepted;
     final ble = BleTarget(selectionId: 'test-selection');
@@ -110,6 +133,13 @@ void main() {
       runtime.request(StartRecordedDiagnostic(4, tcp, SendParameterRequest())),
       invalidInput,
     );
+    await expectLater(
+      runtime
+          .startRecordedDiagnostic(tcp, SendParameterRequest(payload: [99]))
+          .accepted,
+      invalidInput,
+    );
+    expect(runtime.lastDeviceIntent?.operation, DiagnosticOperation.send);
     await runtime.request(const GetStatus());
     expect(observed, hasLength(1));
     expect(runtime.pendingCount, 0);

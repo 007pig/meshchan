@@ -12,6 +12,72 @@ const second = Duration(seconds: 1);
 const window = Duration(seconds: 30);
 
 void main() {
+  test('repeated empty reads bound evidence without consuming entries', () {
+    fakeAsync((clock) {
+      final h = ReadyHarness(clock);
+      final link = h.session.evidence!;
+      final receiver = h.session.createReception(
+        duration: window,
+        maxEntries: 1,
+      );
+      receiver.entries.listen((_) => fail('Unexpected entry'));
+      Outcome(receiver.start());
+      clock.flushMicrotasks();
+      const limit = LinkEvidence.emptyReadDetailLimit;
+      for (var i = 0; i < limit + 5; i++) {
+        if (i != 0) {
+          h.transport.receive([0x83]);
+          clock.flushMicrotasks();
+        }
+        h.transport.receive([0x0a]);
+        clock.flushMicrotasks();
+        if (i == limit - 1) expect(link.observationIncomplete, isFalse);
+      }
+      final stopped = Outcome(receiver.stop());
+      clock.flushMicrotasks();
+      expect(stopped.value!.completedReads, limit + 5);
+      expect(link.commands, hasLength(limit + 2));
+      expect(link.summarizedEmptyReads, 5);
+      expect(link.observationIncomplete, isTrue);
+      expect(link.unresolvedCount, 0);
+      expect(link.submissions, limit + 7);
+      expect(link.reservations, link.submissions);
+      h.close();
+    });
+  });
+
+  test(
+    'wired empty read totals survive retirement and a later failed read',
+    () {
+      final link = LinkEvidence();
+      const limit = LinkEvidence.emptyReadDetailLimit;
+      for (var i = 0; i < limit + 5; i++) {
+        link.reserve(0x0a)
+          ..dispatch()
+          ..written()
+          ..reply(rejected: false, attributable: false)
+          ..finish(success: true, emptyRead: true);
+      }
+      final held = link.reserve(0x0a)..dispatch();
+      final queued = link.reserve(0x3e);
+      held.finish(success: false);
+      queued.finish(success: false);
+      expect(link.commands, hasLength(limit + 2));
+      expect(link.unresolvedCount, limit + 6);
+      link.compactMatchedCommands();
+      link.compactMatchedCommands();
+      expect(link.commands, [held, queued]);
+      expect(held.ordinal, limit + 6);
+      expect(link.compactedMatches, hasLength(limit));
+      expect(link.unresolvedEmptyReadsInSummary, 5);
+      expect(link.unverifiedMatches, {0x0a: limit + 5});
+      expect(link.unresolvedCount, limit + 6);
+      expect(link.submissions, limit + 6);
+      expect(link.datagrams, 0);
+      expect(link.reservations, limit + 7);
+    },
+  );
+
   test('fractional reception windows do not stop at a truncated delay', () {
     withMillisecondTimers((clock) {
       final h = ReadyHarness(clock);
@@ -713,6 +779,12 @@ void main() {
         clock.flushMicrotasks();
         expect(stopped.value!.dispatchedReads, 0);
         expect(stopped.value!.commandFailure, isNull);
+        final facts = h.session.evidence!;
+        expect(facts.commands[2].disposition, CommandDisposition.unsubmitted);
+        expect(facts.commands[2].opcode, 0x0a);
+        expect(facts.commands.last.ordinal, 4);
+        expect(facts.commands.last.commandId, 3);
+        expect(facts.submissions, 3);
         expect(h.transport.sent.skip(2).map((f) => f[0]), [0x3e]);
         h.transport.receive([0]);
         clock.flushMicrotasks();

@@ -5,6 +5,7 @@ import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/recording_adapter.dart';
 import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart';
 
 void main() {
   test('logical/cancel do not release; final done repairs missed streams and saves fail independently', () async {
@@ -236,10 +237,23 @@ void main() {
     'all app subscriptions cancel independently; failed cancel quarantines',
     () async {
       final op = FailingCancellationRecording();
-      final adapter = RecordingAdapter(op, 6, (_) {});
+      final evidence = LinkEvidence();
+      final adapter = RecordingAdapter(op, 6, (_) {}, evidence: evidence);
       op.result.complete(finishedResult());
       final value = await adapter.settled;
       expect(op.cancellations, 2);
+      expect(
+        evidence.resources[LinkResource.cleanupObserver],
+        ReleaseState.failed,
+      );
+      expect(
+        evidence.resources[LinkResource.saveObserver],
+        ReleaseState.released,
+      );
+      expect(
+        evidence.resources[LinkResource.recordingObserver],
+        ReleaseState.failed,
+      );
       expect(value.observerCleanupFailureCount, 1);
       expect(value.observerCleanup, CleanupState.failed);
       expect(value.resourcesReleased, false);

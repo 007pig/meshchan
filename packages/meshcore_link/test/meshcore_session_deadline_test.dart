@@ -175,6 +175,10 @@ void main() {
           h.transport.input.add(response);
           microtasks.flushMicrotasks();
           h.expectConnectFailure(MeshCoreSessionFailureKind.requestTimeout);
+          final fact = h.session.evidence!.commands.single;
+          expect(fact.responseObserved || fact.rejectionObserved, isTrue);
+          expect(fact.disposition, CommandDisposition.unresolved);
+          expect(fact.succeeded, isFalse);
           expect(h.transport.dispositions, [(write.id, _unresolved)]);
           h.release();
         });
@@ -236,12 +240,36 @@ void main() {
       final query = h.transport.writes.single;
       h.transport.input.add(deviceInfo());
       expect(h.transport.dispositions, isEmpty);
+      final fact = h.session.evidence!.commands.single;
+      expect(fact.responseObserved, isTrue);
+      expect(fact.disposition, CommandDisposition.unresolved);
       query.done.complete();
       h.clock.nowAt = query.deadline.cutoff;
       microtasks.flushMicrotasks();
       h.expectConnectFailure(MeshCoreSessionFailureKind.requestTimeout);
       expect(h.transport.dispositions, [(query.id, _unresolved)]);
+      expect(fact.responseOrder, lessThan(fact.writeOrder!));
+      expect(fact.succeeded, isFalse);
+      expect(fact.attributable, isFalse);
+      expect(h.session.evidence!.unresolvedCount, 1);
       expect(h.transport.writes, hasLength(1));
+      h.release();
+    });
+  });
+
+  test('an early response stays unresolved when the write fails', () {
+    fakeAsync((microtasks) {
+      final h = _Harness(microtasks)..open();
+      final query = h.transport.writes.single;
+      h.transport.input.add(deviceInfo());
+      query.done.completeError(StateError('Write failed'));
+      microtasks.flushMicrotasks();
+      h.expectConnectFailure(MeshCoreSessionFailureKind.transport);
+      expect(h.transport.dispositions, [(query.id, _unresolved)]);
+      final fact = h.session.evidence!.commands.single;
+      expect(fact.responseObserved, isTrue);
+      expect(fact.localWriteFailed, isTrue);
+      expect(fact.disposition, CommandDisposition.unresolved);
       h.release();
     });
   });
@@ -363,6 +391,12 @@ void main() {
               malformed ? _unresolved : CompanionCommandDisposition.rejected,
             ),
           ]);
+          expect(
+            h.session.evidence!.commands.single.disposition,
+            malformed
+                ? CommandDisposition.unresolved
+                : CommandDisposition.rejected,
+          );
           write.done.complete();
           h.release();
         });
@@ -386,7 +420,12 @@ void main() {
         h.clock.nowAt += const Duration(seconds: 22);
         h.transport.input.add(Uint8List.fromList([0x83]));
         h.transport.input.add(Uint8List.fromList([0x00]));
+        final fact = h.session.evidence!.commands.singleWhere(
+          (command) => command.commandId == send.id,
+        );
+        expect(fact.disposition, CommandDisposition.unresolved);
         h.completeWrite();
+        expect(fact.disposition, CommandDisposition.response);
         expect(sending.value, isA<OkResponse>());
         final read = h.transport.writes.last;
         expect(read.opcode, 0x0a);
@@ -446,6 +485,7 @@ final class _Harness {
     transport = _DeadlineTransport(this.clock);
     session = MeshCoreSession(
       transport: transport,
+      evidence: LinkEvidence(exclusive: true),
       requestTimeout: request,
       initializationTimeout: initialization,
       startupDelay: startup,

@@ -148,8 +148,12 @@ final class DeviceCheckSnapshot {
       value == DeviceCleanup.notRequired || value == DeviceCleanup.succeeded;
 }
 
+typedef DeviceCheckKey = ({int generation, int id});
+
 final class DeviceCheckHandle {
-  const DeviceCheckHandle(this.id, this.accepted);
+  const DeviceCheckHandle(this.generation, this.id, this.accepted);
+  final int generation;
+  DeviceCheckKey get key => (generation: generation, id: id);
   final int id;
 
   /// Admission only; initialization/cleanup are observed through snapshots.

@@ -34,6 +34,7 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
   ) => inner.resolveParameters(request);
   @override
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -41,6 +42,7 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
   }) {
     onRecord?.call();
     return inner.record(
+      evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,
       createTransport: createTransport,

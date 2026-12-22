@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../connection_target.dart';
+import '../link_evidence.dart';
 import '../protocol/serial_framing.dart';
 import 'companion_transport.dart';
 
@@ -12,6 +13,14 @@ typedef TcpConnector = Future<TcpConnectionTask> Function(
   String host,
   int port,
 );
+
+/// Used only by a connector with an explicit resolver boundary. Native
+/// startConnect errors cannot establish which stage failed.
+final class TemporaryLookupFailure implements Exception {
+  const TemporaryLookupFailure();
+}
+
+typedef TcpResolver = Future<InternetAddress> Function(String host);
 
 /// A terminal error from [socket] settles connector ownership without a
 /// transfer. Cancellation alone does not settle ownership.
@@ -58,15 +67,31 @@ final class TcpTransportFailure implements Exception {
 enum _State { unopened, opening, open, stopping, terminal }
 
 /// One explicit, single-use Companion byte pipe.
-final class TcpTransport implements CompanionTransport {
-  TcpTransport(this._target, {TcpConnector? connector})
+final class TcpTransport implements CompanionTransport, EvidenceTransport {
+  TcpTransport(this._target, {TcpConnector? connector, this._resolver})
     : _connector = connector ?? _startConnect {
     _frames.onPause = _ownerStop;
     _frames.onCancel = _ownerStop;
   }
 
+  LinkEvidence? _evidence;
+
+  @override
+  void bindEvidence(LinkEvidence evidence) {
+    _evidence = evidence;
+    if (_resolver != null) evidence.dnsCalls = 0;
+    for (final resource in [
+      LinkResource.connector,
+      LinkResource.socket,
+      LinkResource.socketReader,
+    ]) {
+      evidence.resources[resource] = ReleaseState.unused;
+    }
+  }
+
   final TcpTarget _target;
   final TcpConnector _connector;
+  final TcpResolver? _resolver;
   final _frames = StreamController<Uint8List>();
   final _decoder = SerialFrameDecoder();
 
@@ -99,16 +124,28 @@ final class TcpTransport implements CompanionTransport {
     _state = _State.opening;
     final opening = _opening = Completer<void>();
     final pending = _connectorPending = Completer<void>();
+    _evidence?.resources[LinkResource.connector] = ReleaseState.acquired;
+    _evidence?.resources[LinkResource.socket] = ReleaseState.unknown;
     unawaited(_connect(pending));
     return opening.future;
   }
 
   Future<void> _connect(Completer<void> pending) async {
     try {
-      final task = _connectionTask = await _connector(
-        _target.host,
-        _target.port,
-      );
+      var host = _target.host;
+      if (_resolver case final resolve?) {
+        _evidence?.dnsCalls = 1;
+        try {
+          host = (await resolve(host)).address;
+        } on TemporaryLookupFailure {
+          _evidence?.temporaryLookupFailure = true;
+          rethrow;
+        } finally {
+          _evidence?.dnsSettled++;
+        }
+        if (_state != _State.opening) return;
+      }
+      final task = _connectionTask = await _connector(host, _target.port);
       // Install the observer before cancel(), which can reject the socket
       // Future or race a successful socket transfer.
       final transfer = _receiveSocket(task.socket);
@@ -124,12 +161,20 @@ final class TcpTransport implements CompanionTransport {
     } finally {
       _connectionTask = null;
       _connectorPending = null;
+      if (_socket == null) {
+        _evidence?.resources[LinkResource.socket] = ReleaseState.unused;
+      }
+      _evidence?.resources[LinkResource.connector] = _cleanupFailure == null
+          ? ReleaseState.released
+          : ReleaseState.failed;
       pending.complete();
     }
   }
 
   Future<void> _receiveSocket(Future<TcpSocket> transfer) async {
     final socket = _socket = await transfer;
+    _evidence?.deliveries++;
+    _evidence?.resources[LinkResource.socket] = ReleaseState.acquired;
     _connectionTask = null;
     if (_state != _State.opening) return;
     socket.writeEventsEnabled = false;
@@ -138,6 +183,7 @@ final class TcpTransport implements CompanionTransport {
       onError: _onSocketError,
       onDone: () => _readInput(end: true),
     );
+    _evidence?.resources[LinkResource.socketReader] = ReleaseState.acquired;
     _state = _State.open;
     _opening!.complete();
     _opening = null;
@@ -161,7 +207,7 @@ final class TcpTransport implements CompanionTransport {
     } on RangeError catch (error, stack) {
       return Future.error(error, stack);
     }
-    final write = _pendingWrite = _PendingWrite(encoded);
+    final write = _pendingWrite = _PendingWrite(encoded, _evidence?.current);
     _write();
     return write.completed.future;
   }
@@ -171,7 +217,10 @@ final class TcpTransport implements CompanionTransport {
     if (_state != _State.open || write == null) return;
     final socket = _socket!;
     try {
-      write.offset += socket.write(write.bytes, write.offset);
+      write.command?.writeCall();
+      final count = socket.write(write.bytes, write.offset);
+      write.command?.progress(count);
+      write.offset += count;
       if (_state != _State.open) return;
       if (write.offset == write.bytes.length) {
         _pendingWrite = null;
@@ -328,7 +377,10 @@ final class TcpTransport implements CompanionTransport {
   }
 
   Future<void> _release(Completer<void> closing) async {
-    if (_connectorPending case final pending?) await pending.future;
+    if (_connectorPending case final pending?) {
+      _evidence?.resources[LinkResource.connector] = ReleaseState.releasing;
+      await pending.future;
+    }
     final socket = _socket;
     final reader = _reader;
     _socket = null;
@@ -360,9 +412,15 @@ final class TcpTransport implements CompanionTransport {
     TcpCleanupStep step,
     Future<void> Function() run,
   ) async {
+    final resource = step == TcpCleanupStep.closeSocket
+        ? LinkResource.socket
+        : LinkResource.socketReader;
+    _evidence?.resources[resource] = ReleaseState.releasing;
     try {
       await run();
+      _evidence?.resources[resource] = ReleaseState.released;
     } catch (_, stack) {
+      _evidence?.resources[resource] = ReleaseState.failed;
       _recordCleanupFailure(step, stack);
     }
   }
@@ -376,7 +434,9 @@ final class TcpTransport implements CompanionTransport {
 }
 
 final class _PendingWrite {
-  _PendingWrite(this.bytes);
+  _PendingWrite(this.bytes, this.command);
+
+  final CommandEvidence? command;
 
   final Uint8List bytes;
   final completed = Completer<void>();

@@ -168,6 +168,13 @@ void main() {
             }
             if (!reject || isolated) await fixture.settle(b);
             expect(fixture.isQuiescent, isTrue);
+            final prior = a.session.evidence!.commands.last;
+            final next = b.session.evidence!.commands.last;
+            expect(prior.disposition, CommandDisposition.unresolved);
+            expect(prior.responseObserved || prior.rejectionObserved, isFalse);
+            expect(next.responseObserved || next.rejectionObserved, isTrue);
+            expect(next.attributable, isFalse);
+            expect(next.disposition, CommandDisposition.unresolved);
             expect(a.peer.receivedFrames, hasLength(3));
             expect(b.peer.receivedFrames, hasLength(3));
           },

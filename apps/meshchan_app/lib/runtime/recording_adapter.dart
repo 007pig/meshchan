@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart';
 
 import 'protocol.dart';
 
@@ -12,18 +13,26 @@ final class RecordingAdapter {
     this.generation,
     this.changed, {
     this.attemptId,
+    this.evidence,
     this.isCancelRequested,
   }) {
+    evidence?.resources[LinkResource.recordingObserver] = ReleaseState.acquired;
+    evidence?.resources[LinkResource.cleanupObserver] = ReleaseState.unknown;
+    evidence?.resources[LinkResource.saveObserver] = ReleaseState.unknown;
     // One broken observer must not prevent installing the others.
     try {
-      _subscriptions.add(
-        operation.cleanupUpdates.listen(_cleanup, onError: _error),
-      );
+      _subscriptions[LinkResource.cleanupObserver] = operation.cleanupUpdates
+          .listen(_cleanup, onError: _error);
+      evidence?.resources[LinkResource.cleanupObserver] = ReleaseState.acquired;
     } catch (e, s) {
       _error(e, s);
     }
     try {
-      _subscriptions.add(operation.saveUpdates.listen(_save, onError: _error));
+      _subscriptions[LinkResource.saveObserver] = operation.saveUpdates.listen(
+        _save,
+        onError: _error,
+      );
+      evidence?.resources[LinkResource.saveObserver] = ReleaseState.acquired;
     } catch (e, s) {
       _error(e, s);
     }
@@ -71,6 +80,7 @@ final class RecordingAdapter {
     }, terminal: true);
   }
   final RecordedOperation operation;
+  final LinkEvidence? evidence;
   final int generation;
   final int? attemptId;
   final bool Function()? isCancelRequested;
@@ -85,7 +95,7 @@ final class RecordingAdapter {
       _cleanupSavedObserved = false;
   int _observerCleanupFailures = 0;
   final void Function(OperationSnapshot) changed;
-  final _subscriptions = <StreamSubscription<Object?>>[];
+  final _subscriptions = <LinkResource, StreamSubscription<Object?>>{};
   final _observations = <Future<void>>[];
   final _settled = Completer<OperationSnapshot>();
   Future<void>? _canceling;
@@ -210,15 +220,24 @@ final class RecordingAdapter {
     await _canceling;
     // Stop observers before publishing done. Subscription cancellation failures
     // are independent host failures and leave the device lease quarantined.
-    for (final subscription in _subscriptions) {
+    evidence?.resources[LinkResource.recordingObserver] =
+        ReleaseState.releasing;
+    for (final entry in _subscriptions.entries) {
+      evidence?.resources[entry.key] = ReleaseState.releasing;
       try {
-        await subscription.cancel();
+        await entry.value.cancel();
+        evidence?.resources[entry.key] = ReleaseState.released;
       } catch (_) {
+        evidence?.resources[entry.key] = ReleaseState.failed;
         _observerCleanupFailures++;
         observationFailure = true;
       }
     }
     _subscriptions.clear();
+    evidence?.resources[LinkResource.recordingObserver] =
+        _observerCleanupFailures == 0
+        ? ReleaseState.released
+        : ReleaseState.failed;
     _finished = true;
     final value = snapshot;
     changed(value);

@@ -7,6 +7,9 @@ export 'src/storage/database.dart' show databaseSchemaVersion;
 export 'src/storage/storage.dart' show CoreStorage, StorageState;
 export 'src/recording/recording.dart'
     show
+        RecordingEvidence,
+        SaveEvidence,
+        SaveOutcome,
         RecordingPhase,
         RecordingSaveState,
         RecordingSave,

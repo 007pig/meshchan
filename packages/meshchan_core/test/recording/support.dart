@@ -18,6 +18,7 @@ EffectiveParameters input(
   int entries = 8,
   int? filter,
   int timeout = 5,
+  int maxResponses = 1,
 }) {
   final b = ProfileBudgets(taskTimeoutSeconds: timeout);
   final route = ProfileRoute(routeDescriptor: 0xff);
@@ -56,6 +57,7 @@ EffectiveParameters input(
         receiveChannelIndex: 2,
         route: route,
         endpoints: endpoints,
+        maxResponses: maxResponses,
         listenDurationSeconds: 3,
         maxEntries: entries,
       ),

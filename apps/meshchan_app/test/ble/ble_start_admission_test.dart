@@ -26,12 +26,43 @@ import 'support/fake_ble_backend.dart';
 void main() {
   _recordedBleAdmissionTests();
 
-  for (final expired in [false, true]) {
+  test(
+    'ordinary BLE Check and Start cannot turn a selection into evidence',
+    () async {
+      final fixture = await _WorkerFixture.start(provideEvidence: false);
+      try {
+        final cutoff = fixture.clock.now() + const Duration(seconds: 2);
+        for (final request in [fixture.check(1), fixture.diagnostic(1)]) {
+          final envelope = fixture.send(PrepareBleStart(request, cutoff));
+          fixture.approve(await fixture.next<BleBridgePreflight>());
+          expect(
+            (await fixture.reply(envelope)).error?.host,
+            CoordinationFault.commandPathUnverified,
+          );
+          await fixture.next<BleBridgeRetirePreflight>();
+          expect(fixture.worker.gate.state, DeviceGateState.free);
+        }
+        final attempts = fixture.worker.attempts;
+        expect((attempts.requests, attempts.children), (2, 0));
+        expect(await fixture.history(), isEmpty);
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
+  for (final (expired, failed) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
     test(
-      'wired Check rechecks evidence after connecting, expired=$expired',
+      'wired Check separates open failure=$failed from expired=$expired',
       () async {
         final openBarrier = Completer<void>();
-        final transport = DeviceFixtureTransport(openBarrier: openBarrier);
+        final transport = failed
+            ? _FailedOpenTransport(openBarrier)
+            : DeviceFixtureTransport(openBarrier: openBarrier);
         final fixture = await _WorkerFixture.start(
           createCheckTransport: (_) => transport,
         );
@@ -63,9 +94,17 @@ void main() {
           final outcome = (await settled).snapshot.deviceCheck!;
           expect(
             transport.sent.map((frame) => frame.first),
-            expired ? isEmpty : [0x16, 0x01],
+            expired || failed ? isEmpty : [0x16, 0x01],
           );
-          expect(outcome.failure?.kind, expired ? 'transport' : isNull);
+          expect(
+            outcome.failure?.kind,
+            expired || failed ? 'transport' : isNull,
+          );
+          final link = fixture.worker.attempts.latest!.link;
+          expect(link.opens, transport.opens);
+          expect(link.openSucceeded, !failed);
+          expect(link.wiredEvidenceValidAfterOpen, failed ? isNull : !expired);
+          expect(link.submissions, transport.sent.length);
           expect(outcome.sessionCleanup, DeviceCleanup.succeeded);
           expect(transport.closes, 1);
         } finally {
@@ -117,6 +156,9 @@ void main() {
       final outcome = await settled;
       expect(transport.sent, isEmpty);
       expect(transport.dispositions, isEmpty);
+      final link = fixture.worker.attempts.latest!.link;
+      expect(link.openSucceeded, isTrue);
+      expect(link.wiredEvidenceValidAfterOpen, isTrue);
       expect(outcome.failure?.kind, 'transport');
       expect(outcome.sessionCleanup, DeviceCleanup.succeeded);
     } finally {
@@ -752,7 +794,7 @@ void main() {
             final command = stop
                 ? const StopRuntime()
                 : switch (kind) {
-                    BleBridgeStartKind.check => const CancelDeviceCheck(1),
+                    BleBridgeStartKind.check => const CancelDeviceCheck(7, 1),
                     BleBridgeStartKind.diagnostic =>
                       const CancelRecordedDiagnostic(7, 1),
                   };
@@ -824,6 +866,9 @@ void main() {
       );
       final committed = await fixture.next<BleBridgeCommit>();
       expect(committed.scope.lease, lease);
+      final attempts = fixture.worker.attempts;
+      expect((attempts.requests, attempts.children), (1, 1));
+      expect(attempts.retained.single.grant?.scope, committed.scope);
       fixture.clock.current = cutoff;
       fixture.clock.fireDue();
       expect(fixture.worker.gate.generation, lease);
@@ -834,6 +879,7 @@ void main() {
             ?.host,
         CoordinationFault.staleRequest,
       );
+      expect(attempts.children, 1);
       // Apply Cancel before start can reach Open, or return an affirmative
       // no-submission Release if Open has already reached the fake endpoint.
       await fixture.reply(fixture.send(const CancelRecordedDiagnostic(7, 1)));
@@ -859,6 +905,13 @@ void _recordedBleAdmissionTests() {
       try {
         await fixture.leaveUnresolvedBleWrite();
         await fixture.next<BleBridgeRetirePreflight>();
+        final child = fixture.worker.attempts.retained.single;
+        expect(child.nativeAttempt, isNotNull);
+        expect(child.nativeGeneration, isNotNull);
+        expect(
+          child.nativeWrites.values.last.disposition,
+          CommandDisposition.unresolved,
+        );
         expect(fixture.worker.snapshot.deviceCheck!.gateReleased, isTrue);
         expect(fixture.worker.snapshot.deviceCheck!.released, isTrue);
         final prepare = fixture.send(
@@ -930,6 +983,8 @@ void _recordedBleAdmissionTests() {
           } else {
             expect((await fixture.reply(prepare)).error?.host, reason);
           }
+          expect(fixture.worker.attempts.requests, 1);
+          expect(fixture.worker.attempts.children, 0);
           // A spurious Commit or Open ahead of retirement fails this read.
           await fixture.next<BleBridgeRetirePreflight>();
           expect(fixture.worker.snapshot.operation, isNull);
@@ -1579,6 +1634,16 @@ final class _WorkerFixture {
       controller.close();
       await events.close();
     }
+  }
+}
+
+final class _FailedOpenTransport extends DeviceFixtureTransport {
+  _FailedOpenTransport(Completer<void> barrier) : super(openBarrier: barrier);
+
+  @override
+  Future<void> open() async {
+    await super.open();
+    throw StateError('Connection failed');
   }
 }
 

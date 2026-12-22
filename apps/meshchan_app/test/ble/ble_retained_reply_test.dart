@@ -39,7 +39,7 @@ void main() {
       final connection = await before.backend.awaitAttempt(1);
       await connection.query.future;
       peer.accept(0x16, 'old', destinations: [_Lane.ble]);
-      await before.runtime.cancelDeviceCheck(first.id);
+      await before.runtime.cancelDeviceCheck(first.key);
       final canceled = await before.checkDone(first.id);
       expect(canceled.cancelApplied, isTrue);
       expect(canceled.released, isTrue);
@@ -160,7 +160,7 @@ void main() {
           await connection.query.future;
           peer.accept(0x16, 'old', destinations: [_Lane.ble]);
         }
-        await fixture.runtime.cancelDeviceCheck(check.id);
+        await fixture.runtime.cancelDeviceCheck(check.key);
         final release = await fixture.next<BleBridgeRelease>();
         expect(release.attempt, write.attempt);
         expect(release.write, write.write);
@@ -671,7 +671,7 @@ final class _Runtime {
 
   Future<void> cancel(int id, {required bool diagnostic}) => diagnostic
       ? runtime.request(CancelRecordedDiagnostic(runtime.generation, id))
-      : runtime.cancelDeviceCheck(id);
+      : runtime.cancelDeviceCheck((generation: runtime.generation, id: id));
 
   Future<void> canceled(int id, {required bool diagnostic}) async {
     if (diagnostic) {

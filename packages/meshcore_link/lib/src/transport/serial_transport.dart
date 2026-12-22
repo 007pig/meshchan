@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../link_evidence.dart';
 import '../protocol/companion_messages.dart';
 import '../protocol/serial_framing.dart';
 import '../serial_ports.dart';
@@ -47,7 +48,7 @@ enum _State { created, opening, open, closing, closed }
 
 /// A single explicit-port connection attempt. Constructing or subscribing does
 /// not access hardware. Subscribe before open(); pausing ends the connection.
-final class SerialTransport implements CompanionTransport {
+final class SerialTransport implements CompanionTransport, EvidenceTransport {
   SerialTransport({
     required this.portPath,
     this.baudRate = 115200,
@@ -68,6 +69,15 @@ final class SerialTransport implements CompanionTransport {
     this._startup,
   }) {
     _initializeStream();
+  }
+
+  LinkEvidence? _evidence;
+
+  @override
+  void bindEvidence(LinkEvidence evidence) {
+    _evidence = evidence;
+    evidence.resources[LinkResource.serialConnection] = ReleaseState.unused;
+    evidence.resources[LinkResource.serialReader] = ReleaseState.unused;
   }
 
   final String portPath;
@@ -139,12 +149,15 @@ final class SerialTransport implements CompanionTransport {
       nativeSerialOperation(() {}, operatingSystem: _operatingSystem);
       kind = SerialTransportFailureKind.io;
       final connection = _connection = _createConnection(portPath);
+      _evidence?.resources[LinkResource.serialConnection] =
+          ReleaseState.acquired;
       await connection.open();
       _checkOpening();
       kind = SerialTransportFailureKind.configuration;
       await connection.configure(baudRate);
       _checkOpening();
       kind = SerialTransportFailureKind.io;
+      _evidence?.resources[LinkResource.serialReader] = ReleaseState.unknown;
       connection.startReader(
         onData: _receive,
         onError: (error, stack) => _terminate(
@@ -158,6 +171,7 @@ final class SerialTransport implements CompanionTransport {
         onDone: _readerDone,
       );
       _checkOpening();
+      _evidence?.resources[LinkResource.serialReader] = ReleaseState.acquired;
       _state = _State.open;
     } catch (error, stack) {
       failure =
@@ -258,6 +272,7 @@ final class SerialTransport implements CompanionTransport {
     // Encoder validates and copies before the first asynchronous yield.
     final bytes = encodeSerialFrame(content);
     final clock = _createClock();
+    final command = _evidence?.current;
     _sending = true;
     try {
       var offset = 0;
@@ -268,6 +283,7 @@ final class SerialTransport implements CompanionTransport {
         _checkDeadline(clock);
         final int count;
         try {
+          command?.writeCall();
           count = _connection!.write(Uint8List.sublistView(bytes, offset));
         } catch (error) {
           throw SerialTransportFailure(
@@ -282,6 +298,7 @@ final class SerialTransport implements CompanionTransport {
             'Serial write returned an invalid byte count.',
           );
         }
+        command?.progress(count);
         _checkDeadline(clock);
         offset += count;
         if (offset < bytes.length) {
@@ -365,18 +382,40 @@ final class SerialTransport implements CompanionTransport {
       final connection = _connection;
       if (_primary?.cause case NativeOpenCleanupFailure(:final cleanupError)
           when connection != null) {
+        _evidence?.resources[LinkResource.serialConnection] =
+            ReleaseState.failed;
         errors.add(cleanupError);
         // The adapter already attempted recovery. Retain the connection and
         // its uncertain descriptor instead of retrying close or freeing it.
         _unconfirmedConnections.add(connection);
       } else if (connection != null) {
         var closed = false;
+        final readerUsed =
+            _evidence?.resources[LinkResource.serialReader] !=
+            ReleaseState.unused;
+        _evidence?.resources[LinkResource.serialConnection] =
+            ReleaseState.releasing;
+        if (readerUsed) {
+          _evidence?.resources[LinkResource.serialReader] =
+              ReleaseState.releasing;
+        }
         try {
           await connection.stopReader();
+          if (readerUsed) {
+            _evidence?.resources[LinkResource.serialReader] =
+                ReleaseState.released;
+          }
           connection.closePort();
           closed = true;
         } catch (error) {
           errors.add(error);
+          if (_evidence?.resources[LinkResource.serialReader] ==
+              ReleaseState.releasing) {
+            _evidence?.resources[LinkResource.serialReader] =
+                ReleaseState.failed;
+          }
+          _evidence?.resources[LinkResource.serialConnection] =
+              ReleaseState.failed;
           // Retain the connection until exit when reader or descriptor
           // release is uncertain.
           _unconfirmedConnections.add(connection);
@@ -384,7 +423,11 @@ final class SerialTransport implements CompanionTransport {
         if (closed) {
           try {
             connection.dispose();
+            _evidence?.resources[LinkResource.serialConnection] =
+                ReleaseState.released;
           } catch (error) {
+            _evidence?.resources[LinkResource.serialConnection] =
+                ReleaseState.failed;
             errors.add(error);
           }
           _connection = null;

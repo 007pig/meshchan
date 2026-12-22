@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:meshcore_link/meshcore_link.dart' as link;
+import 'package:meshcore_link/meshcore_link.dart'
+    show LinkEvidence, ReleaseState;
 
 import '../errors.dart';
 import '../models/connection_profile.dart';
@@ -18,6 +20,49 @@ import 'validation.dart';
 enum RecordingPhase { registration, logical, cleanup }
 
 enum RecordingSaveState { notAttempted, committed, failed }
+
+enum SaveOutcome { pending, committed, failed, unknown }
+
+/// One invocation in launch order. Multiple observations of its receipt (the
+/// broadcast, a phase future, and done) never append another entry.
+final class SaveEvidence {
+  SaveEvidence._(this.phase, this.finalCleanup);
+  final RecordingPhase phase;
+  final bool finalCleanup;
+  SaveOutcome _state = SaveOutcome.pending;
+  SaveOutcome get state => _state;
+}
+
+/// Retained by a single admitted owner, independent of observer lifetimes.
+/// No payloads, transport handles, failures or subscription objects escape.
+final class RecordingEvidence {
+  RecordingEvidence({LinkEvidence? link}) : link = link ?? LinkEvidence();
+
+  final LinkEvidence link;
+  LocalId? _runId;
+  LocalId? get runId => _runId;
+  DateTime? _observedAt;
+  DateTime? get observedAt => _observedAt;
+  LogicalSummary? _logicalSummary;
+  LogicalSummary? get logicalSummary => _logicalSummary;
+  LogicalReason? get logicalReason => _logicalSummary?.reason;
+
+  /// The logical result arrived, but the clock failed before saveLogical.
+  bool get logicalClockFailed => _logicalSummary != null && _observedAt == null;
+  bool _done = false;
+  bool get done => _done;
+
+  final _saves = <SaveEvidence>[];
+  List<SaveEvidence> get saves => List.unmodifiable(_saves);
+  final _subscriptions = <ReleaseState>[];
+  List<ReleaseState> get subscriptions => List.unmodifiable(_subscriptions);
+
+  SaveEvidence _begin(RecordingPhase phase, bool finalCleanup) {
+    final save = SaveEvidence._(phase, finalCleanup);
+    _saves.add(save);
+    return save;
+  }
+}
 
 /// A completed persistence attempt. Committed means the transaction committed;
 /// a pending cleanup snapshot is explicitly not the final cleanup save.
@@ -101,6 +146,7 @@ final class Recording implements RecordedOperation {
     required this.appVersion,
     required this.createTransport,
     required List<RecordingSubscription> subscriptions,
+    this.evidence,
     this.generateId,
     this.clock,
     this.onRegistered,
@@ -120,10 +166,19 @@ final class Recording implements RecordedOperation {
         _SubscriptionSlot(HostCleanupStage.entriesSubscription),
       for (final plan in plans) _SubscriptionSlot(plan.stage),
     ];
+    if (evidence case final facts?) {
+      if (facts._saves.isNotEmpty) {
+        throw StateError('Recording evidence already in use.');
+      }
+      facts._subscriptions.addAll(
+        List.filled(_slots.length, link.ReleaseState.unused),
+      );
+    }
     _host = _slots.isEmpty
         ? CleanupScopeSummary(state: CleanupState.notRequired)
         : CleanupScopeSummary();
   }
+  final RecordingEvidence? evidence;
   final EffectiveParameters input;
   final String appVersion;
   final link.CompanionTransport Function() createTransport;
@@ -193,8 +248,11 @@ final class Recording implements RecordedOperation {
     Future<DiagnosticRun> Function() action, {
     bool finalCleanup = false,
   }) async {
+    final save = evidence?._begin(phase, finalCleanup);
     try {
       final snapshot = await action();
+      save?._state = SaveOutcome.committed;
+      evidence?._runId ??= snapshot.runId;
       // This callback only registers independent maintenance. It never awaits
       // pruning or changes the committed save outcome.
       onCommitted?.call(snapshot);
@@ -207,6 +265,7 @@ final class Recording implements RecordedOperation {
         ),
       );
     } on CoreException catch (e) {
+      save?._state = SaveOutcome.failed;
       return _report(
         RecordingSave(
           phase,
@@ -215,6 +274,10 @@ final class Recording implements RecordedOperation {
           finalCleanup: finalCleanup,
         ),
       );
+    } finally {
+      if (save?._state == SaveOutcome.pending) {
+        save?._state = SaveOutcome.unknown;
+      }
     }
   }
 
@@ -233,6 +296,7 @@ final class Recording implements RecordedOperation {
 
   void _own(int index, StreamSubscription<Object?> subscription) {
     _slots[index].subscription = subscription;
+    evidence?._subscriptions[index] = link.ReleaseState.acquired;
   }
 
   void _registerHostSubscriptions() {
@@ -263,21 +327,24 @@ final class Recording implements RecordedOperation {
     }
     _hostStopRequested = false;
     _hostStopping = true;
-    for (final slot in _slots) {
+    for (final (index, slot) in _slots.indexed) {
       final subscription = slot.subscription;
       if (subscription == null) {
         slot.finished = true;
         continue;
       }
+      evidence?._subscriptions[index] = link.ReleaseState.releasing;
       // Observe each source immediately, even when another cancellation hangs.
       unawaited(
         Future.sync(subscription.cancel).then<void>(
           (_) {
             slot.finished = true;
+            evidence?._subscriptions[index] = link.ReleaseState.released;
             _hostProgress();
           },
           onError: (Object e, StackTrace _) {
             slot.finished = true;
+            evidence?._subscriptions[index] = link.ReleaseState.failed;
             _hostFailures.add(
               projectFailure(
                 e,
@@ -316,6 +383,29 @@ final class Recording implements RecordedOperation {
         _hostDone.isCompleted &&
         !_cleanupDone.isCompleted) {
       _cleanupDone.complete(_cleanup);
+    }
+  }
+
+  // Session construction can reject evidence owned by another run. Report
+  // cleanup on this recording without touching that session's link facts.
+  Future<CleanupScopeSummary> _closeUnowned(
+    link.CompanionTransport transport,
+  ) async {
+    try {
+      await transport.close();
+      return CleanupScopeSummary(state: CleanupState.succeeded);
+    } catch (error) {
+      return CleanupScopeSummary(
+        state: CleanupState.failed,
+        failures: [
+          projectFailure(
+            error,
+            domain: FailureDomain.cleanup,
+            kind: FailureKind.cleanup,
+            stage: DiagnosticStage.startup,
+          ),
+        ],
+      );
     }
   }
 
@@ -408,6 +498,8 @@ final class Recording implements RecordedOperation {
     } on CoreException catch (e) {
       clockError = e;
     }
+    evidence?._observedAt = observed;
+    evidence?._logicalSummary = summary;
     _stopHost();
     _logical.complete(summary);
     final saving = clockError != null
@@ -477,6 +569,7 @@ final class Recording implements RecordedOperation {
       await Future<void>.delayed(Duration.zero);
       Future<LogicalSummary>? logicalFuture;
       Future<void>? observing;
+      link.CompanionTransport? unowned;
       link.MeshCoreSession? session;
       bool delegated = false;
       try {
@@ -485,10 +578,11 @@ final class Recording implements RecordedOperation {
           _coreDone.complete();
           logicalFuture = Future.value(_hostResult(LogicalReason.canceled));
         } else {
-          final transport = createTransport();
+          unowned = createTransport();
           final b = input.parameters.budgets;
           session = link.MeshCoreSession(
-            transport: transport,
+            evidence: evidence?.link,
+            transport: unowned,
             appName: 'Meshchan',
             maxQueuedCommands: 8,
             requestTimeout: Duration(seconds: b.requestTimeoutSeconds),
@@ -497,6 +591,7 @@ final class Recording implements RecordedOperation {
             ),
             startupDelay: Duration(milliseconds: b.startupDelayMilliseconds),
           );
+          unowned = null;
           final p = input.parameters;
           late Future<void> Function() start;
           if (p is PingProfileParameters || p is RespondProfileParameters) {
@@ -576,6 +671,9 @@ final class Recording implements RecordedOperation {
                 session.close,
               ).then((_) => CleanupScopeSummary(state: CleanupState.succeeded)),
             );
+          } else if (unowned != null) {
+            _core = CleanupScopeSummary(state: CleanupState.pending);
+            _observeCore(_closeUnowned(unowned));
           } else {
             _core = CleanupScopeSummary(state: CleanupState.notRequired);
             _coreDone.complete();
@@ -602,17 +700,17 @@ final class Recording implements RecordedOperation {
       );
       _cleanupSaved.complete(finalSave);
     }
-    _done.complete(
-      RecordedResult(
-        logical: await logical,
-        cleanup: await cleanupDone,
-        registration: registration,
-        logicalSave: await logicalSaved,
-        cleanupSave: await cleanupSaved,
-        saves: _saves,
-        coordinationFailure: _coordinationFailure,
-      ),
+    final result = RecordedResult(
+      logical: await logical,
+      cleanup: await cleanupDone,
+      registration: registration,
+      logicalSave: await logicalSaved,
+      cleanupSave: await cleanupSaved,
+      saves: _saves,
+      coordinationFailure: _coordinationFailure,
     );
+    evidence?._done = true;
+    _done.complete(result);
     _cleanupUpdates.close().ignore();
     _saveUpdates.close().ignore();
   }

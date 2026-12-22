@@ -118,7 +118,12 @@ extension _WorkerBleAdmission on WorkerDispatcher {
       _ble!.commit(grant);
       work.timer.cancel();
       _blePreparation = null;
-      _startDevice(work.start, work.scope.lease, prepared: work);
+      _startDevice(
+        work.start,
+        work.scope.lease,
+        envelope: requestId,
+        prepared: work,
+      );
       _reply(requestId, value: const Accepted());
     } catch (error) {
       final fault =

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:typed_data';
 
+import '../link_evidence.dart';
 import '../protocol/companion_messages.dart';
 import '../timer_delay.dart';
 import '../transport/companion_deadline.dart';
@@ -166,10 +167,13 @@ final class MeshCoreSessionFailed extends MeshCoreSessionEvent {
 
 /// One initialization attempt, exclusively owning an unused [CompanionTransport].
 /// Construction and event observation perform no I/O. Retry with a new transport
-/// and session. Ready commands share one bounded FIFO without retries.
+/// and session. Each session requires fresh [evidence] when supplied, even
+/// after a previous session closes. Ready commands share one bounded FIFO
+/// without retries.
 final class MeshCoreSession {
   MeshCoreSession({
     required this._transport,
+    this.evidence,
     String appName = 'Meshchan',
     this.requestTimeout = const Duration(seconds: 5),
     Duration? sendTimeout,
@@ -196,8 +200,10 @@ final class MeshCoreSession {
     if (maxQueuedCommands < 0) {
       throw ArgumentError('maxQueuedCommands must not be negative.');
     }
+    evidence?.claimSession(_transport);
   }
 
+  final LinkEvidence? evidence;
   final CompanionTransport _transport;
   late final DeadlineCompanionTransport? _deadlineTransport =
       switch (_transport) {
@@ -329,7 +335,11 @@ final class MeshCoreSession {
     if (_activeCommand != null && _queuedCommands.length >= maxQueuedCommands) {
       throw MeshCoreSessionQueueFull._(maxQueuedCommands);
     }
-    final command = _ReadyCommand(kind, content);
+    final command = _ReadyCommand(
+      kind,
+      content,
+      evidence?.reserve(kind.commandOpcode),
+    );
     if (_activeCommand == null) {
       // Reserve immediately, including before the first dispatch microtask.
       _scheduleCommand(command);
@@ -361,6 +371,7 @@ final class MeshCoreSession {
       return;
     }
     _activeCommand = null;
+    command.fact?.finish(success: false);
     command.completed.completeError(const _ReceptionReadWithdrawn());
     _advanceCommands();
   }
@@ -394,25 +405,27 @@ final class MeshCoreSession {
           CompanionDeadlineKind.initialization,
         );
       }
+      evidence?.resources[LinkResource.frames] = ReleaseState.unknown;
       _subscription = _transport.frames.listen(
         _receive,
         onError: _transportError,
         onDone: () => _transportError(null, StackTrace.current),
       );
+      evidence?.resources[LinkResource.frames] = ReleaseState.acquired;
       if (_initializationDeadline case final deadline?) {
         if (_state == MeshCoreSessionState.opening) {
           _armInitializationDeadline(deadline);
           _openTransport(
             () => _expire(deadline)
                 ? Future.value()
-                : _deadlineTransport!.openBefore(deadline),
+                : _countOpen(() => _deadlineTransport!.openBefore(deadline)),
           );
         }
       } else {
         _initializationTimer = Timer(timerDelay(initializationTimeout), () {
           _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
         });
-        _openTransport(_transport.open);
+        _openTransport(() => _countOpen(_transport.open));
       }
     } catch (error, stack) {
       _transportError(error, stack);
@@ -420,10 +433,24 @@ final class MeshCoreSession {
     return connecting.future;
   }
 
+  Future<void> _countOpen(Future<void> Function() open) {
+    if (evidence?.deferredDispatch == false) evidence?.opens++;
+    return open();
+  }
+
   void _openTransport(Future<void> Function() open) {
     // Future.sync observes both synchronous throws and eventual async errors.
     unawaited(
-      Future.sync(open).then<void>((_) => _opened(), onError: _transportError),
+      Future.sync(open).then<void>(
+        (_) {
+          if (evidence?.opens == 1) evidence?.openSucceeded ??= true;
+          _opened();
+        },
+        onError: (Object error, StackTrace stack) {
+          if (evidence?.opens == 1) evidence?.openSucceeded ??= false;
+          _transportError(error, stack);
+        },
+      ),
     );
   }
 
@@ -486,6 +513,7 @@ final class MeshCoreSession {
       kind,
       command,
       deadline,
+      command?.fact ?? evidence?.reserve(kind.commandOpcode),
     );
     if (deadline != null) {
       _armRequestDeadline(pending, deadline);
@@ -499,6 +527,12 @@ final class MeshCoreSession {
     unawaited(
       Future<void>.sync(() {
         if (!_isCurrent(pending) || _expire(deadline)) return Future.value();
+        final trace = evidence;
+        if (trace != null) {
+          trace.current = pending.fact;
+          pending.fact?.commandId = pending.id;
+          if (!trace.usb && !trace.deferredDispatch) pending.fact?.dispatch();
+        }
         command?.dispatched = true;
         if (command != null) _reception?._readDispatched(command);
         if (deadline != null) {
@@ -512,12 +546,19 @@ final class MeshCoreSession {
         return _transport.sendFrame(content);
       }).then<void>(
         (_) {
+          // A late local receipt belongs to this command even after invalidation.
+          if (evidence?.usb == false && pending.fact?.dispatched == true) {
+            pending.fact?.written();
+          }
           if (!_isCurrent(pending) || _expire(deadline)) return;
           pending.sent = true;
           command?.localWriteCompleted = true;
           _completeRequest(pending);
         },
         onError: (Object error, StackTrace stack) {
+          if (evidence?.usb == false && pending.fact?.dispatched == true) {
+            pending.fact?.writeFailed();
+          }
           if (_isCurrent(pending)) _transportError(error, stack);
         },
       ),
@@ -589,6 +630,10 @@ final class MeshCoreSession {
     _PendingRequest pending,
     CompanionCommandDisposition disposition,
   ) {
+    pending.fact?.finish(
+      success: disposition == CompanionCommandDisposition.response,
+      emptyRead: pending.response is NoMoreMessagesResponse,
+    );
     if (!pending.handedOff) return;
     pending.handedOff = false;
     _deadlineTransport!.commandSettled(pending.id, disposition);
@@ -613,19 +658,32 @@ final class MeshCoreSession {
     _reception?._observe(response);
     final pending = _pending;
     if (response is DeviceErrorResponse && pending != null) {
-      if (_expire(pending.deadline)) return;
+      if (!_observeReply(pending, rejected: true)) return;
       _settleDisposition(pending, CompanionCommandDisposition.rejected);
       _fail(_failure(MeshCoreSessionFailureKind.deviceRejected, response));
     } else if (pending != null &&
         pending.accepts(response) &&
         pending.response == null) {
-      if (_expire(pending.deadline)) return;
+      if (!_observeReply(pending, rejected: false)) return;
       pending.response = response;
       pending.command?.matchingResponseObserved = true;
       _completeRequest(pending);
     } else {
       _emit(MeshCoreSessionUnassociatedResponse._(response, _state));
     }
+  }
+
+  bool _observeReply(_PendingRequest pending, {required bool rejected}) {
+    // At the cutoff retain the observation on the old slot, even though
+    // expiration has already settled the command and detached that slot.
+    final expired = _expire(pending.deadline);
+    final trace = evidence;
+    pending.fact?.reply(
+      rejected: rejected,
+      requiresSettlement: pending.deadline != null,
+      attributable: !expired && trace?.canAttributeReplies == true,
+    );
+    return !expired;
   }
 
   void _completeRequest(_PendingRequest pending) {
@@ -720,6 +778,7 @@ final class MeshCoreSession {
     _ReadyCommand command,
     MeshCoreSessionFailure failure,
   ) {
+    command.fact?.finish(success: false);
     command.completed.completeError(
       MeshCoreSessionCommandFailure._(command, failure),
       failure.stackTrace,
@@ -737,6 +796,7 @@ final class MeshCoreSession {
   /// for native exit confirmation. Logical connect/command failure does not
   /// await it. Accepted commands fail promptly with frozen cancellation facts.
   Future<void> close() {
+    evidence?.closeRequests++;
     if (_closing case final closing?) return closing;
     final canceled = _failure(MeshCoreSessionFailureKind.canceled);
     _setState(MeshCoreSessionState.closing);
@@ -747,6 +807,7 @@ final class MeshCoreSession {
 
   Future<void> _beginCleanup() {
     if (_closing case final closing?) return closing;
+    evidence?.resources[LinkResource.session] = ReleaseState.releasing;
     final completed = Completer<void>();
     final closing = _closing = completed.future;
     // Observe automatic cleanup without hiding the same result from close().
@@ -764,13 +825,23 @@ final class MeshCoreSession {
   Future<void> _cleanup() async {
     // Keep reception alive and unpaused until transport cleanup settles.
     try {
+      evidence?.resources[LinkResource.transport] = ReleaseState.releasing;
       await _transport.close();
+      evidence?.resources[LinkResource.transport] = ReleaseState.released;
     } catch (error, stack) {
+      evidence?.resources[LinkResource.transport] = ReleaseState.failed;
       _recordCleanupFailure(error, stack);
     }
     try {
+      if (_subscription != null) {
+        evidence?.resources[LinkResource.frames] = ReleaseState.releasing;
+      }
       await _subscription?.cancel();
+      if (_subscription != null) {
+        evidence?.resources[LinkResource.frames] = ReleaseState.released;
+      }
     } catch (error, stack) {
+      evidence?.resources[LinkResource.frames] = ReleaseState.failed;
       _recordCleanupFailure(error, stack);
     }
     if (_state == MeshCoreSessionState.closing) {
@@ -784,6 +855,9 @@ final class MeshCoreSession {
             _recordCleanupFailure(error, stack),
       ),
     );
+    evidence?.resources[LinkResource.session] = _cleanupFailures.isEmpty
+        ? ReleaseState.released
+        : ReleaseState.failed;
     if (_cleanupFailures.isNotEmpty) {
       final failure = _cleanupFailures.first;
       Error.throwWithStackTrace(failure, failure.stackTrace);
@@ -825,7 +899,8 @@ enum _RequestKind {
 }
 
 final class _ReadyCommand {
-  _ReadyCommand(this.kind, this.content);
+  _ReadyCommand(this.kind, this.content, this.fact);
+  final CommandEvidence? fact;
 
   final _RequestKind kind;
   final Uint8List content;
@@ -836,7 +911,8 @@ final class _ReadyCommand {
 }
 
 final class _PendingRequest {
-  _PendingRequest(this.id, this.kind, this.command, this.deadline);
+  _PendingRequest(this.id, this.kind, this.command, this.deadline, this.fact);
+  final CommandEvidence? fact;
 
   final int id;
   final _RequestKind kind;

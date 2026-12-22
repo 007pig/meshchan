@@ -11,6 +11,46 @@ import 'support/controlled_tcp.dart';
 import 'support/session_test_support.dart';
 
 void main() {
+  for (final progress in [0, 2]) {
+    test(
+      'stop after dispatch with $progress bytes withdraws only the queued send',
+      () {
+        fakeAsync((clock) {
+          final harness = _Session(clock)..ready();
+          final socket = harness.tcp.socket..writeSizes.add(progress);
+          final before = socket.accepted.length;
+          final active = Outcome(sendData(harness.session));
+          final queued = Outcome(sendData(harness.session));
+          clock.flushMicrotasks();
+          expect(socket.accepted.length - before, progress);
+          expect(socket.writeArmed, isTrue);
+          final facts = harness.session.evidence!;
+          final first = facts.commands[2], second = facts.commands[3];
+          expect((first.writeCalls, first.bytes), (1, progress));
+          expect(second.disposition, CommandDisposition.queued);
+          expect(facts.datagrams, 1);
+          expect(harness.commands, [0x16, 1, 0x3e]);
+          harness.stop();
+          expect(
+            (active.error! as MeshCoreSessionCommandFailure).dispatched,
+            isTrue,
+          );
+          expect(
+            (queued.error! as MeshCoreSessionCommandFailure).dispatched,
+            isFalse,
+          );
+          expect(first.disposition, CommandDisposition.unresolved);
+          expect(second.disposition, CommandDisposition.unsubmitted);
+          expect(second.dispatched, isFalse);
+          socket.event(RawSocketEvent.write);
+          clock.elapse(const Duration(minutes: 1));
+          expect(facts.datagrams, 1);
+          expect(harness.commands, [0x16, 1, 0x3e]);
+        });
+      },
+    );
+  }
+
   test('initialization waits for local write and first matching reply in either order', () {
     fakeAsync((clock) {
       final harness = _Session(clock);
@@ -32,6 +72,11 @@ void main() {
       clock.flushMicrotasks();
       expect(harness.commands, [0x16, 0x16, 1]);
       expect(harness.tcp.socket.writeOffsets, [0, 2, 0]);
+      final query = session.evidence!.commands.first;
+      expect((query.writeCalls, query.bytes), (2, 5));
+      expect(query.responseOrder, lessThan(query.writeOrder!));
+      expect(query.succeeded, isTrue);
+      expect(session.evidence!.submissions, 2);
       expect(
         harness.tcp.socket.writes.last,
         encodeSerialFrame(encodeAppStart()),
@@ -79,6 +124,10 @@ void main() {
       expect(error.dispatched, isTrue);
       expect(error.localWriteCompleted, isFalse);
       expect(error.matchingResponseObserved, isTrue);
+      final fact = session.evidence!.commands.last;
+      expect(fact.responseObserved, isTrue);
+      expect(fact.succeeded, isFalse);
+      expect(fact.disposition, CommandDisposition.response);
       expect(observed, ['frame 131', 'failed']);
       expect(error.sessionFailure, same(session.lastFailure));
       expect(error.sessionFailure.kind, MeshCoreSessionFailureKind.transport);
@@ -310,6 +359,10 @@ void main() {
         );
         expect(failure.matchingResponseObserved, isTrue);
         expect(failure.localWriteCompleted, isFalse);
+        final fact = harness.session.evidence!.commands.last;
+        expect(fact.responseObserved, isTrue);
+        expect(fact.succeeded, isFalse);
+        expect(fact.localWriteCompleted, isFalse);
         expect(socket.writeOffsets, [0, 0, 0, 0]);
         expect(harness.tcp.calls, hasLength(1));
         harness.stop();
@@ -384,6 +437,7 @@ final class _Session {
   _Session(this.clock, {Duration? request, Duration? initialization}) {
     session = MeshCoreSession(
       transport: tcp.transport,
+      evidence: LinkEvidence(exclusive: true),
       requestTimeout: request ?? const Duration(seconds: 5),
       initializationTimeout: initialization ?? const Duration(seconds: 15),
     );

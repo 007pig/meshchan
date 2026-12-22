@@ -15,17 +15,20 @@ final class FiniteDeviceCheck {
     this.options, {
     required this.createTransport,
     required this.publish,
+    this.evidence,
     MeshCoreSession Function(CompanionTransport, DeviceCheckOptions)?
     createSession,
     Future<void> Function(StreamSubscription<MeshCoreSessionEvent>)?
     cancelObserver,
-  }) : createSession = createSession ?? _session,
+  }) : createSession = createSession ?? ((t, o) => _session(t, o, evidence)),
        cancelObserver = cancelObserver ?? _cancelObserver;
   static MeshCoreSession _session(
     CompanionTransport transport,
     DeviceCheckOptions o,
+    LinkEvidence? evidence,
   ) => MeshCoreSession(
     transport: transport,
+    evidence: evidence,
     appName: 'Meshchan',
     requestTimeout: Duration(seconds: o.requestSeconds),
     initializationTimeout: Duration(seconds: o.initializationSeconds),
@@ -35,6 +38,7 @@ final class FiniteDeviceCheck {
     StreamSubscription<MeshCoreSessionEvent> subscription,
   ) => subscription.cancel();
   final int id;
+  final LinkEvidence? evidence;
   final ConnectionTarget target;
   final DeviceCheckOptions options;
   final CompanionTransportFactory createTransport;
@@ -121,7 +125,10 @@ final class FiniteDeviceCheck {
     _emit();
   }
 
-  Future<void> run() async {
+  Future<void>? _runResult;
+  Future<void> run() => _runResult ??= _run();
+
+  Future<void> _run() async {
     CompanionTransport? unowned;
     StreamSubscription<MeshCoreSessionEvent>? observer;
     try {
@@ -148,6 +155,7 @@ final class FiniteDeviceCheck {
         },
       );
       _observer = DeviceCleanup.pending;
+      evidence?.resources[LinkResource.checkObserver] = ReleaseState.acquired;
       if (_cancellation != null) return;
       try {
         final info = await session.connect();
@@ -167,6 +175,8 @@ final class FiniteDeviceCheck {
       if (_sessionValue != null) {
         await _close(); // Same actual close result on every path.
       } else if (unowned != null) {
+        // A rejected claim may belong to another live session. Report this
+        // transport's cleanup only on the Check that created it.
         try {
           await unowned.close();
           _cleanup = DeviceCleanup.succeeded;
@@ -182,11 +192,16 @@ final class FiniteDeviceCheck {
       }
       if (observer != null) {
         try {
+          evidence?.resources[LinkResource.checkObserver] =
+              ReleaseState.releasing;
           await cancelObserver(observer);
+          evidence?.resources[LinkResource.checkObserver] =
+              ReleaseState.released;
           _observer = _observerFailure == null
               ? DeviceCleanup.succeeded
               : DeviceCleanup.failed;
         } catch (_) {
+          evidence?.resources[LinkResource.checkObserver] = ReleaseState.failed;
           _observer = DeviceCleanup.failed;
           _observerFailure = const DeviceFailure('observerCleanup');
         }

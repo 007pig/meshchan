@@ -42,13 +42,24 @@ final class UsbInitializationTransport extends _UsbInitializationTransport {
       );
 }
 
-class _UsbInitializationTransport implements CompanionTransport {
+class _UsbInitializationTransport
+    implements CompanionTransport, EvidenceTransport {
   _UsbInitializationTransport(
     this._describe,
     this._create,
     this._app,
     this._trace,
   );
+
+  LinkEvidence? _evidence;
+  CommandEvidence? _extra;
+
+  @override
+  void bindEvidence(LinkEvidence evidence) {
+    _evidence = evidence;
+    evidence.usb = true;
+    evidence.resources[LinkResource.usbReader] = ReleaseState.unused;
+  }
 
   final SerialPortDescription Function() _describe;
   final CompanionTransport Function(_UsbStartupSync?) _create;
@@ -105,6 +116,7 @@ class _UsbInitializationTransport implements CompanionTransport {
     final inner = _inner = _create(
       _candidate ? _UsbStartupSync(_trace == null ? null : _report) : null,
     );
+    _evidence?.bind(inner);
     _subscription = inner.frames.listen(
       _receive,
       onError: (Object error, StackTrace stack) {
@@ -122,6 +134,7 @@ class _UsbInitializationTransport implements CompanionTransport {
       },
       onDone: () => unawaited(_frames.close()),
     );
+    _evidence?.resources[LinkResource.usbReader] = ReleaseState.acquired;
     await inner.open();
   }
 
@@ -152,6 +165,11 @@ class _UsbInitializationTransport implements CompanionTransport {
                 inner is SerialTransport &&
                 inner._isAfterCompletionQuery(frameNumber));
         if (matches && --_needed == 0) {
+          // A single Heltec startup reply satisfies the wrapper but does
+          // not establish a separate response to an extra first query.
+          if (_commands == 1 || !_heltec) {
+            _extra?.reply(rejected: false, attributable: false);
+          }
           waiter.complete();
         }
       }
@@ -164,6 +182,7 @@ class _UsbInitializationTransport implements CompanionTransport {
 
   Future<void> _close() async {
     _closing = true;
+    _extra?.finish(success: false);
     final waiter = _waiter;
     if (waiter != null && !waiter.isCompleted) {
       _report('handshakeClosed', {
@@ -179,8 +198,15 @@ class _UsbInitializationTransport implements CompanionTransport {
       rethrow;
     } finally {
       try {
+        if (_subscription != null) {
+          _evidence?.resources[LinkResource.usbReader] = ReleaseState.releasing;
+        }
         await _subscription?.cancel();
+        if (_subscription != null) {
+          _evidence?.resources[LinkResource.usbReader] = ReleaseState.released;
+        }
       } catch (_) {
+        _evidence?.resources[LinkResource.usbReader] = ReleaseState.failed;
         // Preserve the transport close error when both cleanups fail.
         if (!closeFailed) rethrow;
       } finally {
@@ -196,8 +222,16 @@ class _UsbInitializationTransport implements CompanionTransport {
       throw StateError('USB initialization is closing or writing.');
     }
     final inner = _requireInner(_inner);
+    final command = _evidence?.current;
     if (_commands == 2 || (!_app && !_candidate)) {
-      await inner.sendFrame(content);
+      command?.dispatch();
+      try {
+        await inner.sendFrame(content);
+        command?.written();
+      } catch (_) {
+        command?.writeFailed();
+        rethrow;
+      }
       return;
     }
     final first = _commands == 0;
@@ -208,16 +242,43 @@ class _UsbInitializationTransport implements CompanionTransport {
     final waiter = _waiter = Completer<void>();
     waiter.future.ignore();
     try {
-      await inner.sendFrame(content);
+      command?.dispatch();
+      try {
+        await inner.sendFrame(content);
+        command?.written();
+      } catch (_) {
+        command?.writeFailed();
+        rethrow;
+      }
       if (_closing) throw StateError('USB initialization was closed.');
-      if (!first && _heltec && inner is SerialTransport) {
-        await inner._sendFrame(_query, completionQuery: true);
-      } else if (_app) {
-        await inner.sendFrame(_query);
+      final completion = !first && _heltec && inner is SerialTransport;
+      if (completion || _app) {
+        final extra = _extra = _evidence?.extraQuery();
+        extra?.dispatch();
+        try {
+          if (completion) {
+            await inner._sendFrame(_query, completionQuery: true);
+          } else {
+            await inner.sendFrame(_query);
+          }
+          extra?.written();
+        } catch (_) {
+          extra?.writeFailed();
+          rethrow;
+        }
       }
       if (first || _app || _heltec) await waiter.future;
+      if (_extra case final extra?) {
+        extra.finish(
+          success: extra.localWriteCompleted && extra.responseObserved,
+        );
+      }
       _commands++;
+    } catch (_) {
+      _extra?.finish(success: false);
+      rethrow;
     } finally {
+      _extra = null;
       _waiter = null;
     }
   }

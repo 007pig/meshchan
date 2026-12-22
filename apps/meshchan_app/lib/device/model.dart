@@ -113,7 +113,9 @@ final class DeviceModel extends ChangeNotifier {
     final attempt = state.deviceCheck;
     final info = attempt?.info;
     final label = _checkBleLabel;
-    if (label != null && info != null && attempt?.id == handle?.id) {
+    if (label != null &&
+        info != null &&
+        (attempt?.id == handle?.id && state.generation == handle?.generation)) {
       _lastBleInfoSource = (
         target: info.target,
         observedAt: info.observedAt,
@@ -137,7 +139,9 @@ final class DeviceModel extends ChangeNotifier {
   RuntimeSnapshot get snapshot => runtime.snapshot;
   DeviceCheckSnapshot? get checkAttempt {
     final attempt = snapshot.deviceCheck;
-    return checkRequestedAt == null || attempt?.id == handle?.id
+    return checkRequestedAt == null ||
+            (attempt?.id == handle?.id &&
+                snapshot.generation == handle?.generation)
         ? attempt
         : null;
   }
@@ -577,10 +581,11 @@ final class DeviceModel extends ChangeNotifier {
   Future<void> cancel() async {
     final id = _cancelableCheck;
     if (id == null) return;
+    final key = handle?.key ?? (generation: snapshot.generation, id: id);
     cancelRequested = id;
     _notify();
     try {
-      await runtime.cancelDeviceCheck(id);
+      await runtime.cancelDeviceCheck(key);
     } catch (e) {
       if (cancelRequested != id) return;
       cancelFailure = RuntimeFault.from(e);

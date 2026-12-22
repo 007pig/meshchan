@@ -112,3 +112,4 @@ export 'src/transport/serial_transport.dart'
         SerialTransportFailureKind,
         UsbInitializationTransport,
         createUsbCompanionTransport;
+export 'src/link_evidence.dart';

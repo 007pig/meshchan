@@ -44,7 +44,7 @@ abstract interface class AppRuntime {
     DeviceCheckOptions options, {
     SavedSource? source,
   });
-  Future<void> cancelDeviceCheck(int id);
+  Future<void> cancelDeviceCheck(DeviceCheckKey key);
   DiagnosticHandle startRecordedDiagnostic(
     ConnectionTarget target,
     EffectiveParameterRequest parameters, {
@@ -154,6 +154,10 @@ final class RuntimeController implements AppRuntime {
   bool get _workerMayOwnResources => _spawnPending || _workerSpawned;
   int _nextId = 0, _offlineVersion = 0;
   int _nextCheck = 0, _nextDiagnostic = 0;
+  // Includes local refusals that never reach a Worker envelope.
+  int get deviceIntentCount => _nextCheck + _nextDiagnostic;
+  DeviceIntent? _lastDeviceIntent;
+  DeviceIntent? get lastDeviceIntent => _lastDeviceIntent;
   bool _diagnosticStarting = false;
   bool _checkStarting = false;
   bool _deviceRequestPending = false;
@@ -917,18 +921,19 @@ final class RuntimeController implements AppRuntime {
     SavedSource? source,
   }) {
     final id = ++_nextDiagnostic;
-    if (_diagnosticStarting) {
-      return _diagnosticHandle(
-        id,
-        Future.error(const RuntimeFault(host: CoordinationFault.deviceBusy)),
-      );
-    }
     final start = StartRecordedDiagnostic(
       id,
       target,
       parameters,
       source: source,
     );
+    _lastDeviceIntent = start.intent(generation);
+    if (_diagnosticStarting) {
+      return _diagnosticHandle(
+        id,
+        Future.error(const RuntimeFault(host: CoordinationFault.deviceBusy)),
+      );
+    }
     if (!start.validInputs) {
       return _diagnosticHandle(
         id,
@@ -984,6 +989,8 @@ final class RuntimeController implements AppRuntime {
     SavedSource? source,
   }) {
     final id = ++_nextCheck;
+    final start = StartDeviceCheck(id, target, options, source: source);
+    _lastDeviceIntent = start.intent(generation);
     if (_checkStarting) {
       final rejected = Future<void>.error(
         const RuntimeFault(host: CoordinationFault.deviceBusy),
@@ -991,11 +998,9 @@ final class RuntimeController implements AppRuntime {
       unawaited(
         rejected.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
       );
-      return DeviceCheckHandle(id, rejected);
+      return DeviceCheckHandle(generation, id, rejected);
     }
-    final reply = request(
-      StartDeviceCheck(id, target, options, source: source),
-    );
+    final reply = request(start);
     _checkStarting = true;
     final accepted = reply
         .then<void>((_) {})
@@ -1004,16 +1009,20 @@ final class RuntimeController implements AppRuntime {
     unawaited(
       accepted.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
     );
-    return DeviceCheckHandle(id, accepted);
+    return DeviceCheckHandle(generation, id, accepted);
   }
 
   @override
-  Future<void> cancelDeviceCheck(int id) async {
+  Future<void> cancelDeviceCheck(DeviceCheckKey key) async {
+    if (key.generation != generation) {
+      throw const RuntimeFault(host: CoordinationFault.staleRequest);
+    }
+    final id = key.id;
     if (_cancelPreparingStart(BleBridgeStartKind.check, id) &&
         _commands == null) {
       return;
     }
-    await request(CancelDeviceCheck(id));
+    await request(CancelDeviceCheck(key.generation, id));
   }
 
   bool _cancelPreparingStart(BleBridgeStartKind kind, int id) {

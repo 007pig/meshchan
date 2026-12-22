@@ -16,6 +16,7 @@ import 'device_check.dart';
 
 part 'ble_start_admission.dart';
 part 'connection_worker.dart';
+part 'device_attempt.dart';
 
 /// Production entry deliberately captures no host resources or closures.
 void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
@@ -33,6 +34,7 @@ void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
 /// Synchronous lease acquisition precedes resolution, repository I/O and factory
 /// construction. Unknown release is retained rather than cleared in finally.
 final class DeviceGate {
+  LinkEvidence? _evidence;
   DeviceGateState state = DeviceGateState.free;
   int generation = 0;
   int acquire() {
@@ -49,6 +51,10 @@ final class DeviceGate {
             state == DeviceGateState.quarantined && lateEvidence && released)) {
       return;
     }
+    _evidence?.resources[LinkResource.lease] = released
+        ? ReleaseState.released
+        : ReleaseState.unknown;
+    if (released) _evidence = null;
     state = released ? DeviceGateState.free : DeviceGateState.quarantined;
   }
 }
@@ -110,6 +116,7 @@ final class WorkerDispatcher {
   DeviceInformation? _lastDeviceInfo;
   int _lastCheckId = 0;
   bool _permanentStop = false;
+  late final attempts = DeviceAttempts(bootstrap.generation);
   final gate = DeviceGate();
   CoreStorage? _storage;
   final _revisions = <LocalId, int>{};
@@ -260,6 +267,8 @@ final class WorkerDispatcher {
     }
     _lastId = id;
     final request = message.request;
+    if (request is DeviceStartRequest) attempts._receive(request);
+    if (request is PrepareBleStart) attempts._receive(request.start);
     switch (request) {
       case ConnectionRequest():
         _connectionRequest(id, request);
@@ -348,7 +357,7 @@ final class WorkerDispatcher {
               host: CoordinationFault.commandPathUnverified,
             );
           }
-          _startDevice(request, gate.acquire());
+          _startDevice(request, gate.acquire(), envelope: id);
           _reply(id, value: const Accepted());
         } catch (e) {
           _reply(id, error: e);
@@ -426,6 +435,13 @@ final class WorkerDispatcher {
         _emit();
         _reply(id, value: result);
       case CancelDeviceCheck():
+        if (request.generation != bootstrap.generation) {
+          _reply(
+            id,
+            error: const RuntimeFault(host: CoordinationFault.staleRequest),
+          );
+          return;
+        }
         if (_retireMatchingStart(
               BleBridgeStartKind.check,
               request.id,
@@ -784,7 +800,8 @@ final class WorkerDispatcher {
   CompanionTransport _operationTransport(
     ConnectionTarget target,
     CompanionTransportFactory wired,
-    _BlePreparation? prepared, {
+    _BlePreparation? prepared,
+    DeviceAttempt facts, {
     void Function(BleBridgeReleaseFact)? onBleRelease,
   }) {
     if (prepared == null) {
@@ -792,6 +809,7 @@ final class WorkerDispatcher {
         throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
       }
       final cutoff = _commandPaths.wiredEvidenceCutoff;
+      facts._factoryCalls++;
       final transport = wired(target);
       if (cutoff == null) return transport;
       return switch (transport) {
@@ -805,14 +823,33 @@ final class WorkerDispatcher {
     }
     final grant = prepared.grant!;
     final evidence = _verifyBlePath(grant);
-    return _ble!.createTransport(
+    late final BleWorkerProxy proxy;
+    facts._factoryCalls++;
+    proxy = _ble!.createTransport(
       grant,
       evidenceCutoff: evidence.validUntil,
-      onOpened: () => _commandPaths.bleOpened(evidence),
-      onWriteDispatched: (id) => _commandPaths.bleWriteDispatched(grant, id),
-      onWriteSettled: (id, disposition) =>
-          _commandPaths.bleWriteSettled(grant, id, disposition),
+      onOpened: () {
+        facts._nativeGeneration = proxy.nativeGeneration;
+        _commandPaths.bleOpened(evidence);
+      },
+      onWriteDispatched: (id) {
+        if (facts.link.current case final command?) {
+          facts._nativeWrites[id] = command;
+        }
+        _commandPaths.bleWriteDispatched(grant, id);
+      },
+      onWriteSettled: (id, disposition) {
+        if (disposition == BlePathWriteDisposition.notSubmitted) {
+          facts._nativeWrites[id]?.proveUnsubmitted();
+        }
+        if (facts._nativeWrites[id]?.summarized == true) {
+          facts._nativeWrites.remove(id);
+        }
+        _commandPaths.bleWriteSettled(grant, id, disposition);
+      },
       onRelease: (fact) {
+        facts._nativeGeneration = proxy.nativeGeneration;
+        facts._bleRelease = fact;
         if (gate.generation != prepared.scope.lease) return;
         if (fact == BleBridgeReleaseFact.unknown &&
             gate.state == DeviceGateState.occupied) {
@@ -822,6 +859,8 @@ final class WorkerDispatcher {
         onBleRelease?.call(fact);
       },
     );
+    facts._nativeAttempt = proxy.attempt;
+    return proxy;
   }
 
   void _verifyWiredPath(ConnectionTarget target) {
@@ -838,7 +877,15 @@ final class WorkerDispatcher {
     DeviceStartRequest request,
     int lease, {
     _BlePreparation? prepared,
+    required int envelope,
   }) {
+    final facts = attempts.admit(
+      request,
+      lease: lease,
+      envelope: envelope,
+      grant: prepared?.grant,
+    );
+    gate._evidence = facts.link;
     switch (request) {
       case StartRecordedDiagnostic():
         _lastAttemptId = request.id;
@@ -849,7 +896,9 @@ final class WorkerDispatcher {
             request.target,
             _createDiagnosticTransport,
             prepared,
+            facts,
           ),
+          facts: facts,
           lease: lease,
           prepared: prepared,
           beforeRecording: () {
@@ -867,13 +916,16 @@ final class WorkerDispatcher {
           request.id,
           request.target,
           request.options,
+          evidence: facts.link,
           createTransport: (target) => _operationTransport(
             target,
             _createCheckTransport,
             prepared,
+            facts,
             onBleRelease: check.observeBleRelease,
           ),
           publish: (value) {
+            facts._observeCheck(value);
             if (gate.generation != lease) return;
             _checkSnapshot = value;
             if (value.info != null) _lastDeviceInfo = value.info;
@@ -881,6 +933,7 @@ final class WorkerDispatcher {
           },
         );
         _checkSnapshot = check.snapshot;
+        facts._observeCheck(check.snapshot);
         final completion = prepared?.completion ?? Completer<void>();
         _trackDevice(
           lease,
@@ -1199,6 +1252,7 @@ final class WorkerDispatcher {
     Future<EffectiveParameters> Function(CoreStorage) resolve,
     CompanionTransport Function() createTransport, {
     int? lease,
+    DeviceAttempt? facts,
     _BlePreparation? prepared,
     void Function()? beforeRecording,
   }) {
@@ -1206,10 +1260,16 @@ final class WorkerDispatcher {
       throw const RuntimeFault(host: CoordinationFault.stopped);
     }
     final operationLease = lease ?? gate.acquire();
-    final attempt = _attempt = _RecordingAttempt(id, operationLease, prepared);
+    final attempt = _attempt = _RecordingAttempt(
+      id,
+      operationLease,
+      prepared,
+      facts,
+    );
     _adapter = null;
     final completion = prepared?.completion ?? Completer<void>();
     _operation = _attemptSnapshot(attempt);
+    facts?._observeRecording(_operation!);
     _trackDevice(
       operationLease,
       completion,
@@ -1231,6 +1291,7 @@ final class WorkerDispatcher {
     CompanionTransport Function() createTransport,
     void Function()? beforeRecording,
   ) async {
+    final facts = attempt.facts;
     bool obtainedOperation = false;
     void settle(bool released) {
       if (attempt.prepared case final prepared?) {
@@ -1260,11 +1321,14 @@ final class WorkerDispatcher {
         }
       });
       final parameters = await resolved.future;
-      if (parameters == null || attempt.canceled || _stop) return;
+      if (parameters == null) return;
+      facts?._resolvedParameters = parameters.parameters;
+      if (attempt.canceled || _stop) return;
       beforeRecording?.call();
       final operation = _storage!.record(
         parameters: parameters,
         appVersion: appVersion,
+        evidence: facts?.recording,
         createTransport: createTransport,
       );
       obtainedOperation = true;
@@ -1272,6 +1336,7 @@ final class WorkerDispatcher {
         operation,
         attempt.lease,
         (value) {
+          facts?._observeRecording(value);
           if (!identical(_attempt, attempt) ||
               attempt.lease != gate.generation) {
             return;
@@ -1287,9 +1352,11 @@ final class WorkerDispatcher {
           _emit();
         },
         attemptId: attempt.id,
+        evidence: facts?.link,
         isCancelRequested: () => attempt.canceled,
       );
       _operation = adapter.snapshot;
+      facts?._observeRecording(_operation!);
       _emit();
       if (attempt.canceled || _stop) adapter.cancel();
       final result = await adapter.settled;
@@ -1317,6 +1384,7 @@ final class WorkerDispatcher {
         _operation = _attemptSnapshot(attempt, done: true);
         settle(true);
       }
+      if (identical(_attempt, attempt)) facts?._observeRecording(_operation!);
       if (_stop) _stopApplied = true;
       _captureMaintenance();
       _observeMaintenance();
@@ -1418,7 +1486,8 @@ final class _ScanReservation {
 }
 
 final class _RecordingAttempt {
-  _RecordingAttempt(this.id, this.lease, this.prepared);
+  _RecordingAttempt(this.id, this.lease, this.prepared, this.facts);
+  final DeviceAttempt? facts;
   final int id, lease;
   final _BlePreparation? prepared;
   bool canceled = false;
@@ -1427,7 +1496,16 @@ final class _RecordingAttempt {
 /// Keeps the proof used for wired admission through asynchronous Open and the
 /// first handoff to the adapter, including a configured Session startup delay.
 base class _WiredEvidenceTransport<T extends CompanionTransport>
-    implements CompanionTransport {
+    implements CompanionTransport, EvidenceTransport {
+  LinkEvidence? _evidence;
+
+  @override
+  void bindEvidence(LinkEvidence evidence) {
+    _evidence = evidence;
+    evidence.deferredDispatch = true;
+    evidence.bind(_transport);
+  }
+
   _WiredEvidenceTransport(this._transport, this._clock, this._cutoff);
 
   final T _transport;
@@ -1443,8 +1521,15 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
 
   Future<void> _open(Future<void> Function() open) async {
     _requireEvidence();
-    await open();
-    _requireEvidence();
+    _evidence?.opens++;
+    try {
+      await open();
+    } catch (_) {
+      _evidence?.openSucceeded = false;
+      rethrow;
+    }
+    _evidence?.openSucceeded = true;
+    _requireEvidence(afterOpen: true);
   }
 
   @override
@@ -1454,13 +1539,18 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
   }
 
   void _beforeSend() {
-    if (_sentFirstCommand) return;
-    _requireEvidence();
-    _sentFirstCommand = true;
+    if (!_sentFirstCommand) {
+      _requireEvidence();
+      _sentFirstCommand = true;
+    }
+    final evidence = _evidence;
+    if (evidence != null && !evidence.usb) evidence.current?.dispatch();
   }
 
-  void _requireEvidence() {
-    if (_clock.now() >= _cutoff) {
+  void _requireEvidence({bool afterOpen = false}) {
+    final valid = _clock.now() < _cutoff;
+    if (afterOpen) _evidence?.wiredEvidenceValidAfterOpen = valid;
+    if (!valid) {
       throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
     }
   }

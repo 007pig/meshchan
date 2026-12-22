@@ -11,6 +11,76 @@ import 'support/controlled_tcp.dart';
 import 'support/session_test_support.dart';
 
 void main() {
+  for (final cancel in [false, true]) {
+    test('lookup ownership survives cancellation: $cancel', () async {
+      late FakeAsync virtual;
+      late Outcome<void> release;
+      fakeAsync((clock) {
+        virtual = clock;
+        final resolution = Completer<InternetAddress>();
+        var lookups = 0, dials = 0;
+        final evidence = LinkEvidence();
+        final session = MeshCoreSession(
+          evidence: evidence,
+          transport: TcpTransport(
+            TcpTarget(host: 'owned.test', port: 4321),
+            resolver: (_) {
+              lookups++;
+              return resolution.future;
+            },
+            connector: (_, _) {
+              dials++;
+              throw StateError('unexpected connection');
+            },
+          ),
+        );
+        final opened = Outcome(session.connect());
+        clock.flushMicrotasks();
+        expect(
+          evidence.resources[LinkResource.connector],
+          ReleaseState.acquired,
+        );
+        final closed = cancel ? Outcome(session.close()) : null;
+        clock.flushMicrotasks();
+        if (closed != null) {
+          expect(closed.done, isFalse);
+          expect(
+            evidence.resources[LinkResource.connector],
+            ReleaseState.releasing,
+          );
+          resolution.complete(InternetAddress.loopbackIPv4);
+        } else {
+          resolution.completeError(const TemporaryLookupFailure());
+        }
+        clock.elapse(const Duration(minutes: 1));
+        expect(opened.error, isA<MeshCoreSessionFailure>());
+        release = closed ?? Outcome(session.close());
+        expect([lookups, dials], [1, 0]);
+        expect(evidence.temporaryLookupFailure, !cancel);
+        expect(
+          [
+            evidence.dnsCalls,
+            evidence.dnsSettled,
+            evidence.opens,
+            evidence.deliveries,
+            evidence.submissions,
+          ],
+          [1, 1, 1, 0, 0],
+        );
+        expect(
+          evidence.resources[LinkResource.connector],
+          ReleaseState.released,
+        );
+        expect(evidence.resources[LinkResource.socket], ReleaseState.unused);
+      });
+      // Allow the SDK's cached cancellation future to complete outside fakeAsync.
+      await Future<void>.delayed(Duration.zero);
+      virtual.flushMicrotasks();
+      expect(release.done, isTrue);
+      expect(release.error, isNull);
+    });
+  }
+
   test('construction and rejected or closed opens acquire nothing', () {
     fakeAsync((clock) {
       final tcp = ControlledTcp();
@@ -67,6 +137,7 @@ void main() {
       fakeAsync((clock) {
         final tcp = ControlledTcp();
         final capture = _Capture(tcp.transport);
+        final evidence = LinkEvidence()..bind(tcp.transport);
         final socketClosed = Completer<void>();
         tcp.socket.onClose = () => socketClosed.future;
         final opened = Outcome(tcp.transport.open());
@@ -91,11 +162,19 @@ void main() {
         expect(tcp.socket.listenCalls, 0);
         expect(tcp.socket.readiness, isEmpty);
         expect(closed.done, isFalse);
+        expect(evidence.deliveries, 1);
+        expect(evidence.dnsCalls, isNull);
+        expect(evidence.resources[LinkResource.socket], ReleaseState.releasing);
+        expect(
+          evidence.resources[LinkResource.socketReader],
+          ReleaseState.unused,
+        );
         socketClosed.complete();
         clock.flushMicrotasks();
         expect(closed.done, isTrue);
         expect(closed.error, isNull);
         expect(tcp.transport.close(), same(close));
+        expect(evidence.resources[LinkResource.socket], ReleaseState.released);
         expect(tcp.calls, hasLength(1));
       });
     });
@@ -437,6 +516,7 @@ void main() {
       () {
         fakeAsync((clock) {
           final tcp = ControlledTcp();
+          final evidence = LinkEvidence()..bind(tcp.transport);
           _Capture(tcp.transport);
           _open(clock, tcp);
           final socket = tcp.socket;
@@ -464,12 +544,28 @@ void main() {
           }
           clock.flushMicrotasks();
           expect(closed.done, isFalse);
+          expect(
+            evidence.resources[LinkResource.socket],
+            failingStep == TcpCleanupStep.closeSocket
+                ? ReleaseState.failed
+                : ReleaseState.released,
+          );
+          expect(
+            evidence.resources[LinkResource.socketReader],
+            ReleaseState.releasing,
+          );
           if (failingStep == TcpCleanupStep.cancelReader) {
             cancel.completeError(failure);
           } else {
             cancel.complete();
           }
           clock.flushMicrotasks();
+          expect(
+            evidence.resources[LinkResource.socketReader],
+            failingStep == TcpCleanupStep.cancelReader
+                ? ReleaseState.failed
+                : ReleaseState.released,
+          );
           expect(closed.error, _cleanup(failingStep));
           expect(closed.error.toString(), isNot(contains('private')));
           expect(tcp.transport.close(), same(closing));

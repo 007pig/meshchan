@@ -709,12 +709,16 @@ void main() {
             target,
           );
           f.send(ConnectionAction.proceed);
-          await f.ui.until(
-            () => record
-                ? f.runtime.snapshot.operation?.done == true
-                : f.runtime.snapshot.deviceCheck?.settled == true,
-          );
+          // The Worker can publish completion before it settles the lease.
+          await f.ui.until(() {
+            final snapshot = f.runtime.snapshot;
+            if (snapshot.gate == DeviceGateState.occupied) return false;
+            return record
+                ? snapshot.operation?.done == true
+                : snapshot.deviceCheck?.settled == true;
+          });
           expect(attempt(), captured);
+          expect(f.runtime.snapshot.gate, DeviceGateState.free);
           expect(
             record
                 ? f.runtime.snapshot.operation!.resourcesReleased

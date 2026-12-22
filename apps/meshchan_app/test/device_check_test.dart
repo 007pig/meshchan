@@ -28,6 +28,7 @@ void main() {
         publish: seen.add,
       );
       final work = check.run();
+      expect(check.run(), same(work));
       await transport.closing.future;
       expect(check.snapshot.info, isNotNull);
       final info = check.snapshot.info!;
@@ -183,8 +184,69 @@ void main() {
     expect(check.snapshot.observerCleanup, DeviceCleanup.notRequired);
     expect(check.snapshot.released, true);
   });
+  for (final failClose in [false, true]) {
+    test(
+      'a rejected Check leaves the active owner intact, failClose=$failClose',
+      () async {
+        final evidence = LinkEvidence();
+        final opening = Completer<void>();
+        final closing = Completer<void>();
+        final original = DeviceFixtureTransport(openBarrier: opening);
+        final rejected = DeviceFixtureTransport(
+          closeBarrier: closing,
+          failClose: failClose,
+        );
+        FiniteDeviceCheck check(int id, DeviceFixtureTransport transport) =>
+            FiniteDeviceCheck(
+              id,
+              TcpTarget(host: 'owned.invalid', port: 5000),
+              const DeviceCheckOptions(),
+              createTransport: (_) => transport,
+              evidence: evidence,
+              publish: (_) {},
+            );
+        final first = check(1, original);
+        final firstRun = first.run();
+        await original.opened.future;
+        final resources = Map.of(evidence.resources);
+        expect(resources[LinkResource.transport], ReleaseState.acquired);
+        final second = check(2, rejected);
+        final secondRun = second.run();
+        try {
+          await rejected.closing.future;
+          final duringClose = Map.of(evidence.resources);
+          expect(second.snapshot.sessionCleanup, DeviceCleanup.pending);
+          closing.complete();
+          await secondRun;
+          expect(second.snapshot.failure, isNotNull);
+          expect(
+            second.snapshot.sessionCleanup,
+            failClose ? DeviceCleanup.failed : DeviceCleanup.succeeded,
+          );
+          expect(second.snapshot.observerCleanup, DeviceCleanup.notRequired);
+          expect((rejected.opens, rejected.closes), (0, 1));
+          expect(original.closes, 0);
+          expect(evidence.resources, resources);
+          expect(duringClose, resources);
+        } finally {
+          if (!closing.isCompleted) closing.complete();
+          opening.complete();
+          await firstRun;
+        }
+        expect(first.snapshot.info, isNotNull);
+        expect(original.closes, 1);
+        expect(
+          evidence.resources[LinkResource.transport],
+          ReleaseState.released,
+        );
+        expect((evidence.opens, evidence.submissions), (1, 2));
+      },
+    );
+  }
+
   test('session constructor failure safely closes transport not yet owned by session', () async {
     final release = Completer<void>();
+    final evidence = LinkEvidence();
     final t = DeviceFixtureTransport(closeBarrier: release);
     final check = FiniteDeviceCheck(
       1,
@@ -192,10 +254,12 @@ void main() {
       const DeviceCheckOptions(),
       createTransport: (_) => t,
       createSession: (_, _) => throw StateError('construct'),
+      evidence: evidence,
       publish: (_) {},
     );
     final work = check.run();
     await t.closing.future;
+    expect(evidence.resources[LinkResource.transport], ReleaseState.unused);
     expect(check.snapshot.sessionCleanup, DeviceCleanup.pending);
     expect(check.snapshot.settled, false);
     release.complete();
@@ -208,11 +272,13 @@ void main() {
     'native success and host observer cleanup failure remain separate',
     () async {
       final observerEntered = Completer<void>(), release = Completer<void>();
+      final evidence = LinkEvidence();
       final check = FiniteDeviceCheck(
         1,
         TcpTarget(host: 'Relay.Example.', port: 5000),
         const DeviceCheckOptions(),
         createTransport: (_) => DeviceFixtureTransport(),
+        evidence: evidence,
         cancelObserver: (s) async {
           await s.cancel();
           observerEntered.complete();
@@ -223,6 +289,13 @@ void main() {
       );
       final work = check.run();
       await observerEntered.future;
+      final observedAt = check.snapshot.resultObservedAt;
+      expect(observedAt, isNotNull);
+      expect(evidence.resources[LinkResource.session], ReleaseState.released);
+      expect(
+        evidence.resources[LinkResource.checkObserver],
+        ReleaseState.releasing,
+      );
       expect(check.snapshot.sessionCleanup, DeviceCleanup.succeeded);
       expect(check.snapshot.observerCleanup, DeviceCleanup.pending);
       expect(check.snapshot.settled, false);
@@ -230,6 +303,11 @@ void main() {
       await work;
       expect(check.snapshot.sessionCleanup, DeviceCleanup.succeeded);
       expect(check.snapshot.observerCleanup, DeviceCleanup.failed);
+      expect(
+        evidence.resources[LinkResource.checkObserver],
+        ReleaseState.failed,
+      );
+      expect(check.snapshot.resultObservedAt, observedAt);
       expect(check.snapshot.released, false);
     },
   );

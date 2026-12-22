@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:meshcore_link/meshcore_link.dart';
+import 'package:meshcore_link/src/transport/tcp_transport.dart';
 import 'package:test/test.dart';
 
 import 'support/session_test_support.dart';
@@ -12,6 +13,67 @@ const _watchdog = Duration(seconds: 8);
 const _pingRequestBudget = Duration(seconds: 7);
 
 void main() {
+  for (final held in [null, 0x16, 1]) {
+    test(
+      'controlled lookup and independent peer agree on initialization (held: $held)',
+      () async {
+        final server = await _bind();
+        final evidence = LinkEvidence(exclusive: true);
+        var resolutions = 0;
+        final session = MeshCoreSession(
+          transport: TcpTransport(
+            TcpTarget(host: 'owned.test', port: server.target.port),
+            resolver: (_) async {
+              resolutions++;
+              return InternetAddress.loopbackIPv4;
+            },
+          ),
+          evidence: evidence,
+        );
+        addTearDown(session.close);
+        final opening = session.connect()..ignore();
+        final peer = await server.accept();
+        expect(await peer.nextFrame(), [0x16, 3]);
+        if (held != 0x16) {
+          await peer.reply(deviceInfo());
+          expect(await peer.nextFrame(), encodeAppStart());
+          if (held == null) {
+            await peer.reply(selfInfo());
+            await opening;
+          }
+        }
+        await session.close();
+        await peer.disconnected;
+        await server.close();
+        expect(server.peers, [peer]);
+        expect(resolutions, 1);
+        expect(
+          [
+            evidence.dnsCalls,
+            evidence.dnsSettled,
+            evidence.opens,
+            evidence.deliveries,
+          ],
+          [1, 1, 1, 1],
+        );
+        expect(evidence.submissions, held == 0x16 ? 1 : 2);
+        expect(evidence.datagrams, 0);
+        expect(
+          evidence.commands.map((command) => command.opcode),
+          peer.receivedFrames.map((frame) => frame.first),
+        );
+        expect(evidence.unresolved.map((command) => command.opcode), [?held]);
+        for (final resource in [
+          LinkResource.connector,
+          LinkResource.socket,
+          LinkResource.socketReader,
+        ]) {
+          expect(evidence.resources[resource], ReleaseState.released);
+        }
+      },
+    );
+  }
+
   test(
     'a TCP dial to an owned non-listening port fails safely at open',
     () async {

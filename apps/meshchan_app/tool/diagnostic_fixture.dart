@@ -150,6 +150,7 @@ final class _Storage implements CoreStorage {
 
   @override
   RecordedOperation record({
+    RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
     required CompanionTransport Function() createTransport,
@@ -157,6 +158,7 @@ final class _Storage implements CoreStorage {
   }) {
     fact('record');
     final op = inner.record(
+      evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,
       createTransport: createTransport,

@@ -415,6 +415,48 @@ void main() {
     await proxy.close();
   });
 
+  test(
+    'a capacity refusal before the first bridge write has no submission',
+    () async {
+      final fixture = _Fixture();
+      final proxy = await fixture.proxy();
+      final evidence = LinkEvidence(exclusive: true);
+      final session = MeshCoreSession(transport: proxy, evidence: evidence);
+      final failed = expectLater(
+        session.connect(),
+        throwsA(
+          isA<MeshCoreSessionFailure>().having(
+            (e) => e.cause,
+            'cause',
+            isA<BleBridgeTransportException>().having(
+              (e) => e.failure,
+              'failure',
+              BleBridgeFailure.capacity,
+            ),
+          ),
+        ),
+      );
+      final open = await fixture.nextOrdered<BleBridgeOpen>();
+      fixture.ready(open, sendLimit: 1);
+      await failed;
+      fixture.ordered.sendPort.send('barrier');
+      expect(await fixture.nextOrdered<Object>(), 'barrier');
+      expect(fixture.dispatches, isEmpty);
+      final close = await fixture.nextControl<BleBridgeClose>();
+      expect(close.write, isNull);
+      fixture.replyRelease(close, BleBridgeReleaseFact.released);
+      await session.close();
+      expect(evidence.opens, 1);
+      expect(evidence.submissions, 0);
+      expect(evidence.unresolved, isEmpty);
+      expect(
+        evidence.commands.single.disposition,
+        CommandDisposition.unsubmitted,
+      );
+      expect(evidence.commands.single.localWriteFailed, isFalse);
+    },
+  );
+
   test('Ready delivered at evidence expiry cannot start DEVICE_QUERY', () async {
     final fixture = _Fixture();
     final evidenceCutoff = fixture.clock.now() + const Duration(seconds: 1);

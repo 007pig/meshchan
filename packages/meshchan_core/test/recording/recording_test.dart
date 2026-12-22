@@ -48,9 +48,11 @@ void main() {
     List<RecordingSubscription> subscriptions = const [],
     int entries = 8,
     int? filter,
+    RecordingEvidence? evidence,
     int timeout = 5,
   }) {
     final op = s.record(
+      evidence: evidence,
       parameters: input(
         operation,
         entries: entries,
@@ -104,6 +106,90 @@ void main() {
         ),
         type: diagnosticDataType,
       ),
+    );
+  }
+
+  for (final heldRead in [false, true]) {
+    test(
+      'recorded Ping holds only the unanswered ${heldRead ? "read" : "send"} after close',
+      () async {
+        final s = await open();
+        expect((await s.history.query()).items, isEmpty);
+        final facts = RecordingEvidence(link: LinkEvidence(exclusive: true));
+        final t = FakeCompanionTransport();
+        final release = Completer<void>();
+        t.closing = () => release.future;
+        final op = record(s, t, DiagnosticOperation.ping, evidence: facts);
+        final receipts = op.saveUpdates.toList();
+        try {
+          expect(facts.saves.single.state, SaveOutcome.pending);
+          final id = (await op.prepared).snapshot!.runId;
+          expect(facts.runId, id);
+          await pingSend(t);
+          if (heldRead) {
+            t.receive([0]);
+            t.receive([0x83]);
+            await until(() => t.sent.length == 5);
+          }
+          await op.cancel();
+          await op.logicalSaved;
+          expect(facts.logicalReason, LogicalReason.canceled);
+          expect(facts.observedAt, (await stored(s, id)).logicalEndedAt);
+          expect(facts.done, isFalse);
+          expect(
+            facts.link.resources[LinkResource.transport],
+            ReleaseState.releasing,
+          );
+          expect(facts.link.unresolved.single.opcode, heldRead ? 0x0a : 0x3e);
+        } finally {
+          release.complete();
+        }
+        final result = await op.done;
+        final frames = t.sent.map((b) => b.first);
+        final reads = frames.where((b) => b == 0x0a).length;
+        expect(frames, [0x16, 1, 0x0a, 0x3e, if (heldRead) 0x0a]);
+        expect(facts.link.submissions, 3 + reads);
+        expect(facts.link.datagrams, 1);
+        expect(facts.link.unresolved.single.opcode, heldRead ? 0x0a : 0x3e);
+        expect(
+          facts.link.resources[LinkResource.taskEntries],
+          ReleaseState.released,
+        );
+        expect(
+          facts.link.resources[LinkResource.taskEvents],
+          ReleaseState.released,
+        );
+        expect(facts.link.pongMatches, 0);
+        expect(
+          (result.logical as PingSummary).send!.deviceAcceptanceConfirmed,
+          heldRead,
+        );
+        expect(facts.done, isTrue);
+        expect(await receipts, result.saves);
+        expect(facts.saves, hasLength(result.saves.length));
+        expect(facts.saves.map((e) => e.phase), [
+          RecordingPhase.registration,
+          RecordingPhase.logical,
+          RecordingPhase.cleanup,
+          RecordingPhase.cleanup,
+          RecordingPhase.cleanup,
+        ]);
+        expect(
+          facts.saves.map((e) => e.state),
+          everyElement(SaveOutcome.committed),
+        );
+        expect(
+          facts.saves.where((e) => e.finalCleanup).single,
+          facts.saves.last,
+        );
+        expect(t.closeCount, 1);
+        await s.close();
+        final reopened = await open();
+        final row = (await reopened.history.query()).items.single;
+        expect(row.runId, facts.runId);
+        expect(row.logicalEndedAt, facts.observedAt);
+        expect(row.result!.reason, facts.logicalReason);
+      },
     );
   }
 
@@ -266,6 +352,60 @@ void main() {
     await s.close();
   });
 
+  for (final failClose in [false, true]) {
+    test(
+      'rejected session claim waits for transport cleanup, failClose=$failClose',
+      () async {
+        final s = await open();
+        final first = RecordingEvidence();
+        final original = FakeCompanionTransport();
+        final run = record(
+          s,
+          original,
+          DiagnosticOperation.send,
+          evidence: first,
+        );
+        await sendOk(original);
+        expect((await run.done).fullySuccessful, isTrue);
+        final resources = Map.of(first.link.resources);
+
+        final second = RecordingEvidence(link: first.link);
+        final transport = FakeCompanionTransport();
+        final release = Completer<void>();
+        transport.closing = () async {
+          await release.future;
+          if (failClose) throw StateError('PRIVATE CLOSE');
+        };
+        final op = record(
+          s,
+          transport,
+          DiagnosticOperation.send,
+          evidence: second,
+        );
+        try {
+          expect((await op.logical)!.reason, LogicalReason.unexpectedFailure);
+          expect(transport.calls, ['close']);
+          expect((await op.logicalSaved).state, RecordingSaveState.committed);
+          expect(second.done, isFalse);
+        } finally {
+          release.complete();
+        }
+        final result = await op.done;
+        final expected = failClose
+            ? CleanupState.failed
+            : CleanupState.succeeded;
+        expect(result.cleanup.core.state, expected);
+        expect(result.cleanup.core.failureCount, failClose ? 1 : 0);
+        expect(result.cleanupSave.state, RecordingSaveState.committed);
+        expect(result.cleanupSave.finalCleanup, isTrue);
+        expect((await stored(s, second.runId!)).cleanup.core.state, expected);
+        expect(transport.calls, ['close']);
+        expect(original.closeCount, 1);
+        expect(first.link.resources, resources);
+      },
+    );
+  }
+
   test('invalid publicly constructed execution values are rejected without factory or registration', () async {
     final s = await open();
     var factories = 0;
@@ -332,9 +472,13 @@ void main() {
       final t = FakeCompanionTransport();
       final write = Completer<void>();
       t.sending = (b, _) => b[0] == 0x3e ? write.future : Future.value();
-      final op = record(s, t, DiagnosticOperation.ping);
+      final facts = RecordingEvidence();
+      final op = record(s, t, DiagnosticOperation.ping, evidence: facts);
       await pingSend(t);
       pong(t);
+      pong(t);
+      await until(() => facts.link.duplicatePongs == 1);
+      expect(facts.link.pongMatches, 1);
       t.receive([0]);
       await turns();
       write.completeError(StateError('PRIVATE WRITE'));
@@ -406,7 +550,8 @@ void main() {
       ),
     );
     final t = FakeCompanionTransport();
-    final op = record(s, t, DiagnosticOperation.send);
+    final facts = RecordingEvidence();
+    final op = record(s, t, DiagnosticOperation.send, evidence: facts);
     await op.prepared;
     await ready(t);
     control.beforeCommit = () async {
@@ -415,6 +560,12 @@ void main() {
     t.receive([0]);
     final r = await op.done;
     expect(r.logical!.reason, LogicalReason.completed);
+    expect(
+      facts.saves.singleWhere((e) => e.phase == RecordingPhase.logical).state,
+      SaveOutcome.failed,
+    );
+    expect(facts.logicalClockFailed, isFalse);
+    expect(facts.saves.last.state, SaveOutcome.committed);
     expect(r.logicalSave.error!.code, CoreErrorCode.storageWriteFailed);
     expect(r.cleanupSave.state, RecordingSaveState.committed);
     expect(r.fullySuccessful, isFalse);
@@ -432,10 +583,12 @@ void main() {
     final s = await open();
     final t = FakeCompanionTransport();
     final release = Completer<void>();
+    final facts = RecordingEvidence();
     final op = record(
       s,
       t,
       DiagnosticOperation.send,
+      evidence: facts,
       subscriptions: [
         for (var i = 0; i < 2; i++)
           RecordingSubscription(
@@ -463,6 +616,11 @@ void main() {
     await op.logicalSaved;
     try {
       await pendingCommitted.future;
+      expect(facts.subscriptions.skip(1), [
+        ReleaseState.failed,
+        ReleaseState.failed,
+        ReleaseState.releasing,
+      ]);
       final row = await stored(s, (await op.prepared).snapshot!.runId);
       expect(row.cleanup.hostSubscriptions.state, CleanupState.pending);
       expect(row.cleanup.hostSubscriptions.failureCount, 2);
@@ -522,14 +680,72 @@ void main() {
       ),
     );
     final t = FakeCompanionTransport();
-    final op = record(s, t, DiagnosticOperation.send);
+    final facts = RecordingEvidence();
+    final op = record(s, t, DiagnosticOperation.send, evidence: facts);
     await sendOk(t);
     final r = await op.done;
+    expect(facts.logicalReason, LogicalReason.completed);
+    expect(facts.observedAt, isNull);
+    expect(facts.logicalClockFailed, isTrue);
+    expect(
+      facts.saves.where((e) => e.phase == RecordingPhase.logical),
+      isEmpty,
+    );
+    expect(facts.saves.map((e) => e.phase), [
+      for (final receipt in r.saves)
+        if (receipt.phase != RecordingPhase.logical) receipt.phase,
+    ]);
+    expect(facts.saves.last.finalCleanup, isTrue);
+    expect(facts.saves.last.state, SaveOutcome.committed);
     expect(r.logical!.reason, LogicalReason.completed);
     expect(r.logicalSave.error!.code, CoreErrorCode.storageWriteFailed);
     expect(r.cleanupSave.state, RecordingSaveState.committed);
     expect(r.cleanupSave.snapshot!.recordState, DiagnosticRecordState.prepared);
     expect(r.cleanupSave.snapshot!.cleanup.aggregate, CleanupState.succeeded);
+  });
+
+  test('cancel at prepared commits exactly one Ping without constructing a transport', () async {
+    final s = await open();
+    expect((await s.history.query()).items, isEmpty);
+    final facts = RecordingEvidence();
+    var factories = 0;
+    final op = s.record(
+      evidence: facts,
+      parameters: input(DiagnosticOperation.ping),
+      appVersion: 'v',
+      createTransport: () {
+        factories++;
+        return FakeCompanionTransport();
+      },
+    );
+    active.add(op);
+    final registration = await op.prepared;
+    await op.cancel();
+    final result = await op.done;
+    expect(factories, 0);
+    expect(facts.link.opens, 0);
+    expect(facts.link.submissions, 0);
+    expect(facts.runId, registration.snapshot!.runId);
+    expect(facts.saves.map((e) => e.phase), [
+      RecordingPhase.registration,
+      RecordingPhase.logical,
+      RecordingPhase.cleanup,
+      RecordingPhase.cleanup,
+    ]);
+    expect(
+      facts.saves.map((e) => e.state),
+      everyElement(SaveOutcome.committed),
+    );
+    expect(facts.saves.last.finalCleanup, isTrue);
+    expect(
+      result.saves.map((e) => e.snapshot!.runId),
+      everyElement(facts.runId),
+    );
+    await s.close();
+    final reopened = await open();
+    final row = (await reopened.history.query()).items.single;
+    expect(row.runId, facts.runId);
+    expect(row.result!.reason, LogicalReason.canceled);
   });
 
   test('cancel during registration avoids every resource and records honest not-required cleanup', () async {
@@ -1069,6 +1285,51 @@ void main() {
     opening.complete();
     await op.done;
   });
+
+  test(
+    'two Responder replies use separate reads and sends under one run',
+    () async {
+      final s = await open();
+      final t = FakeCompanionTransport();
+      final facts = RecordingEvidence(link: LinkEvidence(exclusive: true));
+      final op = s.record(
+        evidence: facts,
+        parameters: input(DiagnosticOperation.respond, maxResponses: 2),
+        appVersion: 'v',
+        createTransport: () => t,
+      );
+      active.add(op);
+      await ready(t);
+      for (final n in [1, 2]) {
+        await until(() => t.sent.where((b) => b.first == 0x0a).length == n);
+        t.receive(
+          channelFrame(
+            encodeDiagnosticPayload(
+              diagnostic(
+                kind: DiagnosticKind.ping,
+                nonce: Uint8List(16)..first = n,
+              ),
+            ),
+            type: diagnosticDataType,
+          ),
+        );
+        await until(() => t.sent.where((b) => b.first == 0x3e).length == n);
+        t.receive([0]);
+      }
+      final result = await op.done;
+      expect((result.logical as RespondSummary).localResponsesConfirmed, 2);
+      expect(facts.logicalSummary, same(result.logical));
+      expect((facts.logicalSummary as RespondSummary).processedEntries, 2);
+      final dispatched = facts.link.commands.where((c) => c.dispatched);
+      expect(dispatched.map((c) => c.opcode), t.sent.map((b) => b.first));
+      expect(dispatched.map((c) => c.ordinal).toSet(), hasLength(6));
+      expect(facts.link.datagrams, 2);
+      expect(facts.link.unresolved, isEmpty);
+      await s.close();
+      final reopened = await open();
+      expect((await reopened.history.query()).items.single.runId, facts.runId);
+    },
+  );
 
   test(
     'responder records lastSend, limits and counters from the actual task',

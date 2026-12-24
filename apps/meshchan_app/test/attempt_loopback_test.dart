@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/diagnostics/outcomes.dart';
 import 'package:meshchan_app/runtime/device_check.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
@@ -17,7 +18,18 @@ import '../tool/diagnostic_fixture.dart';
 import '../tool/tcp_fixture.dart';
 import 'diagnostic_admission_test.dart' show ControlledStorage;
 
-enum _Trial { check, lookup, query, start, read, send, accepted, quiet, twice }
+enum _Trial {
+  check,
+  lookup,
+  query,
+  start,
+  read,
+  send,
+  rejected,
+  accepted,
+  quiet,
+  twice,
+}
 
 EffectiveParameterRequest _parameters(_Trial trial) {
   const budgets = BudgetOverrides(
@@ -96,6 +108,10 @@ Future<void> _drive(AppTcpPeer peer, _Trial trial) async {
     }
   }
   await peer.readPing(content: tcpFixtureContent);
+  if (trial == _Trial.rejected) {
+    await peer.reply([1, 4]);
+    return;
+  }
   if (trial != _Trial.send) await peer.reply([0]);
   if (trial == _Trial.read) {
     await peer.reply([0x83]);
@@ -274,6 +290,7 @@ void main() {
           expect(link.resources[LinkResource.lease], ReleaseState.released);
           final before = fixture.counts;
           final outcome = attempt.terminalOperation;
+          final observed = attempt.observedAt;
           if (send != null) expect(owner.isQuiescent, isFalse);
           await fixture.refuse(
             recordB,
@@ -296,6 +313,7 @@ void main() {
             expect(owner.audit.last.phase, OwnershipPhase.discarded);
             expect(owner.isQuiescent, isTrue);
             expect(attempt.terminalOperation, same(outcome));
+            expect(attempt.observedAt, observed);
           }
           expect(fixture.counts, before);
         }
@@ -360,6 +378,8 @@ void main() {
         } else {
           final facts = attempt.recording!;
           expect(facts.done, isTrue);
+          expect(attempt.terminalOperation!.observedAt, facts.observedAt);
+          expect(attempt.operation!.observedAt, facts.observedAt);
           expect(facts.runId!.value, attempt.operation!.runId);
           expect(
             facts.saves.map((s) => s.state),
@@ -377,6 +397,12 @@ void main() {
             facts.saves.where((s) => s.finalCleanup).single,
             facts.saves.last,
           );
+          if (trial == _Trial.send) {
+            expect(
+              facts.saves.where((s) => s.phase == RecordingPhase.cleanup),
+              hasLength(3),
+            );
+          }
           final receipts = attempt.operation!.saves;
           expect(
             receipts.map((s) => s.snapshot!.runId),
@@ -399,14 +425,31 @@ void main() {
             final summary = attempt.operation!.summary! as PingSummary;
             expect(
               summary.send!.deviceAcceptanceConfirmed,
-              trial != _Trial.send,
+              trial != _Trial.send && trial != _Trial.rejected,
             );
+            if (trial == _Trial.rejected) {
+              expect(link.commands.last.rejectionObserved, isTrue);
+              expect(
+                summary.send!.commandFailure?.sessionFailure.kind,
+                FailureKind.deviceRejected,
+              );
+            }
             if (trial == _Trial.send) {
               expect(
                 summary.send!.commandFailure?.sessionFailure.kind,
                 FailureKind.requestTimeout,
               );
             }
+            expect(
+              diagnosticResult(summary),
+              contains(switch (trial) {
+                _Trial.read => 'queue read timed out',
+                _Trial.send => 'The device may have accepted the send',
+                _Trial.rejected =>
+                  'An ERR was observed while waiting for send confirmation.',
+                _ => 'No matching PONG was observed',
+              }),
+            );
             expect(summary.roundTripSucceeded, isFalse);
             expect(link.pongMatches, 0);
           }

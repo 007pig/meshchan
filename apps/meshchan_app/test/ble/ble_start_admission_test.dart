@@ -360,8 +360,8 @@ void main() {
     await fixture.close();
   });
 
-  test(
-    'BLE Check timeout remains stable across unknown and late release',
+  void lateReleaseTest(String control) => test(
+    'BLE Check timeout remains stable across unknown and late release ($control)',
     () async {
       final fixture = await _WorkerFixture.start();
       final closeHeld = Completer<BleBridgeClose>();
@@ -421,9 +421,21 @@ void main() {
           outcome.resultObservedAt,
         );
 
+        if (control != 'none') {
+          final command = control == 'stop'
+              ? const StopRuntime()
+              : CancelOperation(fixture.worker.gate.generation);
+          expect(
+            (await fixture.reply(fixture.send(command))).value,
+            isA<Accepted>(),
+          );
+          expect(fixture.worker.snapshot.stopReceived, isTrue);
+          expect(fixture.worker.snapshot.stopApplied, isFalse);
+        }
         fixture.replyToClose(close);
         final finalSnapshot = await released;
         final settled = finalSnapshot.deviceCheck!;
+        expect(finalSnapshot.stopApplied, control != 'none');
         expect(finalSnapshot.gate, DeviceGateState.free);
         expect(settled.bleRelease, BleBridgeReleaseFact.released);
         expect(settled.released, isTrue);
@@ -438,6 +450,10 @@ void main() {
       }
     },
   );
+
+  lateReleaseTest('none');
+  lateReleaseTest('stop');
+  lateReleaseTest('cancel');
 
   test('an early Prepare wake rearms while the root is silent', () async {
     final fixture = await _WorkerFixture.start();

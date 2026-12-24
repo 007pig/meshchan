@@ -264,6 +264,38 @@ void main() {
     expect(fixture.ledger.admitBle(recovery), isTrue);
   });
 
+  test('isolation permits preflight only for a different selection on a known source path', () {
+    for (final sourcePath in [0, 31]) {
+      final fixture = _Ledger();
+      final ledger = fixture.ledger;
+      final source = fixture.grant(path: sourcePath);
+      final other = fixture.grant(selection: 'other', path: 42);
+      fixture.isolate(other.target, sourcePath);
+      ledger.bleWriteDispatched(source, 1);
+      expect(ledger.assessBleHolds(other.target).allowed, isFalse);
+      ledger.bleWriteSettled(source, 1, BlePathWriteDisposition.uncertain);
+      fixture.isolate(source.target, sourcePath);
+      expect(ledger.assessBleHolds(source.target).allowed, isFalse);
+      expect(ledger.assessBleHolds(other.target).allowed, sourcePath != 0);
+      expect(ledger.hasPendingHold, isTrue);
+
+      // The grant may resolve a different selection to the same or an
+      // ambiguous path. Neither can use isolation to bypass the hold.
+      for (final path in {0, sourcePath, 42}) {
+        final grant = fixture.grant(selection: 'other', path: path);
+        fixture.advance();
+        fixture.quiet(other.target, path, clearHold: false);
+        final evidence = ledger.bleOpenEvidence(grant);
+        if (sourcePath != 0 && path == 42) {
+          ledger.bleOpened(evidence!);
+        } else {
+          expect(evidence, isNull);
+        }
+        expect(ledger.hasPendingHold, isTrue);
+      }
+    }
+  });
+
   test('BLE Open validity includes the shorter isolation evidence for another held path', () {
     final fixture = _Ledger();
     final original = fixture.grant();
@@ -279,12 +311,18 @@ void main() {
     final other = fixture.grant(selection: 'independent-ble', path: 42);
     fixture.quiet(other.target, other.path);
     const lifetime = Duration(seconds: 1);
+    expect(fixture.ledger.assessBleHolds(other.target).allowed, isFalse);
     fixture.isolate(other.target, original.path, lifetime: lifetime);
+    expect(fixture.ledger.assessBleHolds(other.target), (
+      allowed: true,
+      cutoff: fixture.clock.current + lifetime,
+    ));
     expect(
       fixture.ledger.bleOpenEvidence(other)?.validUntil,
       fixture.clock.current + lifetime,
     );
     fixture.advance(lifetime);
+    expect(fixture.ledger.assessBleHolds(other.target).allowed, isFalse);
     expect(fixture.ledger.bleOpenEvidence(other), isNull);
   });
 

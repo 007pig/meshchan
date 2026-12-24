@@ -110,7 +110,7 @@ final class DeviceAttempt {
     _operation = value;
     if (_terminalOperation == null && (value.logical != null || value.done)) {
       _terminalOperation = value;
-      _observedAt = DateTime.now().toUtc();
+      _observedAt = value.observedAt ?? DateTime.now().toUtc();
     }
   }
 

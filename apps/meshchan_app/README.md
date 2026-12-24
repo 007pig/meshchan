@@ -484,13 +484,52 @@ configuration. Confirm it for this session using the appropriate action.
   current evidence, both Check and recorded Start are refused. See the
   [saved BLE checks](../../docs/testing.md#saved-ble-selection-2d7).
 
-Only **Check device** or **Start and record** requests a connection. Quit
+Only **Check device**, **Check again** or **Start and record** requests a connection. Quit
 and reopen to see the last explicitly confirmed configuration awaiting
 confirmation again. **Use manual input** returns to temporary input without
 changing that reference. **Edit** requires fresh confirmation when you save
 changes to the current choice, even a rename. **Delete** clears any matching
 choice and launch reference. An operation already underway keeps its original
 target through cleanup.
+
+## Manual recovery (2E.4)
+
+Device keeps the last successful observation and its time. A later failure
+or refusal has its own status. A refusal before admission never opens a
+connection. Check the current selection before acting on an older result.
+
+- **TCP** keeps your spelling, port and Check options. After a temporary
+  lookup failure with no command sent and all resources released, choose
+  **Check again** for one fresh Check. Nothing reconnects while you wait.
+  If a saved choice changed, confirm it with **Use this configuration** or
+  return to **Use manual input**.
+- **USB** requires a current path. If the list expired or the port
+  disappeared, choose **Refresh** and click the exact path again. **Use
+  temporarily** keeps the saved path unchanged. A timeout alone does not
+  establish that a device was unplugged.
+- **BLE** requires Bluetooth permission and a selection from the current
+  scan. Restore permission in macOS if necessary. After a mapping expires,
+  choose **Scan** and click a result. A new scan cannot establish command
+  ownership. The ordinary App declines an unverified command path before
+  connecting, writing or registering a run.
+
+Local cleanup and reply ownership are separate. The ordinary Worker has
+no qualified provider for exclusive wired replies. Even after both TCP
+initialization replies or successful USB compatibility queries, another
+related Check, Ping or Responder can remain blocked in the same runtime.
+Changing an address, selecting another interface or waiting cannot prove
+the old command has stopped. Discovery remains available when its own
+resources and permissions allow it.
+
+**Check again** creates no History entry. Diagnostics keeps the form when
+you visit Device. Review the current target and parameters, optionally use
+**Preview parameters**, then choose **Start and record** only when available.
+Each admitted Start can register one new run without a preliminary Check.
+After a send confirmation timeout, review the original run in History.
+The device might have accepted the send. Even a confirmed send does not
+prove that a peer received it. The App never resends automatically.
+
+See the [manual recovery evidence](../../docs/validation/phase-2e4-manual-recovery.md).
 
 ## Explicit finite device checks (1D.6)
 

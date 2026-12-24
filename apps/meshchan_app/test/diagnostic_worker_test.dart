@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/diagnostics/model.dart';
+import 'package:meshchan_app/profiles/parameter_form.dart';
 import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
@@ -285,6 +286,117 @@ void main() {
       }
     });
   }
+  for (final respond in [false, true]) {
+    test(
+      'R07 recorded factory failure preserves the form until explicit Start, respond=$respond',
+      () async {
+        final directory = Directory.systemTemp.createTempSync(
+          'meshchan-new-start-',
+        );
+        final seed = await CoreStorage.open(dataDirectory: directory);
+        final parameters = await seed.resolveParameters(
+          diagnosticRequest(respond: respond),
+        );
+        final profile = await seed.profiles.save(
+          ProfileContent(
+            name: 'Manual recovery',
+            parameters: parameters.parameters,
+          ),
+        );
+        await seed.close();
+        final observer = ReceivePort();
+        final runtime = RuntimeController(
+          resolveDirectory: () async => directory.path,
+          entry: diagnosticFixtureEntry(
+            observer.sendPort,
+            failFirstFactory: true,
+          ),
+        );
+        final device = DeviceModel(runtime);
+        final model = DiagnosticsModel(runtime, device);
+        addTearDown(() async {
+          model.dispose();
+          device.dispose();
+          await runtime.shutdown();
+          observer.close();
+          directory.deleteSync(recursive: true);
+        });
+        await runtime.start();
+        await device.refresh();
+        device.select(device.ports.first.path);
+        model.changeOperation(profile.parameters.operation);
+        await model.select(profile.id.value);
+        model.mode = ContentMode.text;
+        model.content.text = '中文';
+        const field = ParameterField.taskTimeoutSeconds;
+        model.form.explicit.add(field);
+        final timeout = model.form.inputs[field]!..text = '11';
+
+        Future<OperationSnapshot> start() async {
+          await model.startDiagnostic();
+          final handle = model.handle!;
+          await deviceState(
+            runtime,
+            (s) =>
+                s.operation?.attemptId == handle.id &&
+                s.operation!.done &&
+                s.gate == DeviceGateState.free,
+          );
+          final result = model.matchingAttempt!;
+          expect(
+            result.logicalSave!.snapshot!.logicalEndedAt,
+            result.observedAt,
+          );
+          expect(result.observedAt, isNotNull);
+          expect(result.resourcesReleased, isTrue);
+          return result;
+        }
+
+        final a = await start();
+        expect(a.summary!.reason, isNot(LogicalReason.completed));
+        expect(a.runId, isNotNull);
+        expect(model.profileId, profile.id.value);
+        expect(model.mode, ContentMode.text);
+        expect(model.content.text, '中文');
+        expect(model.form.explicit, contains(field));
+        expect(timeout.text, '11');
+        expect(model.canStart, isTrue);
+        timeout.text = '12';
+        model.content.text = '中文🙂';
+        expect(runtime.deviceIntentCount, 1);
+        final b = await start();
+        expect(b.summary!.reason, LogicalReason.completed);
+        expect(b.runId, isNot(a.runId));
+        expect(runtime.deviceIntentCount, 2);
+        expect(runtime.snapshot.deviceCheck, isNull);
+        expect((await runtime.shutdown()).canExit, isTrue);
+        final reader = await CoreStorage.open(dataDirectory: directory);
+        try {
+          final runs = (await reader.history.query()).items;
+          expect(
+            runs.map((r) => r.runId.value),
+            unorderedEquals([a.runId, b.runId]),
+          );
+          for (final run in runs) {
+            final first = run.runId.value == a.runId;
+            expect(run.logicalEndedAt, (first ? a : b).observedAt);
+            expect(
+              run.configuration.budgets.taskTimeoutSeconds,
+              first ? 11 : 12,
+            );
+            if (!respond) {
+              expect(
+                (run.configuration as PingConfiguration).contentByteLength,
+                first ? 6 : 10,
+              );
+            }
+          }
+        } finally {
+          await reader.close();
+        }
+      },
+    );
+  }
   test('UI sends exact Check, Ping and Responder worker targets', () async {
     const diagnosticPath = ' explicit\tfixture ';
     final dir = Directory.systemTemp.createTempSync(
@@ -360,6 +472,7 @@ void main() {
         diagnostics.content.text = '0080ff';
       }
       device.select(diagnosticPath);
+      await deviceState(runtime, (_) => diagnostics.canStart);
       final starting = diagnostics.startDiagnostic();
       final handle = diagnostics.handle!;
       device.select(diagnosticFixtureCheckPath);
@@ -400,6 +513,7 @@ void main() {
       }
       await runtime.cancelRecordedDiagnostic(handle); // Settled idempotence.
       device.select(diagnosticFixtureCheckPath);
+      await deviceState(runtime, (_) => device.canCheck);
       final checking = device.check();
       final checkId = device.handle!.id;
       device.select(diagnosticPath);

@@ -30,6 +30,7 @@ final class DeviceFailure {
   const DeviceFailure(
     this.kind, {
     this.stage,
+    this.temporaryLookupFailure = false,
     this.commandOpcode,
     this.expectedResponseOpcode,
     this.deviceErrorCode,
@@ -38,7 +39,11 @@ final class DeviceFailure {
     this.bleStage,
     this.bleAuthenticationFailed = false,
   });
-  factory DeviceFailure.from(Object error, {bool ble = false}) {
+  factory DeviceFailure.from(
+    Object error, {
+    bool ble = false,
+    bool temporaryLookupFailure = false,
+  }) {
     final session = error is MeshCoreSessionFailure ? error : null;
     final cause = session == null ? error : session.cause;
     final bridge = cause is BleBridgeTransportException ? cause : null;
@@ -47,6 +52,7 @@ final class DeviceFailure {
       session?.kind.name ??
           (bridge == null ? 'observationFailed' : 'transport'),
       stage: session?.stage.name,
+      temporaryLookupFailure: temporaryLookupFailure,
       commandOpcode: session?.commandOpcode,
       expectedResponseOpcode: session?.expectedResponseOpcode,
       deviceErrorCode: session?.deviceErrorCode,
@@ -61,6 +67,7 @@ final class DeviceFailure {
     );
   }
   final String kind;
+  final bool temporaryLookupFailure;
   final String? stage, deviceErrorName;
   final int? commandOpcode, expectedResponseOpcode, deviceErrorCode;
   final BleBridgeFailure? bleFailure;
@@ -122,6 +129,7 @@ final class DeviceCheckSnapshot {
     this.resultObservedAt,
     this.bleRelease,
     this.gateReleased = false,
+    this.submissions,
     this.settled = false,
   });
   final int id;
@@ -142,6 +150,7 @@ final class DeviceCheckSnapshot {
 
   /// Recorded after this attempt's matching worker lease has been released.
   final bool gateReleased;
+  final int? submissions;
   bool get released =>
       settled && _released(sessionCleanup) && _released(observerCleanup);
   static bool _released(DeviceCleanup value) =>

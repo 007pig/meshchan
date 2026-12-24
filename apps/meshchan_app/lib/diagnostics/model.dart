@@ -1,7 +1,8 @@
 import 'dart:async';
 
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart' show ConnectionTarget;
+import 'package:meshcore_link/meshcore_link.dart'
+    show CompanionTransportKind, ConnectionTarget;
 
 import '../device/model.dart';
 import '../profiles/preview.dart';
@@ -25,7 +26,17 @@ final class DiagnosticsModel extends ParameterPreview {
   // Explicit local input context, separate from safe result snapshots.
   ConnectionTarget? frozenTarget;
   EffectiveParameterRequest? frozenRequest;
-  ({int generation, int id, ConnectionTarget? target})? _previousResultTarget;
+  Record? _selection;
+  ({int generation, int id, ConnectionTarget? target, Record? selection})?
+  _previousResultTarget;
+  ({int generation, OperationSnapshot result})? _lastRun;
+  int _revision = 0;
+  ({
+    DateTime at,
+    DiagnosticOperation operation,
+    CompanionTransportKind transport,
+  })?
+  failedRequest;
   int? cancelRequested;
 
   OperationSnapshot? get matchingAttempt {
@@ -36,6 +47,26 @@ final class DiagnosticsModel extends ParameterPreview {
 
   OperationSnapshot? get attempt {
     return starting ? matchingAttempt : runtime.snapshot.operation;
+  }
+
+  // Keep the previous record reachable if resolution or registration fails
+  // before the new request obtains a run ID.
+  OperationSnapshot? get previousRun {
+    final last = _lastRun;
+    if (last == null ||
+        last.generation != runtime.snapshot.generation ||
+        attempt?.done != true ||
+        attempt?.runId != null) {
+      return null;
+    }
+    return last.result;
+  }
+
+  bool get selectionChanged {
+    final captured = matchingAttempt != null
+        ? _selection
+        : _previousResultTarget?.selection;
+    return attemptTarget != null && captured != device.selectionIdentity;
   }
 
   ConnectionTarget? get attemptTarget {
@@ -54,8 +85,30 @@ final class DiagnosticsModel extends ParameterPreview {
       (attempt != null &&
           !attempt!.done &&
           runtime.snapshot.phase != RuntimePhase.fault);
-  bool get _canAdmit => !locked && device.canAccess && device.allowAction();
-  bool get canStart => _canAdmit && device.selectedTarget != null;
+  bool get _canAdmit =>
+      !locked &&
+      device.canAccess &&
+      device.allowAction() &&
+      device.restrictions.isEmpty;
+  bool get canStart => _canAdmit && !composing && device.selectedTarget != null;
+
+  // Comparing values alone misses edits back to the same spelling.
+  Record get startIdentity => (
+    runtime.snapshot.generation,
+    runtime.snapshot.sequence,
+    device.selectionIdentity,
+    _revision,
+    form.operation,
+    mode,
+    profileId,
+  );
+
+  @override
+  void invalidate() {
+    _revision++;
+    super.invalidate();
+  }
+
   bool get canCancel {
     final current = handle;
     final observed = matchingAttempt;
@@ -96,22 +149,30 @@ final class DiagnosticsModel extends ParameterPreview {
       return;
     }
     final generation = runtime.snapshot.generation;
+    _revision++;
+    final operation = form.operation;
+    failedRequest = null;
     try {
       final request = form.request(
         profileId: profileId,
         content: form.operation == DiagnosticOperation.ping ? bytes : null,
       );
-      if (matchingAttempt?.attemptId case final id?) {
+      if (matchingAttempt case final previous?) {
         _previousResultTarget = (
           generation: generation,
-          id: id,
+          id: previous.attemptId!,
           target: frozenTarget,
+          selection: _selection,
         );
+        if (previous.runId != null) {
+          _lastRun = (generation: generation, result: previous);
+        }
       }
       starting = true;
       actionFailure = null;
       cancelFailure = null;
       cancelRequested = null;
+      _selection = device.selectionIdentity;
       final current = _handle = runtime.startRecordedDiagnostic(
         target,
         request,
@@ -123,6 +184,11 @@ final class DiagnosticsModel extends ParameterPreview {
       await current.accepted;
     } catch (e) {
       if (runtime.snapshot.generation == generation) {
+        failedRequest = (
+          at: DateTime.now().toUtc(),
+          operation: operation,
+          transport: target.kind,
+        );
         actionFailure = e is FormatException
             ? const RuntimeFault(core: CoreErrorCode.invalidInput)
             : RuntimeFault.from(e);

@@ -142,8 +142,9 @@ List<(String, Object?)> configurationFacts(DiagnosticRun run) {
 }
 
 class DiagnosticOutcomes extends StatelessWidget {
-  const DiagnosticOutcomes({super.key, required this.value});
+  const DiagnosticOutcomes({super.key, required this.value, this.cleanupHold});
   final OperationSnapshot value;
+  final DeviceRestriction? cleanupHold;
   Widget facts(List<(String, Object?)> facts) => SelectableLabel(
     facts.map((e) => '${e.$1}: ${observed(e.$2)}').join('\n'),
   );
@@ -211,7 +212,10 @@ class DiagnosticOutcomes extends StatelessWidget {
         ),
         ('Core done observed', value.coreDoneObserved),
         ('Adapter settled', value.done),
-        ('Resources confirmed released', value.resourcesReleased),
+        (
+          'Resources confirmed released',
+          value.resourcesReleased && cleanupHold == null,
+        ),
       ]),
       facts(failureFacts('Coordination', value.coordination)),
       const Divider(),
@@ -232,4 +236,104 @@ class DiagnosticOutcomes extends StatelessWidget {
       ),
     ],
   );
+}
+
+/// Explain only facts attributed to this operation. In particular, a later
+/// queue failure does not invalidate a positive send receipt.
+String diagnosticResult(LogicalSummary summary) {
+  final session = summary.failure?.session;
+  if (summary is PingSummary) {
+    final send = summary.send;
+    if (send?.deviceAcceptanceConfirmed == true) {
+      final readTimeout =
+          session?.commandOpcode == 0x0a &&
+          session?.kind == FailureKind.requestTimeout;
+      return [
+        'The device accepted the send.',
+        if (readTimeout) 'The queue read timed out. Its reply is unresolved.',
+        if (summary.roundTripSucceeded == true)
+          'The matching PONG was validated.'
+        else if (summary.matchingPongObserved == false)
+          'No matching PONG was observed.'
+        else if (summary.matchingPongObserved == true)
+          'A matching PONG was observed.',
+      ].join(' ');
+    }
+    final failed = send?.commandFailure;
+    final sendFailure =
+        failed != null &&
+            failed.dispatched &&
+            failed.sessionFailure.commandOpcode == failed.commandOpcode
+        ? failed.sessionFailure.kind
+        : null;
+    if (send?.localOkObserved == true) {
+      return [
+        'A matching OK was observed.',
+        if (sendFailure == FailureKind.deviceRejected) 'An ERR followed.',
+        if (send?.localWriteCompleted == true)
+          'The local write completed.'
+        else
+          'Local write completion is unconfirmed.',
+        'Device acceptance is unknown.',
+        'Review the original run in History.',
+      ].join(' ');
+    }
+    if (failed?.matchingResponseObserved == false) {
+      if (sendFailure == FailureKind.deviceRejected) {
+        return 'An ERR was observed while waiting for send confirmation. Device acceptance is unknown.';
+      }
+      if (sendFailure == FailureKind.requestTimeout) {
+        return 'The device may have accepted the send. Confirmation timed out. Review the original run in History.';
+      }
+    }
+    if (send?.dispatched == true && failed?.matchingResponseObserved != true) {
+      return 'The send was dispatched. Device acceptance is unknown.';
+    }
+  }
+  if (summary is RespondSummary && summary.reason == LogicalReason.completed) {
+    return 'Responder finished. Response attempts: ${observed(summary.responseAttempts)}. Locally confirmed: ${observed(summary.localResponsesConfirmed)}.';
+  }
+  if (session?.stage == SessionStage.opening) {
+    return 'Opening the connection failed.';
+  }
+  if (session?.stage == SessionStage.initializing ||
+      summary.reason == LogicalReason.initializationFailed) {
+    return 'Device initialization failed.';
+  }
+  return 'Result: ${observed(summary.reason)} · Stage: ${observed(summary.stage)}';
+}
+
+String diagnosticSettlement(
+  OperationSnapshot value,
+  DeviceRestriction? hold, {
+  required bool workerExited,
+}) {
+  String receipt(SaveSnapshot? save) => switch (save?.state) {
+    RecordingSaveState.committed => 'saved',
+    RecordingSaveState.failed => 'save failed',
+    RecordingSaveState.notAttempted => 'not attempted',
+    null => value.done || workerExited ? 'unknown' : 'pending',
+  };
+  final cleanup = value.cleanupSave;
+  final intermediate =
+      cleanup != null &&
+      cleanup.state != RecordingSaveState.notAttempted &&
+      !cleanup.finalCleanup;
+  return [
+    if (value.noResourcesAcquired)
+      'Recording did not start.'
+    else ...[
+      'Registration: ${receipt(value.registration)}',
+      'Result: ${receipt(value.logicalSave)}',
+      'Cleanup: ${receipt(cleanup)}${intermediate ? " (intermediate)" : ""}',
+    ],
+    if (!workerExited &&
+        hold != DeviceRestriction.quarantined &&
+        (hold == DeviceRestriction.busy || !value.done))
+      'Waiting for local cleanup.'
+    else if (value.resourcesReleased && hold == null)
+      'Local cleanup finished.'
+    else
+      'Local release unconfirmed.',
+  ].join(' · ');
 }

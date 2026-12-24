@@ -94,6 +94,35 @@ final class BleCommandPathLedger {
   _PendingWrite? _pending;
   _WiredUse? _wiredUse;
 
+  // A matched BLE reply still crosses the destination boundary on a
+  // switch to wired. Uncertain writes affect both kinds of destination.
+  bool get requiresDestinationProof =>
+      _paths.values.any((path) => path.destinationAfter != null);
+  bool get hasPendingHold =>
+      _pending != null || _paths.values.any((path) => path.hold != null);
+
+  /// Target-specific isolation permits explicit preflight only. The grant
+  /// must still identify a distinct known path in [bleOpenEvidence].
+  ({bool allowed, Duration? cutoff}) assessBleHolds(BleTarget target) {
+    if (_pending != null) return (allowed: false, cutoff: null);
+    Duration? cutoff;
+    for (final entry in _paths.entries) {
+      final hold = entry.value.hold;
+      if (hold == null) continue;
+      final evidence = _checkHold(
+        target,
+        entry.key,
+        hold.after,
+        canBeIndependent: entry.key != 0 && target != hold.target,
+      );
+      if (evidence == null) return (allowed: false, cutoff: null);
+      if (cutoff == null || evidence.validUntil < cutoff) {
+        cutoff = evidence.validUntil;
+      }
+    }
+    return (allowed: true, cutoff: cutoff);
+  }
+
   bool admitBle(BleBridgeGrant grant) {
     return clock.now() < grant.cutoff && bleOpenEvidence(grant) != null;
   }
@@ -119,7 +148,7 @@ final class BleCommandPathLedger {
     var cutoff = verification!.validUntil;
     final clearances = _HoldClearances();
     for (final entry in _paths.entries) {
-      final heldAfter = entry.value.holdAfter;
+      final heldAfter = entry.value.hold?.after;
       if (heldAfter == null) continue;
       final evidence = _checkHold(
         grant.target,
@@ -190,7 +219,7 @@ final class BleCommandPathLedger {
     for (final entry in _paths.entries) {
       final path = entry.key;
       final history = entry.value;
-      if (history.holdAfter case final heldAfter?) {
+      if (history.hold?.after case final heldAfter?) {
         final hold = _checkHold(
           target,
           path,
@@ -245,8 +274,8 @@ final class BleCommandPathLedger {
   void _clearHolds(_HoldClearances clearances, Duration now) {
     for (final entry in clearances.entries) {
       final (heldAfter, validUntil) = entry.value;
-      if (now < validUntil && entry.key.holdAfter == heldAfter) {
-        entry.key.holdAfter = null;
+      if (now < validUntil && entry.key.hold?.after == heldAfter) {
+        entry.key.hold = null;
       }
     }
   }
@@ -276,7 +305,7 @@ final class BleCommandPathLedger {
       if (disposition == BlePathWriteDisposition.uncertain) {
         // Keep retry verification anchored to this write after the hold clears.
         history.verifyAfter = now;
-        history.holdAfter = now;
+        history.hold = (after: now, target: grant.target);
       }
       for (final entry in _paths.entries) {
         if (entry.key != grant.path) entry.value.verifyAfter = now;
@@ -354,7 +383,8 @@ final class _WiredUse {
 
 final class _PathHistory {
   _PathHistory({this.verifyAfter});
-  Duration? verifyAfter, destinationAfter, holdAfter;
+  Duration? verifyAfter, destinationAfter;
+  ({Duration after, BleTarget target})? hold;
 }
 
 final class _PendingWrite {

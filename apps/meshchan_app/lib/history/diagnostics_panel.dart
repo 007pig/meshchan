@@ -58,13 +58,17 @@ class DiagnosticsPanel extends StatelessWidget {
                       ListenableBuilder(
                         listenable: coordinator.diagnostics,
                         builder: (context, _) {
-                          final id = coordinator.diagnostics.attempt?.runId;
+                          final model = coordinator.diagnostics;
+                          final previous = model.previousRun;
+                          final id = (previous ?? model.attempt)?.runId;
                           return id == null
                               ? const SizedBox.shrink()
                               : TextButton(
                                   onPressed: () => show(true, runId: id),
-                                  child: const Text(
-                                    'Read this run from history',
+                                  child: Text(
+                                    previous == null
+                                        ? 'Read this run from history'
+                                        : 'Read the previous run from history',
                                   ),
                                 );
                         },

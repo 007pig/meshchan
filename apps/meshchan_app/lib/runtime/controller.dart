@@ -285,6 +285,96 @@ final class RuntimeController implements AppRuntime {
     _notifySession();
   }
 
+  int _reviewId = 0;
+  (int, ConnectionTarget, SavedSource?, Object)? _reviewKey;
+  RecoveryObservation? _review;
+  Duration? _sentAt, _expiresAt;
+  Timer? _expiry;
+
+  /// Observe only an existing qualified provider. Production has none.
+  /// Both kinds of new request share the same retained command risks.
+  void observeRecovery(
+    ConnectionTarget? target, {
+    required SavedSource? source,
+    required Object selection,
+  }) {
+    final key =
+        target != null &&
+            snapshot.reviewAvailable &&
+            snapshot
+                .restrictionsFor(target)
+                .contains(DeviceRestriction.ownership) &&
+            deviceMutationOpen
+        ? (snapshot.sequence, target, source, selection)
+        : null;
+    if (key == _reviewKey) return;
+    _reviewKey = key;
+    _expiry?.cancel();
+    _review = null;
+    _expiresAt = null;
+    if (key == null) return;
+    _sentAt = bleClock.now();
+    _commands?.send(
+      ObserveRecovery(
+        generation,
+        snapshot.sequence,
+        ++_reviewId,
+        key.$2,
+        source,
+      ),
+    );
+  }
+
+  void _acceptRecovery(RecoveryObservation event) {
+    if (_reviewKey == null ||
+        _review != null ||
+        event.id != _reviewId ||
+        event.sequence != snapshot.sequence ||
+        event.sequence != _reviewKey!.$1 ||
+        (event.restrictions.isEmpty && event.remaining == null) ||
+        !deviceMutationOpen) {
+      return;
+    }
+    _review = event;
+    if (event.remaining case final remaining?) {
+      // Charge the entire round trip to the remaining Worker budget. Never
+      // compare absolute timestamps from unrelated clocks.
+      _expiresAt = _sentAt! + remaining;
+      _wakeAtExpiry();
+    }
+    _notifySession();
+  }
+
+  void _wakeAtExpiry() {
+    final delay = _expiresAt! - bleClock.now();
+    if (delay <= Duration.zero) {
+      _notifySession();
+    } else {
+      _expiry = bleClock.schedule(delay, _wakeAtExpiry);
+    }
+  }
+
+  Set<DeviceRestriction> recoveryFor(
+    ConnectionTarget target, {
+    required SavedSource? source,
+    required Object selection,
+  }) {
+    final review = _review;
+    if (review == null ||
+        !deviceMutationOpen ||
+        _reviewKey != (snapshot.sequence, target, source, selection)) {
+      return snapshot.restrictionsFor(target);
+    }
+    return {
+      ...snapshot.restrictions.where(
+        (hold) => hold != DeviceRestriction.ownership,
+      ),
+      ...review.restrictions,
+      if (_expiresAt != null && bleClock.now() >= _expiresAt!)
+        DeviceRestriction.expired,
+    };
+  }
+
   void _notifySession() {
     if (_sessionNoticeQueued || _disposed) return;
     _sessionNoticeQueued = true;
@@ -491,6 +581,8 @@ final class RuntimeController implements AppRuntime {
       return;
     }
     switch (event) {
+      case RecoveryObservation():
+        _acceptRecovery(event);
       case WorkerHello():
         if (_commands != null) {
           _fail(CoordinationFault.workerFailed);
@@ -576,6 +668,11 @@ final class RuntimeController implements AppRuntime {
       owner: retainFault ? _snapshot.owner : value.owner,
       storage: value.storage,
       gate: value.gate,
+      restrictions: value.restrictions,
+      reviewAvailable: value.reviewAvailable,
+      wiredDestinationHold: value.wiredDestinationHold,
+      checkCleanup: value.checkCleanup,
+      diagnosticCleanup: value.diagnosticCleanup,
       scanQuarantined: !retainFault && value.scanQuarantined,
       stopReceived: value.stopReceived,
       stopApplied: value.stopApplied,
@@ -623,6 +720,9 @@ final class RuntimeController implements AppRuntime {
           : OwnerFact.unknown,
       storage: _snapshot.storage,
       gate: _snapshot.gate,
+      restrictions: {..._snapshot.restrictions, DeviceRestriction.stopped},
+      checkCleanup: _snapshot.checkCleanup,
+      diagnosticCleanup: _snapshot.diagnosticCleanup,
       stopReceived: _snapshot.stopReceived,
       stopApplied: _snapshot.stopApplied,
       admissionPaused: true,
@@ -798,7 +898,14 @@ final class RuntimeController implements AppRuntime {
         const RuntimeFault(host: CoordinationFault.staleRequest),
       );
     }
-    if (deviceRequest) _deviceRequestPending = true;
+    if (deviceRequest) {
+      _deviceRequestPending = true;
+      // Even a refusal with no child (and therefore no new snapshot)
+      // consumes the observation that the controls showed at dispatch.
+      _reviewKey = null;
+      _review = null;
+      _expiry?.cancel();
+    }
     final reply = switch (request) {
       RefreshDevicePorts() => _refreshPorts(request),
       DeviceStartRequest(target: BleTarget()) => _prepareBleStart(request),
@@ -943,7 +1050,10 @@ final class RuntimeController implements AppRuntime {
     // request checks the other in-flight starts before this latch is installed.
     final accepted = request(start).then<void>((_) {});
     _diagnosticStarting = true;
-    final observed = accepted.whenComplete(() => _diagnosticStarting = false);
+    final observed = accepted.whenComplete(() {
+      _diagnosticStarting = false;
+      if (_snapshot.reviewAvailable) _notifySession();
+    });
     return _diagnosticHandle(id, observed);
   }
 
@@ -1002,9 +1112,10 @@ final class RuntimeController implements AppRuntime {
     }
     final reply = request(start);
     _checkStarting = true;
-    final accepted = reply
-        .then<void>((_) {})
-        .whenComplete(() => _checkStarting = false);
+    final accepted = reply.then<void>((_) {}).whenComplete(() {
+      _checkStarting = false;
+      if (_snapshot.reviewAvailable) _notifySession();
+    });
     // Observe immediately even if the caller attaches after requesting cancel.
     unawaited(
       accepted.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
@@ -1296,6 +1407,7 @@ final class RuntimeController implements AppRuntime {
 
   Future<void> _disposeClientPorts() async {
     _disposed = true;
+    _expiry?.cancel();
     for (final p in _pending.values) {
       p.failWithoutReply(
         const RuntimeFault(host: CoordinationFault.workerExited),

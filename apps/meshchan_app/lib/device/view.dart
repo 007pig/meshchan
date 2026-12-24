@@ -42,7 +42,14 @@ class _DeviceViewState extends State<DeviceView> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: model,
     builder: (context, _) {
-      final attempt = model.checkAttempt;
+      // A refused request has no child. Keep the last actual Check visible.
+      final attempt =
+          model.checkAttempt ??
+          (model.checkRequestFailure == null
+              ? null
+              : model.snapshot.deviceCheck);
+      final owner = model;
+      final identity = model.checkIdentity;
       final info = model.snapshot.lastDeviceInfo;
       final unknown = model.snapshot.phase == RuntimePhase.fault;
       final released = !unknown && (attempt == null || attempt.released);
@@ -236,8 +243,14 @@ class _DeviceViewState extends State<DeviceView> {
               spacing: 12,
               children: [
                 _deviceButton(
-                  'Check device',
-                  model.canCheck ? model.check : null,
+                  model.canCheckAgain ? 'Check again' : 'Check device',
+                  model.canCheck
+                      ? () {
+                          if (mounted && identical(owner, model)) {
+                            model.check(expected: identity);
+                          }
+                        }
+                      : null,
                   filled: true,
                 ),
                 _deviceButton(
@@ -246,24 +259,50 @@ class _DeviceViewState extends State<DeviceView> {
                 ),
               ],
             ),
+            if (model.restrictionMessage case final message?)
+              Semantics(liveRegion: true, child: Text(message)),
+            if (target == null && !loading && !ble && !tcp)
+              Text(
+                model.listed && !model.stale && model.ports.isNotEmpty
+                    ? 'Select the exact USB path from this list.'
+                    : 'Choose Refresh, then select the exact USB path.',
+              ),
+            if (tcp && row != null && target == null)
+              const Text('Choose Use this configuration or Use manual input.'),
             if (model.actionFailure case final failure? when !ble)
               Text('Request failed: ${failure.code}'),
             _CheckRequest(model: model),
+            if (model.selectionChanged)
+              const Text('The last Check used a previous selection.'),
             if (attempt?.target is BleTarget)
               _BleCheckResult(
                 attempt: attempt!,
                 runtimeFault: unknown,
                 gate: model.snapshot.gate,
-                targetLabel: model.checkBleLabel,
+                targetLabel: model.attemptBleLabel,
               )
             else if (attempt != null) ...[
               const Divider(),
-              const Text('Active / last attempt'),
+              Text(
+                model.checkAttempt == null
+                    ? 'Previous Check'
+                    : 'Active / last attempt',
+              ),
               SelectableLabel(
                 'Check ${attempt.id} · ${_target(attempt.target)}\nRequest ${attempt.options.requestSeconds} s · Initialization ${attempt.options.initializationSeconds} s · Startup ${attempt.options.startupMilliseconds} ms\nSession: ${attempt.state.name}\nCancel applied: ${attempt.cancelApplied}\nSession cleanup: ${attempt.sessionCleanup.name}\nHost observer cleanup: ${attempt.observerCleanup.name}',
               ),
-              if (attempt.failure != null)
-                Text('Initialization: ${_failure(attempt.failure!)}'),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  _wiredResult(
+                    attempt,
+                    workerExited: model.snapshot.workerExited,
+                  ),
+                ),
+              ),
+              if (attempt.resultObservedAt case final observed?)
+                Text('Result observed: ${_localTime(observed)}'),
+              Text(_wiredCleanup(attempt, model.snapshot)),
               if (attempt.cleanupFailure != null)
                 Text(
                   'Session cleanup: ${_failure(attempt.cleanupFailure!)} (release unconfirmed)',
@@ -418,6 +457,10 @@ class _BleControls extends StatelessWidget {
         ),
         if (model.actionFailure case final failure?)
           Text(_scanAdmissionFailure(failure)),
+        if (selectedLabel != null)
+          const Text(
+            'A scan identifies a device. Scanning again cannot verify the Companion command path.',
+          ),
         if (!stale && scan.full)
           const Text(
             'The list has reached ${BleDiscoveryOwner.candidateLimit} devices. Devices already listed can still update.',
@@ -542,6 +585,52 @@ String _scanAdmissionFailure(RuntimeFault failure) => switch (failure.host) {
   _ => 'The Bluetooth scan could not start.',
 };
 
+String _wiredResult(DeviceCheckSnapshot attempt, {required bool workerExited}) {
+  final failure = attempt.failure;
+  if (failure != null) {
+    if (failure.temporaryLookupFailure && attempt.submissions == 0) {
+      return 'Host lookup failed. No command was sent.';
+    }
+    if (failure.kind == 'requestTimeout' && failure.stage == 'initializing') {
+      // USB can receive the primary reply before its completion query finishes.
+      final step = switch (failure.commandOpcode) {
+        0x16 => ' during the device query step',
+        0x01 => ' during the app start step',
+        _ => '',
+      };
+      return 'Initialization timed out$step. The command may still complete.';
+    }
+    final phase = switch (failure.stage) {
+      'opening' => 'Opening connection',
+      'initializing' => 'Initialization',
+      _ => 'Check',
+    };
+    return '$phase: ${_failure(failure)}';
+  }
+  if (attempt.info != null) return 'Check succeeded.';
+  if (attempt.cancelApplied) return 'Check cancellation requested.';
+  return attempt.settled || workerExited
+      ? 'Check result unknown.'
+      : 'Waiting for the Check result…';
+}
+
+String _wiredCleanup(DeviceCheckSnapshot attempt, RuntimeSnapshot snapshot) {
+  if (snapshot.checkCleanup == DeviceRestriction.quarantined ||
+      attempt.sessionCleanup == DeviceCleanup.failed ||
+      attempt.observerCleanup == DeviceCleanup.failed ||
+      !attempt.gateReleased && snapshot.phase == RuntimePhase.fault) {
+    return 'Local cleanup is unconfirmed.';
+  }
+  if (attempt.gateReleased &&
+      attempt.released &&
+      snapshot.checkCleanup == null) {
+    return 'Local cleanup finished.';
+  }
+  return attempt.resultObservedAt == null
+      ? 'Local cleanup has not finished.'
+      : 'Check finished. Waiting for cleanup.';
+}
+
 class _CheckRequest extends StatelessWidget {
   const _CheckRequest({required this.model});
   final DeviceModel model;
@@ -554,7 +643,9 @@ class _CheckRequest extends StatelessWidget {
     final canceled = model.cancelRequested != null;
     final showRequestStatus =
         attempt == null || (attempt.target is! BleTarget && failure != null);
-    final admission = model.starting
+    final admission = model.snapshot.workerExited
+        ? 'Check result unknown.'
+        : model.starting
         ? 'Check requested. Waiting for admission…'
         : 'Check accepted. Waiting for device status…';
     final time = failure == null
@@ -569,7 +660,12 @@ class _CheckRequest extends StatelessWidget {
           Semantics(
             liveRegion: true,
             child: Text(
-              failure == null ? admission : _checkAdmissionFailure(failure),
+              failure == null
+                  ? admission
+                  : _checkAdmissionFailure(
+                      failure,
+                      workerExited: model.snapshot.workerExited,
+                    ),
             ),
           ),
         if (showRequestStatus && time != null)
@@ -604,7 +700,10 @@ class _CheckRequest extends StatelessWidget {
   }
 }
 
-String _checkAdmissionFailure(RuntimeFault failure) => switch (failure.host) {
+String _checkAdmissionFailure(
+  RuntimeFault failure, {
+  required bool workerExited,
+}) => switch (failure.host) {
   CoordinationFault.bleSelectionUnavailable => 'Check could not start because the Bluetooth selection expired. Select a device again, or scan for it.',
   CoordinationFault.commandPathUnverified => 'Check could not start because Meshchan could not verify the Companion command path.',
   CoordinationFault.bleAdmissionTimeout => 'Check could not start because preparation timed out. Try again when Check device is available.',
@@ -612,9 +711,10 @@ String _checkAdmissionFailure(RuntimeFault failure) => switch (failure.host) {
     'Check could not start because Bluetooth preparation was interrupted.',
   CoordinationFault.checkDispatchTimeout => 'Check could not start because the request timed out before it could be sent.',
   CoordinationFault.startCanceled => 'Check was canceled before it started.',
-  CoordinationFault.requestUnknown => 'The Check start acknowledgment is unknown. Meshchan will show device status as it becomes available.',
+  CoordinationFault.requestUnknown =>
+    workerExited ? 'The Check start acknowledgment is unknown.' : 'The Check start acknowledgment is unknown. Meshchan will show device status as it becomes available.',
   CoordinationFault.deviceBusy =>
-    'Check could not start because the device is busy.',
+    'Check did not start. Device resources are unavailable.',
   _ => 'Check could not start (${failure.code}).',
 };
 

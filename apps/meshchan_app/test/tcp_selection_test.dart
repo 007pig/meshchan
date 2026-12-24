@@ -204,7 +204,7 @@ class _Launch {
     await ui.until(() => ui.session.phase == ConnectionPhase.confirmed);
     expect(device.selectedTarget, _target);
     expect(device.selectedSource?.id, id);
-    expect(device.canCheck && diagnostics.canStart, isTrue);
+    await ui.until(() => device.canCheck && diagnostics.canStart);
     await pointer(id);
     await sample(['confirm']);
     return ui.session.source!;
@@ -224,7 +224,10 @@ class _Launch {
   }
 
   Future<void> check(TcpTarget target, SavedSource? source) async {
-    await ui.click(find.text('Check device'));
+    await ui.until(() => device.canCheck);
+    await ui.click(
+      find.text(device.canCheckAgain ? 'Check again' : 'Check device'),
+    );
     await ui.until(
       () =>
           device.checkAttempt?.released == true &&
@@ -461,7 +464,10 @@ void main() {
       await ui.until(() => ui.session.candidate?.id == id);
       final source = await f.apply(id);
       await f.check(_target, source);
-      expect(find.textContaining('Initialization: transport'), findsOneWidget);
+      expect(
+        find.textContaining('Opening connection: transport'),
+        findsOneWidget,
+      );
       expect(
         find.textContaining('Source target: TCP 192.0.2.1:1'),
         findsOneWidget,

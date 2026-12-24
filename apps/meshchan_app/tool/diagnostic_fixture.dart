@@ -52,6 +52,7 @@ void Function(WorkerBootstrap) diagnosticFixtureEntry(
   bool holdResolve = false,
   bool holdCleanup = false,
   bool failCleanup = false,
+  bool failFirstFactory = false,
   bool cancelBeforePrepared = false,
   bool delayAck = false,
   String expectedPortPath = ' explicit fixture ',
@@ -59,7 +60,7 @@ void Function(WorkerBootstrap) diagnosticFixtureEntry(
   final commands = ReceivePort();
   final resolving = Completer<void>(), cleanup = Completer<void>();
   final held = <WorkerEvent>[];
-  bool delayed = false;
+  bool delayed = false, firstFactory = true;
   void fact(String name) => observer.send(DiagnosticFact(name));
   final peers = ScriptedPeerOwner();
   final dispatcher = WorkerDispatcher(
@@ -85,6 +86,10 @@ void Function(WorkerBootstrap) diagnosticFixtureEntry(
         throw StateError('Exact input was changed');
       }
       fact('factory');
+      if (firstFactory && failFirstFactory) {
+        firstFactory = false;
+        throw StateError('Controlled failure before Open');
+      }
       observer.send(target);
       return peers.track(
         target,

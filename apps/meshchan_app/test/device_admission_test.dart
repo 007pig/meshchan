@@ -159,6 +159,73 @@ void main() {
     );
   });
 
+  test(
+    'recovery observations never reserve a lease or replace admission',
+    () async {
+      final a = seed(1, source);
+      a.link.reserve(1)
+        ..dispatch()
+        ..written();
+      final lease = worker.gate.generation;
+      Future<RecoveryObservation> observe(ConnectionTarget target) async {
+        final result = events.stream.firstWhere(
+          (e) => e is RecoveryObservation,
+        );
+        worker.receive(
+          ObserveRecovery(7, worker.snapshot.sequence, 1, target, null),
+        );
+        return await result as RecoveryObservation;
+      }
+
+      expect(
+        worker.snapshot.restrictions,
+        contains(DeviceRestriction.ownership),
+      );
+      expect(
+        (await observe(source)).restrictions,
+        contains(DeviceRestriction.ownership),
+      );
+      expect(
+        (await observe(destination)).restrictions,
+        contains(DeviceRestriction.ownership),
+      );
+      final before = worker.snapshot.sequence;
+      provider = isolated;
+      worker.recoveryEvidenceChanged();
+      expect(worker.snapshot.sequence, before + 1);
+      expect(
+        (await observe(source)).restrictions,
+        contains(DeviceRestriction.ownership),
+      );
+      final eligible = await observe(destination);
+      expect(eligible.restrictions, isEmpty);
+      expect(eligible.remaining, end - clock.current);
+      clock.current = end;
+      expect(
+        (await observe(destination)).restrictions,
+        contains(DeviceRestriction.expired),
+      );
+      expect(worker.lastAdmission, isNull);
+      expect(worker.gate.generation, lease);
+      expect(
+        (
+          worker.attempts.requests,
+          worker.attempts.children,
+          factories,
+          storage.records,
+        ),
+        (0, 1, 0, 0),
+      );
+      // A stale click after eligibility changed still reaches the final gate.
+      denyBoth();
+      expect(worker.attempts.requests, 2);
+      expect(
+        worker.lastAdmission!.restrictions,
+        contains(DeviceRestriction.expired),
+      );
+    },
+  );
+
   test('R04 matching release removes only quarantine', () async {
     // Report uncertainty at the actual Check settlement boundary. The
     // ordinary completion cannot silently promote this lease to released.
@@ -177,11 +244,25 @@ void main() {
     expect(a.link.submissions, 2);
     expect(a.link.resources[LinkResource.lease], ReleaseState.unknown);
     provider = (r) => isolated(r, until: clock.now());
+    final firstResult = worker.snapshot.deviceCheck!.resultObservedAt;
+    final version = worker.snapshot.sequence;
     for (final proof in [null, lease - 1, lease]) {
       if (proof != null) {
         worker.gate.settle(proof, released: true, lateEvidence: true);
       }
       worker.gate.settle(lease, released: false);
+      expect(worker.snapshot.checkSubmissions, 2);
+      expect(worker.snapshot.deviceCheck!.resultObservedAt, firstResult);
+      expect(worker.snapshot.deviceCheck!.gateReleased, proof == lease);
+      expect(worker.snapshot.sequence, version + (proof == lease ? 1 : 0));
+      expect(
+        worker.snapshot.checkCleanup,
+        proof == lease ? isNull : DeviceRestriction.quarantined,
+      );
+      expect(
+        worker.snapshot.restrictions,
+        contains(DeviceRestriction.ownership),
+      );
       denyBoth(priorChecks: 1);
       expect(
         a.link.resources[LinkResource.lease],

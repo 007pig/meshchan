@@ -187,6 +187,8 @@ void main() {
         f.runtime,
         (s) => s.deviceCheck?.settled == true && s.gate == DeviceGateState.free,
       );
+      // The scripted peer's proof arrives after the release snapshot.
+      await deviceState(f.runtime, (_) => f.diagnostics.canStart);
       expect(f.diagnostics.canStart, isTrue);
       await f.configurePing();
       await f.diagnostics.startDiagnostic();

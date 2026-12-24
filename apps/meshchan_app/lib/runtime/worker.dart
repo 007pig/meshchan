@@ -14,6 +14,8 @@ import 'protocol.dart';
 import 'recording_adapter.dart';
 import 'device_check.dart';
 
+export 'protocol.dart' show DeviceRestriction;
+
 part 'ble_start_admission.dart';
 part 'connection_worker.dart';
 part 'device_attempt.dart';
@@ -35,6 +37,9 @@ void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
 /// Synchronous lease acquisition precedes resolution, repository I/O and factory
 /// construction. Unknown release is retained rather than cleared in finally.
 final class DeviceGate {
+  DeviceGate({this.onLateRelease});
+
+  final void Function(int lease)? onLateRelease;
   LinkEvidence? _evidence;
   DeviceGateState state = DeviceGateState.free;
   int generation = 0;
@@ -52,11 +57,13 @@ final class DeviceGate {
             state == DeviceGateState.quarantined && lateEvidence && released)) {
       return;
     }
+    final corrected = state == DeviceGateState.quarantined;
     _evidence?.resources[LinkResource.lease] = released
         ? ReleaseState.released
         : ReleaseState.unknown;
     if (released) _evidence = null;
     state = released ? DeviceGateState.free : DeviceGateState.quarantined;
+    if (corrected) onLateRelease?.call(lease);
   }
 }
 
@@ -127,7 +134,22 @@ final class WorkerDispatcher {
   int _lastCheckId = 0;
   bool _permanentStop = false;
   late final attempts = DeviceAttempts(bootstrap.generation);
-  final gate = DeviceGate();
+  late final gate = DeviceGate(onLateRelease: _publishLateRelease);
+
+  void _publishLateRelease(int lease) {
+    final facts = attempts.latest;
+    if (facts == null || facts.lease != lease) return;
+    final check = _check;
+    if (facts.key.kind == BleBridgeStartKind.check &&
+        check != null &&
+        check.id == facts.key.id &&
+        check.snapshot.released) {
+      check.confirmGateRelease();
+    } else {
+      _emit();
+    }
+  }
+
   CoreStorage? _storage;
   final _revisions = <LocalId, int>{};
   final _mutating = <LocalId>{};
@@ -171,6 +193,19 @@ final class WorkerDispatcher {
     owner: _owner,
     storage: _storage?.state,
     gate: gate.state,
+    restrictions: _evaluate(
+      null,
+      pathValid: !_commandPaths.hasPendingHold,
+    ).restrictions,
+    wiredDestinationHold: _commandPaths.requiresDestinationProof,
+    reviewAvailable: wiredEvidence != null || _commandPaths.provider != null,
+    checkCleanup: attempts.latest?.key.kind == BleBridgeStartKind.check
+        ? attempts.latest?._localHold
+        : null,
+    diagnosticCleanup:
+        attempts.latest?.key.kind == BleBridgeStartKind.diagnostic
+        ? attempts.latest?._localHold
+        : null,
     scanQuarantined: _scanQuarantined,
     stopReceived: _stop,
     stopApplied: _stopApplied,
@@ -190,6 +225,12 @@ final class WorkerDispatcher {
   void _emit() {
     _sequence++;
     send(SnapshotEvent(bootstrap.generation, snapshot));
+  }
+
+  /// Trusted owners can invalidate pending observations after new evidence.
+  /// This publishes a version change without granting or scheduling access.
+  void recoveryEvidenceChanged() {
+    if (!_stop && !_closing) _emit();
   }
 
   void start() {
@@ -246,6 +287,10 @@ final class WorkerDispatcher {
       gate.state != DeviceGateState.quarantined;
 
   void receive(Object? message) {
+    if (message is ObserveRecovery) {
+      _observeRecovery(message);
+      return;
+    }
     if (message is BleScanRelease) {
       _settleScan(message);
       return;
@@ -786,23 +831,20 @@ final class WorkerDispatcher {
     }
   }
 
+  bool _currentSource(ConnectionTarget target, SavedSource? source) {
+    final choice = _choice;
+    // Manual BLE choices mint distinct tokens, unlike wired inputs.
+    if (source == null) return target is! BleTarget || choice?.target != target;
+    return choice != null &&
+        choice.source == source &&
+        choice.authorized &&
+        choice.target == target &&
+        !_mutating.contains(source.id);
+  }
+
   void _validateIntent(DeviceStartRequest start, {required bool ble}) {
-    // A BLE token is minted for one choice. A manual click always mints
-    // another token, unlike a manually entered wired endpoint.
-    if (start.source == null &&
-        start.target is BleTarget &&
-        _choice?.target == start.target) {
+    if (!_currentSource(start.target, start.source)) {
       throw const RuntimeFault(host: CoordinationFault.staleRequest);
-    }
-    if (start.source case final source?) {
-      final choice = _choice;
-      if (choice == null ||
-          choice.source != source ||
-          !choice.authorized ||
-          choice.target != start.target ||
-          _mutating.contains(source.id)) {
-        throw const RuntimeFault(host: CoordinationFault.staleRequest);
-      }
     }
     final lastId = switch (start) {
       StartDeviceCheck() => _lastCheckId,
@@ -1130,6 +1172,8 @@ final class WorkerDispatcher {
   ) async {
     await check.run();
     if (prepared != null) _ble!.retirePreflight(prepared.scope);
+    // Settling a quarantined lease publishes the release synchronously.
+    if (_stop) _stopApplied = true;
     _settleDeviceLease(
       lease,
       released: check.snapshot.released,
@@ -1142,9 +1186,8 @@ final class WorkerDispatcher {
         cleanupUnconfirmed: true,
       );
     }
-    if (_stop) _stopApplied = true;
     if (gate.generation == lease && gate.state == DeviceGateState.free) {
-      check.confirmGateRelease();
+      if (!check.snapshot.gateReleased) check.confirmGateRelease();
     } else {
       _emit();
     }
@@ -1298,6 +1341,7 @@ final class WorkerDispatcher {
   }) => OperationSnapshot(
     generation: attempt.lease,
     attemptId: attempt.id,
+    observedAt: done ? DateTime.now().toUtc() : null,
     preparation: done
         ? DiagnosticPreparation.settled
         : DiagnosticPreparation.resolving,
@@ -1425,6 +1469,7 @@ final class WorkerDispatcher {
         },
         attemptId: attempt.id,
         evidence: facts?.link,
+        recordingEvidence: facts?.recording,
         isCancelRequested: () => attempt.canceled,
         registrationError: () => registrationError,
       );

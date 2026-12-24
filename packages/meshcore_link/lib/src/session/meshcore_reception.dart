@@ -136,7 +136,9 @@ final class MeshCoreReception {
     _session._reception = this;
     _state = _ReceptionState.running;
     _deadline = Timer(timerDelay(duration), () {
-      _stop(MeshCoreReceptionStopReason.durationElapsed);
+      // The access timer may still be queued when the listening window ends.
+      _session.checkAccessDeadline();
+      if (_running) _stop(MeshCoreReceptionStopReason.durationElapsed);
     });
     _demand = true;
     _wake();

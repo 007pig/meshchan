@@ -146,6 +146,37 @@ void main() {
     await until(() => t.sent.any((b) => b[0] == 0x3e));
   }
 
+  for (final expired in [false, true]) {
+    test(
+      'recorded Ping checks access at PONG timeout expired=$expired',
+      () async {
+        final s = await open();
+        final transport = _ExpiringPeer();
+        final op = record(s, transport, DiagnosticOperation.ping);
+        await pingSend(transport.peer);
+        transport.peer.receive([0]);
+        // Let OK settle before advancing only the access clock. The response
+        // timer runs while the access timer is still pending.
+        await turns(1);
+        transport.elapsed = transport.accessDeadline.cutoff;
+        if (!expired) transport.elapsed -= const Duration(microseconds: 1);
+        final result = await op.done;
+        final expected = expired
+            ? LogicalReason.sessionFailed
+            : LogicalReason.responseTimeout;
+        expect(result.logical!.reason, expected);
+        final run = await stored(s, result.cleanupSave.snapshot!.runId);
+        final ping = run.result as PingSummary;
+        expect(ping.stage, DiagnosticStage.waiting);
+        expect(ping.reason, expected);
+        expect(ping.send!.deviceAcceptanceConfirmed, isTrue);
+        expect(ping.matchingPongObserved, isFalse);
+        expect(transport.timer.isActive, isFalse);
+        expect(transport.peer.closeCount, 1);
+      },
+    );
+  }
+
   void pong(FakeCompanionTransport t) {
     final bytes = t.sent.firstWhere((b) => b[0] == 0x3e);
     // Flood has no path; parse only inside this test to answer the actual nonce.

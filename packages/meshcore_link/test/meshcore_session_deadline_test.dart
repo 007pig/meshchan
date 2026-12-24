@@ -156,6 +156,46 @@ void main() {
   );
 
   for (final expired in [false, true]) {
+    test('paused inbox checks access at duration end expired=$expired', () {
+      fakeAsync((async) {
+        final transport = _ExpiringTransport();
+        final evidence = LinkEvidence();
+        final session = transport.connectReady(async, evidence);
+        final receiver = session.createReception(duration: second);
+        final subscription = receiver.entries.listen((_) {})..pause();
+        final done = Outcome(receiver.done);
+        final started = Outcome(receiver.start());
+        async.flushMicrotasks();
+        expect(started.error, isNull);
+        expect(evidence.resources[LinkResource.inbox], ReleaseState.acquired);
+
+        // Fire only the reception timer, leaving the access timer dormant.
+        transport.clock.nowAt = transport.accessDeadline.cutoff;
+        if (!expired) transport.clock.nowAt -= const Duration(microseconds: 1);
+        async.elapse(second);
+        final result = done.value!;
+        expect(
+          result.reason,
+          expired
+              ? MeshCoreReceptionStopReason.sessionFailed
+              : MeshCoreReceptionStopReason.durationElapsed,
+        );
+        if (expired) {
+          expect(result.sessionFailure?.cause, same(transport.expiry));
+        } else {
+          expect(result.sessionFailure, isNull);
+          expect(session.state, MeshCoreSessionState.ready);
+        }
+        expect(result.dispatchedReads, 0);
+        expect(evidence.resources[LinkResource.inbox], ReleaseState.released);
+        Outcome(subscription.cancel());
+        Outcome(session.close());
+        async.flushMicrotasks();
+        expect(transport.inner.closeCount, 1);
+        expect(transport.clock.timers.single.isActive, isFalse);
+      });
+    });
+
     test('paused inbox checks access before acquisition expired=$expired', () {
       fakeAsync((async) {
         final transport = _ExpiringTransport();

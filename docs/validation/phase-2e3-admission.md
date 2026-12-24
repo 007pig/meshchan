@@ -535,3 +535,27 @@ TCP driver tests passed. Fresh TCP, diagnostic (five cases) and BLE bridge
 (four modes) process checks passed. Root analysis with fatal infos,
 format checks for 46 changed Dart files, local Markdown links and anchors,
 and Git whitespace checks passed. These checks used software fixtures only.
+
+## PR follow-up on inbox duration expiry
+
+With entries paused and the access timer still pending, the duration
+callback previously reported normal completion at the access cutoff.
+It now checks access first. The receiver reports session failure with
+the original expiry cause at the cutoff and normal completion one
+microsecond earlier. Both cases release the inbox without a read.
+
+All 412 Link tests, 87 Core recording tests and 57 App admission tests
+passed. Root analysis with fatal infos and Dart formatting checks passed.
+
+## PR follow-up on Ping response timeout
+
+After OK, a delayed access timer previously allowed Ping to save a
+response timeout at the access cutoff. History now records session
+failure at the cutoff and response timeout one microsecond earlier.
+Both cases retain device acceptance. Checking every intermediate callback
+initially lost a Responder write receipt. Restricting the new check to
+timeout decisions preserved that receipt and the existing success checks.
+
+All 412 Link tests, 89 Core recording tests and 83 App admission and
+loopback tests passed on rerun. Root analysis with fatal infos and
+Dart formatting checks passed.

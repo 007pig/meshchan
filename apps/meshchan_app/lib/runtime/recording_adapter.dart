@@ -15,6 +15,7 @@ final class RecordingAdapter {
     this.attemptId,
     this.evidence,
     this.isCancelRequested,
+    this.registrationError,
   }) {
     evidence?.resources[LinkResource.recordingObserver] = ReleaseState.acquired;
     evidence?.resources[LinkResource.cleanupObserver] = ReleaseState.unknown;
@@ -84,6 +85,7 @@ final class RecordingAdapter {
   final int generation;
   final int? attemptId;
   final bool Function()? isCancelRequested;
+  final RuntimeFault? Function()? registrationError;
   LogicalSummary? summary;
   FailureSummary? coordination;
   List<SaveSnapshot> saves = const [];
@@ -114,6 +116,9 @@ final class RecordingAdapter {
         ? DiagnosticPreparation.settled
         : DiagnosticPreparation.recording,
     cancelRequested: isCancelRequested?.call() ?? _canceling != null,
+    error: registration?.state == RecordingSaveState.notAttempted
+        ? registrationError?.call()
+        : null,
     summary: summary,
     cleanup: cleanup,
     saves: List.unmodifiable(saves),

@@ -13,6 +13,7 @@ extension _WorkerBleAdmission on WorkerDispatcher {
           host: CoordinationFault.bleSelectionUnavailable,
         );
       }
+      final evidenceUntil = _requireAdmission(_assess(start));
       final lease = gate.acquire();
       final now = bleClock.now();
       final budget = now + const Duration(seconds: 5);
@@ -35,6 +36,7 @@ extension _WorkerBleAdmission on WorkerDispatcher {
         ),
         cutoff,
       );
+      work.evidenceUntil = evidenceUntil;
       _deviceWork = work.completion.future;
       _emit();
       _schedulePrepareExpiry(work);
@@ -81,14 +83,19 @@ extension _WorkerBleAdmission on WorkerDispatcher {
   }
 
   void _requireBleEvidence(BleBridgeGrant grant) {
-    final admitted = _commandPaths.admitBle(grant);
+    final work = _blePreparation!;
+    final evidence = _commandPaths.bleOpenEvidence(grant);
+    final decision = _assess(
+      work.start,
+      reservation: work.scope.lease,
+      pathValid: evidence != null,
+      cutoff: _earlier(work.evidenceUntil, evidence?.validUntil),
+    );
     // Provider evaluation may span the cutoff before the timer can run.
     if (bleClock.now() >= grant.cutoff) {
       throw const RuntimeFault(host: CoordinationFault.bleAdmissionTimeout);
     }
-    if (!admitted) {
-      throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
-    }
+    work.evidenceUntil = _requireAdmission(decision);
   }
 
   void _commitBle(int requestId, BleStartPrepared prepared) {
@@ -185,6 +192,7 @@ final class _BlePreparation {
   final Duration cutoff;
   final completion = Completer<void>();
   late Timer timer;
+  Duration? evidenceUntil;
   BleBridgeGrant? grant;
   CoordinationFault? retirement;
 }

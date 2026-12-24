@@ -17,6 +17,7 @@ import 'device_check.dart';
 part 'ble_start_admission.dart';
 part 'connection_worker.dart';
 part 'device_attempt.dart';
+part 'device_admission.dart';
 
 /// Production entry deliberately captures no host resources or closures.
 void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
@@ -71,6 +72,8 @@ final class WorkerDispatcher {
     CompanionTransportFactory? createCheckTransport,
     CompanionTransportFactory? createDiagnosticTransport,
     BlePathEvidenceProvider? bleEvidence,
+    this.wiredEvidence,
+    this.cancelCheckObserver,
     this.bleClock = const ProcessCompanionDeadlineClock(),
   }) : _createDiagnosticTransport =
            createDiagnosticTransport ??
@@ -95,6 +98,13 @@ final class WorkerDispatcher {
       );
     }
   }
+  final WiredProof? Function(WiredRiskRequest)? wiredEvidence;
+  final Future<void> Function(StreamSubscription<MeshCoreSessionEvent>)?
+  cancelCheckObserver;
+  DeviceAdmission? _lastAdmission;
+
+  /// Latest Worker decision for diagnostics. Never authorizes another request.
+  DeviceAdmission? get lastAdmission => _lastAdmission;
   final WorkerBootstrap bootstrap;
   final void Function(WorkerEvent) send;
   final void Function() finish;
@@ -352,12 +362,11 @@ final class WorkerDispatcher {
       case DeviceStartRequest():
         try {
           _validateStart(request, ble: false);
-          if (!_commandPaths.admitOther(request.target)) {
-            throw const RuntimeFault(
-              host: CoordinationFault.commandPathUnverified,
-            );
-          }
-          _startDevice(request, gate.acquire(), envelope: id);
+          final path = _commandPaths.assessOther(request.target);
+          final cutoff = _requireAdmission(
+            _assess(request, pathValid: path.allowed, cutoff: path.cutoff),
+          );
+          _startDevice(request, gate.acquire(), envelope: id, cutoff: cutoff);
           _reply(id, value: const Accepted());
         } catch (e) {
           _reply(id, error: e);
@@ -764,6 +773,20 @@ final class WorkerDispatcher {
   }
 
   void _validateStart(DeviceStartRequest start, {required bool ble}) {
+    try {
+      _validateIntent(start, ble: ble);
+    } on RuntimeFault catch (error) {
+      _assess(
+        start,
+        invalid: error.host == CoordinationFault.stopped
+            ? DeviceRestriction.stopped
+            : DeviceRestriction.stale,
+      );
+      rethrow;
+    }
+  }
+
+  void _validateIntent(DeviceStartRequest start, {required bool ble}) {
     // A BLE token is minted for one choice. A manual click always mints
     // another token, unlike a manually entered wired endpoint.
     if (start.source == null &&
@@ -805,29 +828,46 @@ final class WorkerDispatcher {
     void Function(BleBridgeReleaseFact)? onBleRelease,
   }) {
     if (prepared == null) {
-      if (!_commandPaths.otherStarting(target)) {
-        throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
-      }
-      final cutoff = _commandPaths.wiredEvidenceCutoff;
+      late final Duration? cutoff;
+      _commandPaths.otherStarting(
+        target,
+        requireAdmission: (allowed, pathCutoff) {
+          cutoff = _requireAdmission(
+            _assess(
+              facts.request,
+              owner: facts,
+              pathValid: allowed,
+              cutoff: _earlier(facts._cutoff, pathCutoff),
+            ),
+          );
+        },
+      );
       facts._factoryCalls++;
       final transport = wired(target);
-      if (cutoff == null) return transport;
+      bool active() =>
+          !_stop &&
+          gate.generation == facts.lease &&
+          gate.state == DeviceGateState.occupied &&
+          (facts.request is StartDeviceCheck
+              ? _check?.snapshot.cancelApplied != true
+              : _attempt?.canceled != true);
       return switch (transport) {
         DeadlineCompanionTransport() => _WiredEvidenceDeadlineTransport(
           transport,
           bleClock,
           cutoff,
+          active,
         ),
-        _ => _WiredEvidenceTransport(transport, bleClock, cutoff),
+        _ => _WiredEvidenceTransport(transport, bleClock, cutoff, active),
       };
     }
     final grant = prepared.grant!;
-    final evidence = _verifyBlePath(grant);
+    final evidence = _verifyBlePath(grant, facts);
     late final BleWorkerProxy proxy;
     facts._factoryCalls++;
     proxy = _ble!.createTransport(
       grant,
-      evidenceCutoff: evidence.validUntil,
+      evidenceCutoff: facts._cutoff!,
       onOpened: () {
         facts._nativeGeneration = proxy.nativeGeneration;
         _commandPaths.bleOpened(evidence);
@@ -863,21 +903,25 @@ final class WorkerDispatcher {
     return proxy;
   }
 
-  void _verifyWiredPath(ConnectionTarget target) {
-    if (!_commandPaths.admitOther(target)) {
-      throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
-    }
+  BleOpenEvidence _verifyBlePath(BleBridgeGrant grant, DeviceAttempt facts) {
+    final evidence = _commandPaths.bleOpenEvidence(grant);
+    facts._cutoff = _requireAdmission(
+      _assess(
+        facts.request,
+        owner: facts,
+        pathValid: evidence != null,
+        cutoff: _earlier(facts._cutoff, evidence?.validUntil),
+      ),
+    );
+    return evidence!;
   }
-
-  BleOpenEvidence _verifyBlePath(BleBridgeGrant grant) =>
-      _commandPaths.bleOpenEvidence(grant) ??
-      (throw const RuntimeFault(host: CoordinationFault.commandPathUnverified));
 
   void _startDevice(
     DeviceStartRequest request,
     int lease, {
     _BlePreparation? prepared,
     required int envelope,
+    Duration? cutoff,
   }) {
     final facts = attempts.admit(
       request,
@@ -885,6 +929,7 @@ final class WorkerDispatcher {
       envelope: envelope,
       grant: prepared?.grant,
     );
+    facts._cutoff = cutoff ?? prepared?.evidenceUntil;
     gate._evidence = facts.link;
     switch (request) {
       case StartRecordedDiagnostic():
@@ -902,11 +947,19 @@ final class WorkerDispatcher {
           lease: lease,
           prepared: prepared,
           beforeRecording: () {
-            if (prepared == null) {
-              _verifyWiredPath(request.target);
-            } else {
-              _verifyBlePath(prepared.grant!);
+            if (prepared != null) {
+              _verifyBlePath(prepared.grant!, facts);
+              return;
             }
+            final path = _commandPaths.assessOther(request.target);
+            facts._cutoff = _requireAdmission(
+              _assess(
+                request,
+                owner: facts,
+                pathValid: path.allowed,
+                cutoff: _earlier(facts._cutoff, path.cutoff),
+              ),
+            );
           },
         );
       case StartDeviceCheck():
@@ -917,6 +970,7 @@ final class WorkerDispatcher {
           request.target,
           request.options,
           evidence: facts.link,
+          cancelObserver: cancelCheckObserver,
           createTransport: (target) => _operationTransport(
             target,
             _createCheckTransport,
@@ -979,7 +1033,13 @@ final class WorkerDispatcher {
     required bool released,
     bool lateEvidence = false,
   }) {
-    if (lease == gate.generation) _commandPaths.otherSettled();
+    if (lease == gate.generation) {
+      _commandPaths.otherSettled();
+      final facts = attempts.latest;
+      if (facts != null && facts.lease == lease) {
+        facts._settledAt ??= bleClock.now();
+      }
+    }
     gate.settle(lease, released: released, lateEvidence: lateEvidence);
   }
 
@@ -1325,10 +1385,22 @@ final class WorkerDispatcher {
       facts?._resolvedParameters = parameters.parameters;
       if (attempt.canceled || _stop) return;
       beforeRecording?.call();
+      RuntimeFault? registrationError;
+      void guardRegistration() {
+        try {
+          beforeRecording?.call();
+        } on RuntimeFault catch (fault) {
+          // Core reports a skipped insert. Keep the App reason on this run.
+          registrationError = fault;
+          rethrow;
+        }
+      }
+
       final operation = _storage!.record(
         parameters: parameters,
         appVersion: appVersion,
         evidence: facts?.recording,
+        beforeRegistration: beforeRecording == null ? null : guardRegistration,
         createTransport: createTransport,
       );
       obtainedOperation = true;
@@ -1354,6 +1426,7 @@ final class WorkerDispatcher {
         attemptId: attempt.id,
         evidence: facts?.link,
         isCancelRequested: () => attempt.canceled,
+        registrationError: () => registrationError,
       );
       _operation = adapter.snapshot;
       facts?._observeRecording(_operation!);
@@ -1493,10 +1566,10 @@ final class _RecordingAttempt {
   bool canceled = false;
 }
 
-/// Keeps the proof used for wired admission through asynchronous Open and the
-/// first handoff to the adapter, including a configured Session startup delay.
+/// Checks the frozen permission across Open, startup and every handoff.
+/// USB checks again before issuing its own compatibility queries.
 base class _WiredEvidenceTransport<T extends CompanionTransport>
-    implements CompanionTransport, EvidenceTransport {
+    implements LayeredCompanionTransport, EvidenceTransport {
   LinkEvidence? _evidence;
 
   @override
@@ -1506,20 +1579,53 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
     evidence.bind(_transport);
   }
 
-  _WiredEvidenceTransport(this._transport, this._clock, this._cutoff);
+  _WiredEvidenceTransport(
+    this._transport,
+    this._clock,
+    this._cutoff,
+    this._active,
+  );
 
   final T _transport;
   final CompanionDeadlineClock _clock;
-  final Duration _cutoff;
-  bool _sentFirstCommand = false;
+  final Duration? _cutoff;
+  final bool Function() _active;
 
   @override
-  Stream<Uint8List> get frames => _transport.frames;
+  late final List<CompanionAccessDeadline> innerAccessDeadlines =
+      ExpiringCompanionTransport.deadlinesOf(_transport)
+          .toList(growable: false);
+
+  @override
+  CompanionAccessDeadline? get accessDeadline {
+    final cutoff = _cutoff;
+    if (cutoff == null) return null;
+    return (
+      clock: _clock,
+      cutoff: cutoff,
+      error: const RuntimeFault(host: CoordinationFault.commandPathUnverified),
+    );
+  }
+
+  @override
+  Stream<Uint8List> get frames {
+    final frames = _transport.frames;
+    if (_cutoff == null && innerAccessDeadlines.isEmpty) return frames;
+    // The last reply can arrive after permission expires, with no later
+    // write to trigger another check. Fail before Session can associate it.
+    return frames.map((frame) {
+      _requireEvidence();
+      return frame;
+    });
+  }
 
   @override
   Future<void> open() => _open(_transport.open);
 
   Future<void> _open(Future<void> Function() open) async {
+    if (_transport case final GuardedCompanionTransport transport) {
+      transport.guardAccess(_requireEvidence);
+    }
     _requireEvidence();
     _evidence?.opens++;
     try {
@@ -1534,21 +1640,34 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
 
   @override
   Future<void> sendFrame(Uint8List content) {
-    _beforeSend();
-    return _transport.sendFrame(content);
+    final command = _beforeSend();
+    return _checkReceipt(command, _transport.sendFrame(content));
   }
 
-  void _beforeSend() {
-    if (!_sentFirstCommand) {
-      _requireEvidence();
-      _sentFirstCommand = true;
-    }
+  CommandEvidence? _beforeSend() {
+    _requireEvidence();
     final evidence = _evidence;
-    if (evidence != null && !evidence.usb) evidence.current?.dispatch();
+    // USB records its own writes, including separate compatibility queries.
+    if (evidence == null || evidence.usb) return null;
+    return evidence.current?..dispatch();
+  }
+
+  Future<void> _checkReceipt(
+    CommandEvidence? command,
+    Future<void> receipt,
+  ) async {
+    await receipt;
+    // Preserve the local write even if a cached reply can no longer settle it.
+    command?.written();
+    _requireEvidence();
   }
 
   void _requireEvidence({bool afterOpen = false}) {
-    final valid = _clock.now() < _cutoff;
+    final cutoff = _cutoff;
+    final valid =
+        _active() &&
+        (cutoff == null || _clock.now() < cutoff) &&
+        innerAccessDeadlines.every((limit) => limit.clock.now() < limit.cutoff);
     if (afterOpen) _evidence?.wiredEvidenceValidAfterOpen = valid;
     if (!valid) {
       throw const RuntimeFault(host: CoordinationFault.commandPathUnverified);
@@ -1562,7 +1681,12 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
 final class _WiredEvidenceDeadlineTransport
     extends _WiredEvidenceTransport<DeadlineCompanionTransport>
     implements DeadlineCompanionTransport {
-  _WiredEvidenceDeadlineTransport(super.transport, super.clock, super.cutoff);
+  _WiredEvidenceDeadlineTransport(
+    super.transport,
+    super.clock,
+    super.cutoff,
+    super.active,
+  );
 
   int? _dispatchedCommand;
 
@@ -1579,12 +1703,15 @@ final class _WiredEvidenceDeadlineTransport
     required CompanionDeadline deadline,
     required int commandId,
   }) {
-    _beforeSend();
+    final command = _beforeSend();
     _dispatchedCommand = commandId;
-    return _transport.sendFrameBefore(
-      content,
-      deadline: deadline,
-      commandId: commandId,
+    return _checkReceipt(
+      command,
+      _transport.sendFrameBefore(
+        content,
+        deadline: deadline,
+        commandId: commandId,
+      ),
     );
   }
 

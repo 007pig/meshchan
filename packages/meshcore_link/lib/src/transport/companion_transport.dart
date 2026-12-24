@@ -11,3 +11,11 @@ abstract interface class CompanionTransport {
   Future<void> sendFrame(Uint8List content);
   Future<void> close();
 }
+
+/// Install before opening. Recheck permission before acquiring a connection
+/// and before every write, including retries and compatibility queries.
+/// A thrown error stops access. Cleanup must remain unconditional.
+abstract interface class GuardedCompanionTransport
+    implements CompanionTransport {
+  void guardAccess(void Function() guard);
+}

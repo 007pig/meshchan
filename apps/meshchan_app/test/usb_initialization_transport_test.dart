@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +12,141 @@ import 'package:meshcore_link/meshcore_link.dart';
 import '../tool/device_fixture.dart';
 
 void main() {
+  test(
+    'sequential App USB handshakes require the scripted owner receipt',
+    () async {
+      final directory = Directory.systemTemp.createTempSync('usb-owner-');
+      final events = StreamController<WorkerEvent>.broadcast();
+      final port = ReceivePort();
+      final raw = <_Device>[];
+      final target = UsbSerialTarget(portPath: 'owned');
+      Duration? retired;
+      final worker = WorkerDispatcher(
+        WorkerBootstrap(7, directory.path, port.sendPort),
+        send: events.add,
+        finish: () {},
+        createCheckTransport: (_) {
+          final peer = _Device();
+          raw.add(peer);
+          return UsbInitializationTransport(peer);
+        },
+        wiredEvidence: (r) => retired == null
+            ? null
+            : WiredProof(
+                runtime: 7,
+                source: target,
+                target: target,
+                revision: r.revision,
+                observedAt: retired,
+                validUntil: retired + const Duration(minutes: 1),
+                isolated: false,
+              ),
+      );
+      final ready = events.stream.firstWhere(
+        (e) => e is SnapshotEvent && e.snapshot.phase == RuntimePhase.ready,
+      );
+      worker.start();
+      await ready;
+      addTearDown(() async {
+        final closed = events.stream.firstWhere((e) => e is ReleaseReport);
+        worker.receive(const RequestEnvelope(7, 4, ShutdownRuntime()));
+        expect((await closed as ReleaseReport).resourcesReleased, isTrue);
+        await events.close();
+        port.close();
+        directory.deleteSync(recursive: true);
+      });
+      for (final id in [1, 2, 3]) {
+        final result = events.stream.firstWhere(
+          (e) => id == 2
+              ? e is RequestReply && e.id == id
+              : e is SnapshotEvent &&
+                    e.snapshot.deviceCheck?.id == id &&
+                    e.snapshot.gate == DeviceGateState.free,
+        );
+        worker.receive(
+          RequestEnvelope(
+            7,
+            id,
+            StartDeviceCheck(id, target, const DeviceCheckOptions()),
+          ),
+        );
+        final event = await result;
+        if (id == 2) {
+          expect(
+            (event as RequestReply).error?.host,
+            CoordinationFault.commandPathUnverified,
+          );
+          expect(raw, hasLength(1));
+          expect(raw.single.closes, 1);
+          // All four synchronous handlers finished on the private stream.
+          retired = const ProcessCompanionDeadlineClock().now();
+        } else {
+          expect(worker.attempts.latest!.checkSucceeded, isTrue);
+          expect(raw.last.opcodes, [0x16, 0x16, 1, 0x16]);
+          expect(worker.attempts.latest!.link.unresolvedCount, 4);
+        }
+      }
+      expect(worker.attempts.children, 2);
+    },
+  );
+
+  for (final ready in [false, true]) {
+    test('USB revocation blocks primary dispatch ready=$ready', () async {
+      final raw = _Device();
+      final transport = UsbInitializationTransport(raw);
+      final evidence = LinkEvidence()..bind(transport);
+      var valid = true;
+      final revoked = StateError('Revoked');
+      transport.guardAccess(() {
+        if (!valid) throw revoked;
+      });
+      final subscription = transport.frames.listen((_) {});
+      addTearDown(subscription.cancel);
+      await transport.open();
+      final query = encodeDeviceQuery(
+        appTargetVersion: meshCoreSessionAppTargetVersion,
+      );
+      if (ready) {
+        await transport.sendFrame(query);
+        await transport.sendFrame(encodeAppStart());
+      }
+      final frame = ready ? Uint8List.fromList([0x0a]) : query;
+      final command = evidence.current = evidence.reserve(frame.first);
+      valid = false;
+      await expectLater(transport.sendFrame(frame), throwsA(same(revoked)));
+      expect(command.dispatched, isFalse);
+      expect(raw.sent, hasLength(ready ? 4 : 0));
+      await transport.close();
+    });
+  }
+
+  test(
+    'revocation during a USB write blocks its compatibility query',
+    () async {
+      final raw = _Device()..writeBarrier = Completer<void>();
+      final transport = UsbInitializationTransport(raw);
+      final evidence = LinkEvidence();
+      final session = _session(transport, evidence);
+      var valid = true;
+      transport.guardAccess(() {
+        if (!valid) throw StateError('Revoked');
+      });
+      final failed = expectLater(
+        session.connect(),
+        throwsA(isA<MeshCoreSessionFailure>()),
+      );
+      await raw.firstWrite.future;
+      valid = false;
+      raw.writeBarrier!.complete();
+      await failed;
+      await session.close();
+      expect(raw.opcodes, [0x16]);
+      expect(evidence.submissions, 1);
+      expect(evidence.unresolvedCount, 1);
+      expect(raw.closes, 1);
+    },
+  );
+
   test(
     'USB Checks preserve recent handshake identities and bound older history',
     () async {

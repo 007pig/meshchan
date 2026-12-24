@@ -13,9 +13,16 @@ import '../storage/preflight.dart';
 import '../values.dart';
 import 'validation.dart';
 
+/// Internal signal to distinguish a revoked permission from a failed save.
+final class RegistrationDenied implements Exception {
+  const RegistrationDenied();
+}
+
 Future<T> runWrite<T>(Future<T> Function() action) async {
   try {
     return await action();
+  } on RegistrationDenied {
+    rethrow;
   } catch (error) {
     if (error is TypeError || error is FormatException) {
       throw const CoreException(CoreErrorCode.databaseCorrupt);
@@ -55,6 +62,7 @@ final class RunStore {
   }
 
   Future<DiagnosticRun> register({
+    void Function()? beforeRegistration,
     required String appVersion,
     required DiagnosticConfiguration configuration,
     required LocalId? profileId,
@@ -79,6 +87,15 @@ final class RunStore {
           ),
         );
         validateRun(run);
+        // Entering the transaction and retrying an ID collision both yield.
+        try {
+          beforeRegistration?.call();
+        } catch (_) {
+          // A collision already attempted a write. Report that conflict
+          // when authority to try another ID is gone.
+          if (attempt != 0) throw const CoreException(CoreErrorCode.conflict);
+          throw const RegistrationDenied();
+        }
         final row = await db
             .into(db.storedRuns)
             .insertReturningOrNull(

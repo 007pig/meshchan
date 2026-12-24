@@ -67,12 +67,17 @@ final class TcpTransportFailure implements Exception {
 enum _State { unopened, opening, open, stopping, terminal }
 
 /// One explicit, single-use Companion byte pipe.
-final class TcpTransport implements CompanionTransport, EvidenceTransport {
+final class TcpTransport
+    implements GuardedCompanionTransport, EvidenceTransport {
   TcpTransport(this._target, {TcpConnector? connector, this._resolver})
     : _connector = connector ?? _startConnect {
     _frames.onPause = _ownerStop;
     _frames.onCancel = _ownerStop;
   }
+
+  void Function()? _guard;
+  @override
+  void guardAccess(void Function() guard) => _guard = guard;
 
   LinkEvidence? _evidence;
 
@@ -145,6 +150,8 @@ final class TcpTransport implements CompanionTransport, EvidenceTransport {
         }
         if (_state != _State.opening) return;
       }
+      // Explicit resolution may have outlived the original authorization.
+      _guard?.call();
       final task = _connectionTask = await _connector(host, _target.port);
       // Install the observer before cancel(), which can reject the socket
       // Future or race a successful socket transfer.
@@ -177,6 +184,8 @@ final class TcpTransport implements CompanionTransport, EvidenceTransport {
     _evidence?.resources[LinkResource.socket] = ReleaseState.acquired;
     _connectionTask = null;
     if (_state != _State.opening) return;
+    // Own the delivered socket for cleanup before checking permission to use it.
+    _guard?.call();
     socket.writeEventsEnabled = false;
     _reader = socket.events.listen(
       _onEvent,
@@ -217,7 +226,7 @@ final class TcpTransport implements CompanionTransport, EvidenceTransport {
     if (_state != _State.open || write == null) return;
     final socket = _socket!;
     try {
-      write.command?.writeCall();
+      beginGuardedWrite(write.command, _guard);
       final count = socket.write(write.bytes, write.offset);
       write.command?.progress(count);
       write.offset += count;

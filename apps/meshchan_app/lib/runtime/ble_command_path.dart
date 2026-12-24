@@ -148,22 +148,35 @@ final class BleCommandPathLedger {
     if (now < evidence.validUntil) _clearHolds(evidence._clearances, now);
   }
 
-  bool admitOther(ConnectionTarget target) =>
-      _admitOther(target, starting: false);
+  bool admitOther(ConnectionTarget target) => assessOther(target).allowed;
 
-  /// Revalidate and invalidate possibly shared BLE verification in the same
-  /// call before the wired factory runs.
-  bool otherStarting(ConnectionTarget target) =>
-      _admitOther(target, starting: true);
+  ({bool allowed, Duration? cutoff}) assessOther(ConnectionTarget target) {
+    final path = _admitOther(target, starting: false);
+    return (allowed: path != null, cutoff: path?.cutoff);
+  }
+
+  /// Complete the owner's remaining admission checks under the same gate.
+  /// If they throw, leave BLE usage and pending clearances untouched.
+  bool otherStarting(
+    ConnectionTarget target, {
+    void Function(bool allowed, Duration? cutoff)? requireAdmission,
+  }) {
+    final use = _admitOther(target, starting: true);
+    requireAdmission?.call(use != null, use?.cutoff);
+    if (use == null) return false;
+    _wiredUse = use;
+    _markWiredUse(clock.now(), use.isolatedUntil);
+    return true;
+  }
 
   /// Earliest required evidence cutoff for the current wired attempt, if any.
   Duration? get wiredEvidenceCutoff => _wiredUse?.cutoff;
 
-  bool _admitOther(ConnectionTarget target, {required bool starting}) {
+  _WiredUse? _admitOther(ConnectionTarget target, {required bool starting}) {
     if (target is BleTarget ||
         _pending != null ||
         (starting && _wiredUse != null)) {
-      return false;
+      return null;
     }
     Duration? cutoff;
     final isolatedUntil = <_PathHistory, Duration>{};
@@ -184,7 +197,7 @@ final class BleCommandPathLedger {
           heldAfter,
           canBeIndependent: true,
         );
-        if (hold == null) return false;
+        if (hold == null) return null;
         requireEvidence(hold);
         if (starting && hold is BlePathQuiescence) {
           clearances[history] = (heldAfter, hold.validUntil);
@@ -199,7 +212,7 @@ final class BleCommandPathLedger {
         after,
       );
       if (after != null) {
-        if (destination == null) return false;
+        if (destination == null) return null;
         requireEvidence(destination);
       }
       if (starting && destination is BleIsolatedEndpoint) {
@@ -207,12 +220,8 @@ final class BleCommandPathLedger {
       }
     }
     final now = clock.now();
-    if (cutoff case final deadline? when now >= deadline) return false;
-    if (starting) {
-      _wiredUse = _WiredUse(cutoff, isolatedUntil, clearances);
-      _markWiredUse(now, isolatedUntil);
-    }
-    return true;
+    if (cutoff case final deadline? when now >= deadline) return null;
+    return _WiredUse(cutoff, isolatedUntil, clearances);
   }
 
   /// Advances the evidence boundary before the worker releases its device gate.

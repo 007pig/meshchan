@@ -40,6 +40,36 @@ abstract interface class CompanionDeadlineClock {
   Timer schedule(Duration delay, void Function() callback);
 }
 
+/// Permission for an entire session, including idle inbox ownership.
+/// The clock may differ from the one used for individual request budgets.
+typedef CompanionAccessDeadline = ({
+  CompanionDeadlineClock clock,
+  Duration cutoff,
+  Object error,
+});
+
+abstract interface class ExpiringCompanionTransport
+    implements CompanionTransport {
+  CompanionAccessDeadline? get accessDeadline;
+
+  static Iterable<CompanionAccessDeadline> deadlinesOf(
+    CompanionTransport transport,
+  ) sync* {
+    if (transport case ExpiringCompanionTransport(:final accessDeadline?)) {
+      yield accessDeadline;
+    }
+    if (transport is LayeredCompanionTransport) {
+      yield* transport.innerAccessDeadlines;
+    }
+  }
+}
+
+/// Wrappers retain inner limits in their original clock domains.
+abstract interface class LayeredCompanionTransport
+    implements ExpiringCompanionTransport {
+  Iterable<CompanionAccessDeadline> get innerAccessDeadlines;
+}
+
 /// The Dart VM timeline clock has the same monotonic origin for isolates in
 /// one process. Its readings carry microseconds and are not wall time.
 final class ProcessCompanionDeadlineClock implements CompanionDeadlineClock {

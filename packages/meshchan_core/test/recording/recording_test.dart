@@ -12,6 +12,33 @@ import 'package:test/test.dart';
 import '../repositories/draft_repository_test.dart' show Control;
 import 'support.dart';
 
+final class _ExpiringPeer
+    implements ExpiringCompanionTransport, CompanionDeadlineClock {
+  final peer = FakeCompanionTransport();
+  Duration elapsed = Duration.zero;
+  late final Timer timer;
+
+  @override
+  CompanionAccessDeadline get accessDeadline => (
+    clock: this,
+    cutoff: const Duration(seconds: 1),
+    error: StateError('Expired'),
+  );
+  @override
+  Duration now() => elapsed;
+  @override
+  Timer schedule(Duration delay, void Function() callback) =>
+      timer = Timer(const Duration(minutes: 1), callback);
+  @override
+  Stream<Uint8List> get frames => peer.frames;
+  @override
+  Future<void> open() => peer.open();
+  @override
+  Future<void> sendFrame(Uint8List content) => peer.sendFrame(content);
+  @override
+  Future<void> close() => peer.close();
+}
+
 void main() {
   late Directory directory;
   final handles = <CoreStorage>[];
@@ -43,7 +70,7 @@ void main() {
   });
   RecordedOperation record(
     StorageHandle s,
-    FakeCompanionTransport t,
+    CompanionTransport t,
     DiagnosticOperation operation, {
     List<RecordingSubscription> subscriptions = const [],
     int entries = 8,
@@ -80,11 +107,74 @@ void main() {
     t.receive([0]);
   }
 
+  for (final operation in [
+    DiagnosticOperation.send,
+    DiagnosticOperation.listen,
+  ]) {
+    test('recorded ${operation.name} rechecks access before success', () async {
+      final s = await open();
+      final transport = _ExpiringPeer();
+      final op = record(s, transport, operation);
+      await ready(transport.peer);
+      final sending = operation == DiagnosticOperation.send;
+      // Settle OK or the empty read synchronously. Access expires before
+      // the Send continuation or Listen duration timer, without a timer wake.
+      transport.peer.receive([sending ? 0 : 0x0a]);
+      transport.elapsed = transport.accessDeadline.cutoff;
+      final result = await op.done;
+      final expected = sending
+          ? LogicalReason.sendFailed
+          : LogicalReason.receptionFailed;
+      expect(result.logical!.reason, expected);
+      if (sending) {
+        expect(
+          (result.logical as SendSummary).send!.deviceAcceptanceConfirmed,
+          isTrue,
+        );
+      }
+      final run = await stored(s, result.cleanupSave.snapshot!.runId);
+      expect(run.result!.reason, expected);
+      expect(transport.timer.isActive, isFalse);
+      expect(transport.peer.closeCount, 1);
+    });
+  }
+
   Future<void> pingSend(FakeCompanionTransport t) async {
     await ready(t);
     expect(t.sent[2], [0x0a]);
     t.receive([0x0a]);
     await until(() => t.sent.any((b) => b[0] == 0x3e));
+  }
+
+  for (final expired in [false, true]) {
+    test(
+      'recorded Ping checks access at PONG timeout expired=$expired',
+      () async {
+        final s = await open();
+        final transport = _ExpiringPeer();
+        final op = record(s, transport, DiagnosticOperation.ping);
+        await pingSend(transport.peer);
+        transport.peer.receive([0]);
+        // Let OK settle before advancing only the access clock. The response
+        // timer runs while the access timer is still pending.
+        await turns(1);
+        transport.elapsed = transport.accessDeadline.cutoff;
+        if (!expired) transport.elapsed -= const Duration(microseconds: 1);
+        final result = await op.done;
+        final expected = expired
+            ? LogicalReason.sessionFailed
+            : LogicalReason.responseTimeout;
+        expect(result.logical!.reason, expected);
+        final run = await stored(s, result.cleanupSave.snapshot!.runId);
+        final ping = run.result as PingSummary;
+        expect(ping.stage, DiagnosticStage.waiting);
+        expect(ping.reason, expected);
+        expect(ping.send!.deviceAcceptanceConfirmed, isTrue);
+        expect(ping.matchingPongObserved, isFalse);
+        expect(transport.timer.isActive, isFalse);
+        expect(transport.peer.closeCount, 1);
+      },
+    );
   }
 
   void pong(FakeCompanionTransport t) {
@@ -108,6 +198,41 @@ void main() {
       ),
     );
   }
+
+  test(
+    'revocation while waiting for the transaction prevents registration',
+    () async {
+      final s = await open();
+      final facts = RecordingEvidence();
+      var authorized = true;
+      var guards = 0, factories = 0;
+      final operation = s.record(
+        evidence: facts,
+        parameters: input(DiagnosticOperation.ping),
+        appVersion: 'test',
+        beforeRegistration: () {
+          guards++;
+          if (!authorized) throw StateError('Revoked');
+        },
+        createTransport: () {
+          factories++;
+          return FakeCompanionTransport();
+        },
+      );
+      active.add(operation);
+      authorized = false;
+      final result = await operation.done;
+      expect((guards, factories), (1, 0));
+      expect(result.registration.state, RecordingSaveState.notAttempted);
+      expect(result.saves, isEmpty);
+      expect(result.cleanup.core.state, CleanupState.notRequired);
+      expect(result.cleanup.hostSubscriptions.state, CleanupState.notRequired);
+      expect(facts.saves, isEmpty);
+      expect(facts.runId, isNull);
+      await s.close();
+      expect((await (await open()).history.query()).items, isEmpty);
+    },
+  );
 
   for (final heldRead in [false, true]) {
     test(

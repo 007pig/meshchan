@@ -211,6 +211,26 @@ void main() {
       );
       expect(tries, 2);
       expect(p.runId, fixtureId(2));
+
+      var guards = 0;
+      final revoked = RunStore(
+        db,
+        generateId: () => fixtureId(guards == 0 ? 1 : 3),
+      );
+      await expectLater(
+        revoked.register(
+          beforeRegistration: () {
+            if (++guards == 2) throw StateError('Revoked');
+          },
+          appVersion: 'v',
+          configuration: projectConfiguration(input(DiagnosticOperation.send)),
+          profileId: null,
+          hostRequired: false,
+        ),
+        throwsA(coreError(CoreErrorCode.conflict)),
+      );
+      expect(guards, 2);
+      expect(await db.select(db.storedRuns).get(), hasLength(2));
     });
   });
 

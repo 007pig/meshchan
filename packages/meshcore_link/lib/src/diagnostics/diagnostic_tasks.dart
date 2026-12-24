@@ -204,6 +204,10 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
 
   bool _check() {
     if (_terminal) return false;
+    // Recheck access before committing a timeout. Intermediate callbacks
+    // must not preempt a transport still recording its write receipt.
+    final expired = _expired(_now);
+    if (expired != null) session.checkAccessDeadline();
     final failure = session.lastFailure;
     if (failure != null) {
       _sessionFailure ??= failure;
@@ -216,7 +220,6 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
       );
       return false;
     }
-    final expired = _expired(_now);
     if (expired != null) {
       _finish(expired);
       return false;
@@ -225,6 +228,7 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
   }
 
   bool _readyToCommit() {
+    session.checkAccessDeadline();
     if (!_check()) return false;
     if (session.state != MeshCoreSessionState.ready) {
       _finish(

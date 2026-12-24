@@ -34,6 +34,7 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
   ) => inner.resolveParameters(request);
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -42,6 +43,7 @@ final class BarrierStorage implements CoreStorage, ConnectionRepository {
   }) {
     onRecord?.call();
     return inner.record(
+      beforeRegistration: beforeRegistration,
       evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,

@@ -273,8 +273,14 @@ void main() {
     () {
       fakeAsync((clock) {
         final tcp = ControlledTcp();
+        final checks = <int>[];
+        tcp.transport.guardAccess(
+          () => checks.add(tcp.socket.writeOffsets.length),
+        );
         _Capture(tcp.transport);
         _open(clock, tcp);
+        expect(checks, [0, 0]); // Before dialing and after socket transfer.
+        checks.clear();
         final socket = tcp.socket;
         final content = Uint8List.fromList(List.generate(176, (i) => i));
         final wire = encodeSerialFrame(content);
@@ -319,6 +325,7 @@ void main() {
         expect(full.error, isNull);
         expect(socket.accepted.skip(179), [0x3c, 1, 0, 0x83]);
         expect(socket.readiness, [false, true, true, true]);
+        expect(checks, [0, 1, 2, 3, 4]);
         _close(clock, tcp);
       });
     },

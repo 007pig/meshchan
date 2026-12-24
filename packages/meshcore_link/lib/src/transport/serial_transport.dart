@@ -8,6 +8,7 @@ import '../protocol/companion_messages.dart';
 import '../protocol/serial_framing.dart';
 import '../serial_ports.dart';
 import '../session/meshcore_session.dart' show meshCoreSessionAppTargetVersion;
+import 'companion_deadline.dart';
 import 'companion_transport.dart';
 import 'native_serial_connection.dart';
 
@@ -48,7 +49,8 @@ enum _State { created, opening, open, closing, closed }
 
 /// A single explicit-port connection attempt. Constructing or subscribing does
 /// not access hardware. Subscribe before open(); pausing ends the connection.
-final class SerialTransport implements CompanionTransport, EvidenceTransport {
+final class SerialTransport
+    implements GuardedCompanionTransport, EvidenceTransport {
   SerialTransport({
     required this.portPath,
     this.baudRate = 115200,
@@ -70,6 +72,10 @@ final class SerialTransport implements CompanionTransport, EvidenceTransport {
   }) {
     _initializeStream();
   }
+
+  void Function()? _guard;
+  @override
+  void guardAccess(void Function() guard) => _guard = guard;
 
   LinkEvidence? _evidence;
 
@@ -148,9 +154,11 @@ final class SerialTransport implements CompanionTransport, EvidenceTransport {
       kind = SerialTransportFailureKind.platform;
       nativeSerialOperation(() {}, operatingSystem: _operatingSystem);
       kind = SerialTransportFailureKind.io;
+      _guard?.call();
       final connection = _connection = _createConnection(portPath);
       _evidence?.resources[LinkResource.serialConnection] =
           ReleaseState.acquired;
+      _guard?.call();
       await connection.open();
       _checkOpening();
       kind = SerialTransportFailureKind.configuration;
@@ -202,6 +210,7 @@ final class SerialTransport implements CompanionTransport, EvidenceTransport {
 
   void _checkOpening() {
     if (_state != _State.opening) throw StateError('Opening was canceled.');
+    _guard?.call();
   }
 
   void _receive(Uint8List chunk) {
@@ -283,7 +292,7 @@ final class SerialTransport implements CompanionTransport, EvidenceTransport {
         _checkDeadline(clock);
         final int count;
         try {
-          command?.writeCall();
+          beginGuardedWrite(command, _guard);
           count = _connection!.write(Uint8List.sublistView(bytes, offset));
         } catch (error) {
           throw SerialTransportFailure(

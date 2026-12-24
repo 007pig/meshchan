@@ -453,10 +453,8 @@ final class BleGattTransport implements CompanionTransport {
     final reply = _GattReply(
       Future.sync(() {
         _requireCurrent(cutoff);
-        // The Ready message can precede evidence expiry while the first
-        // command waits through startup or in the worker-to-root queue.
-        final firstWrite = _lastWrite == 0;
-        if (firstWrite) _requireEvidence();
+        // Any command can wait in the worker-to-root queue past expiry.
+        _requireEvidence();
         // The broker maps a native operation only once dispatch is attempted.
         _lastWrite = write.operation;
         return _connection!.write(
@@ -464,7 +462,7 @@ final class BleGattTransport implements CompanionTransport {
           _rx!,
           bytes,
           writeCutoff: cutoff,
-          evidenceCutoff: firstWrite ? _evidenceCutoff : null,
+          evidenceCutoff: _evidenceCutoff,
         );
       }),
     );

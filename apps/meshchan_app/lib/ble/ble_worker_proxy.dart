@@ -224,7 +224,10 @@ final class _WorkerPreflight {
 
 /// A single-use Companion transport attached to one authorized worker lease.
 final class BleWorkerProxy
-    implements DeadlineCompanionTransport, EvidenceTransport {
+    implements
+        DeadlineCompanionTransport,
+        ExpiringCompanionTransport,
+        EvidenceTransport {
   LinkEvidence? _evidence;
 
   @override
@@ -292,6 +295,13 @@ final class BleWorkerProxy
 
   @override
   CompanionDeadlineClock get deadlineClock => _peer.clock;
+
+  @override
+  CompanionAccessDeadline get accessDeadline => (
+    clock: deadlineClock,
+    cutoff: _evidenceCutoff,
+    error: const BleBridgeTransportException(BleBridgeFailure.evidenceExpired),
+  );
 
   @override
   Stream<Uint8List> get frames => _frames.stream;
@@ -391,12 +401,17 @@ final class BleWorkerProxy
       close().ignore();
       return Future.error(CompanionDeadlineExpired(deadline.kind));
     }
-    if (_lastWrite == 0 && now >= _evidenceCutoff) {
+    if (now >= _evidenceCutoff) {
       close().ignore();
       return Future.error(_transportError(BleBridgeFailure.evidenceExpired));
     }
     _lastCommand = commandId;
-    final pending = _command = _ProxyWrite(deadline, commandId, ++_lastWrite);
+    final pending = _command = _ProxyWrite(
+      deadline,
+      commandId,
+      ++_lastWrite,
+      _evidence?.current,
+    );
     final message = BleBridgeWrite(
       runtime: _runtime,
       attempt: _attempt,
@@ -409,7 +424,7 @@ final class BleWorkerProxy
     );
     // The DeviceGate can only become available after this command has either
     // semantically settled or been reconciled with the actual Release.
-    _evidence?.current?.dispatch();
+    pending.fact?.dispatch();
     _onWriteDispatched(pending.write);
     _peer.endpoint.ordered.send(message);
     _scheduleExpiry(pending);
@@ -561,6 +576,11 @@ final class BleWorkerProxy
       _protocolFailure();
       return;
     }
+    // Check at delivery, after any delay in the root-to-worker queue.
+    if (deadlineClock.now() >= _evidenceCutoff) {
+      _fail(_transportError(BleBridgeFailure.evidenceExpired));
+      return;
+    }
     _lastFrame = message.frame;
     // A synchronous stream with an active subscriber delivers in this call.
     // If the subscriber pauses or cancels in its callback, Close fences all
@@ -595,13 +615,27 @@ final class BleWorkerProxy
       } else {
         _expire(pending);
       }
-    } else if (message.failure == BleBridgeFailure.expired) {
+      return;
+    }
+    if (message.failure == BleBridgeFailure.expired) {
       _protocolFailure();
-    } else if (deadlineClock.now() >= pending.deadline.cutoff) {
+      return;
+    }
+    // A successful local write remains a fact even when its receipt is too
+    // late to settle the command.
+    if (message.failure == null) pending.fact?.written();
+    final now = deadlineClock.now();
+    if (now >= pending.deadline.cutoff) {
       _expire(pending);
     } else if (message.failure case final failure?) {
       _fail(
         _transportError(failure, stage: message.stage),
+        notifySubscriber: false,
+      );
+    } else if (now >= _evidenceCutoff) {
+      // A cached reply can settle the command as soon as this receipt succeeds.
+      _fail(
+        _transportError(BleBridgeFailure.evidenceExpired),
         notifySubscriber: false,
       );
     } else {
@@ -767,8 +801,9 @@ final class _OpenWaiter extends _DeadlineWaiter {
 }
 
 final class _ProxyWrite extends _DeadlineWaiter {
-  _ProxyWrite(super.deadline, this.commandId, this.write);
+  _ProxyWrite(super.deadline, this.commandId, this.write, this.fact);
 
   final int commandId, write;
+  final CommandEvidence? fact;
   bool semanticResponse = false;
 }

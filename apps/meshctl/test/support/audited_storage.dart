@@ -55,6 +55,7 @@ final class AuditedStorage implements CoreStorage {
 
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -63,6 +64,7 @@ final class AuditedStorage implements CoreStorage {
   }) {
     events.add('record');
     final op = inner.record(
+      beforeRegistration: beforeRegistration,
       evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,

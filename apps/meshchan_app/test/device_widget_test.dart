@@ -576,9 +576,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('preparation timed out'), findsOneWidget);
     expect(find.textContaining('Request status observed:'), findsOneWidget);
+    expect(find.text('Previous Check'), findsOneWidget);
     expect(
       find.textContaining('Check 99 · TCP previous.example'),
-      findsNothing,
+      findsOneWidget,
     );
 
     runtime.ack = Completer<void>();
@@ -609,7 +610,272 @@ void main() {
     );
     expect(find.textContaining('Session cleanup: pending'), findsOneWidget);
     expect(find.text('Not connected'), findsNothing);
+    runtime.snapshot = RuntimeSnapshot(
+      generation: 1,
+      phase: RuntimePhase.fault,
+      workerExited: true,
+      deviceCheck: runtime.snapshot.deviceCheck,
+    );
+    runtime.states.add(runtime.snapshot);
+    await tester.pump();
+    expect(
+      find.text('The Check start acknowledgment is unknown.'),
+      findsOneWidget,
+    );
+    expect(find.text('Check result unknown.'), findsOneWidget);
   });
+  testWidgets(
+    'R02 rejects old actions after edits, cleanup and selection changes',
+    (tester) async {
+      model.selectMode(DeviceConnectionMode.tcp);
+      model.host.text = 'owned.invalid';
+      model.port.text = '434';
+      await model.check();
+      void observe({
+        required bool released,
+        Set<DeviceRestriction> holds = const {},
+      }) {
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          sequence: runtime.snapshot.sequence + 1,
+          phase: RuntimePhase.ready,
+          restrictions: holds,
+          deviceCheck: DeviceCheckSnapshot(
+            id: 1,
+            target: runtime.capturedTarget!,
+            options: runtime.capturedOptions!,
+            failure: const DeviceFailure(
+              'transport',
+              temporaryLookupFailure: true,
+            ),
+            resultObservedAt: DateTime.utc(2026),
+            submissions: 0,
+            sessionCleanup: DeviceCleanup.succeeded,
+            observerCleanup: released
+                ? DeviceCleanup.succeeded
+                : DeviceCleanup.pending,
+            settled: released,
+            gateReleased: released,
+          ),
+          gate: released ? DeviceGateState.free : DeviceGateState.occupied,
+        );
+        runtime.states.add(runtime.snapshot);
+      }
+
+      observe(released: false, holds: {DeviceRestriction.busy});
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: model)),
+        ),
+      );
+      expect(find.text('Check finished. Waiting for cleanup.'), findsOneWidget);
+      expect(model.canCheck, isFalse);
+      observe(released: true);
+      await tester.pump();
+      expect(
+        find.text('Host lookup failed. No command was sent.'),
+        findsOneWidget,
+      );
+      VoidCallback again() => tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, 'Check again'),
+          )
+          .onPressed!;
+      final beforeEdit = again();
+      model.request.text = '6';
+      model.request.text = '5';
+      beforeEdit();
+      await tester.pump();
+      final beforeHold = again();
+      observe(
+        released: true,
+        holds: {DeviceRestriction.ownership, DeviceRestriction.expired},
+      );
+      beforeHold();
+      await tester.pump();
+      expect(model.canCheck, isFalse);
+      observe(released: true);
+      beforeHold();
+      await tester.pump();
+      final beforeSwitch = again();
+      model.host.text = 'other.invalid';
+      model.host.text = 'owned.invalid';
+      beforeSwitch();
+      await tester.pump();
+      expect(find.text('Check again'), findsNothing);
+      expect(
+        find.text('The last Check used a previous selection.'),
+        findsOneWidget,
+      );
+      expect(model.canCheck, isTrue);
+      expect(runtime.starts, 1);
+    },
+  );
+
+  testWidgets(
+    'Worker exit after Check admission ends the wait for device status',
+    (tester) async {
+      model.selectMode(DeviceConnectionMode.tcp);
+      model.host.text = 'owned.invalid';
+      model.port.text = '434';
+      await model.check();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DeviceView(model: model)),
+        ),
+      );
+      expect(
+        find.text('Check accepted. Waiting for device status…'),
+        findsOneWidget,
+      );
+      runtime.snapshot = const RuntimeSnapshot(
+        generation: 1,
+        phase: RuntimePhase.fault,
+        workerExited: true,
+      );
+      runtime.states.add(runtime.snapshot);
+      await tester.pump();
+      expect(find.textContaining('Waiting for device status'), findsNothing);
+      expect(find.text('Check result unknown.'), findsOneWidget);
+    },
+  );
+
+  for (final target in [
+    UsbSerialTarget(portPath: 'owned'),
+    TcpTarget(host: 'owned.invalid', port: 434),
+  ]) {
+    for (final state in [
+      MeshCoreSessionState.opening,
+      MeshCoreSessionState.initializing,
+    ]) {
+      testWidgets(
+        'Worker exit during ${target.kind.name} Check ${state.name}',
+        (tester) async {
+          final check = DeviceCheckSnapshot(
+            id: 1,
+            target: target,
+            options: const DeviceCheckOptions(),
+            state: state,
+            sessionCleanup: DeviceCleanup.pending,
+          );
+          void publish(bool exited) {
+            runtime.snapshot = RuntimeSnapshot(
+              generation: 1,
+              sequence: exited ? 2 : 1,
+              phase: exited ? RuntimePhase.fault : RuntimePhase.ready,
+              gate: DeviceGateState.occupied,
+              workerExited: exited,
+              deviceCheck: check,
+            );
+            runtime.states.add(runtime.snapshot);
+          }
+
+          publish(false);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(body: DeviceView(model: model)),
+            ),
+          );
+          expect(find.text('Waiting for the Check result…'), findsOneWidget);
+          publish(true);
+          await tester.pump();
+          expect(find.text('Waiting for the Check result…'), findsNothing);
+          expect(find.text('Check result unknown.'), findsOneWidget);
+          expect(find.text('Local cleanup is unconfirmed.'), findsOneWidget);
+          expect(find.textContaining('Result observed:'), findsNothing);
+          expect(find.text('Check again'), findsNothing);
+        },
+      );
+    }
+  }
+
+  for (final (opcode, label, usb) in [
+    (0x16, 'device query', false),
+    (1, 'app start', false),
+    (0x16, 'device query', true),
+    (1, 'app start', true),
+  ]) {
+    testWidgets(
+      'R05a identifies the unresolved $label without offering another Check (USB=$usb)',
+      (tester) async {
+        if (usb) {
+          runtime.ports = const [SerialPortDescription(path: 'owned')];
+          await model.refresh();
+          model.select('owned');
+        } else {
+          model.selectMode(DeviceConnectionMode.tcp);
+          model.host.text = 'owned.invalid';
+          model.port.text = '434';
+        }
+        await model.check();
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          sequence: 1,
+          phase: RuntimePhase.ready,
+          restrictions: const {DeviceRestriction.ownership},
+          deviceCheck: DeviceCheckSnapshot(
+            id: 1,
+            target: runtime.capturedTarget!,
+            options: runtime.capturedOptions!,
+            failure: DeviceFailure(
+              'requestTimeout',
+              stage: 'initializing',
+              commandOpcode: opcode,
+            ),
+            resultObservedAt: DateTime.utc(2026),
+            submissions: (opcode == 1 ? 2 : 1) * (usb ? 2 : 1),
+            sessionCleanup: DeviceCleanup.succeeded,
+            observerCleanup: DeviceCleanup.succeeded,
+            settled: true,
+            gateReleased: true,
+          ),
+        );
+        runtime.states.add(runtime.snapshot);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: DeviceView(model: model)),
+          ),
+        );
+        expect(
+          find.textContaining(
+            'Initialization timed out during the $label step.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Result observed:'), findsOneWidget);
+        expect(find.text('Local cleanup finished.'), findsOneWidget);
+        expect(find.text('Check again'), findsNothing);
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Check device'),
+              )
+              .onPressed,
+          isNull,
+        );
+        await model.check();
+        expect(runtime.starts, 1);
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          sequence: 2,
+          phase: RuntimePhase.fault,
+          workerExited: true,
+          deviceCheck: runtime.snapshot.deviceCheck,
+        );
+        runtime.states.add(runtime.snapshot);
+        await tester.pump();
+        expect(
+          find.textContaining(
+            'Initialization timed out during the $label step.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Local cleanup finished.'), findsOneWidget);
+        expect(find.text('Check result unknown.'), findsNothing);
+      },
+    );
+  }
+
   testWidgets('Tab focus is exposed on enabled Device Check controls', (
     tester,
   ) async {
@@ -1085,6 +1351,18 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Not connected'), findsNothing);
+      runtime.snapshot = RuntimeSnapshot(
+        generation: 1,
+        phase: RuntimePhase.fault,
+        workerExited: true,
+        gate: DeviceGateState.quarantined,
+        deviceCheck: runtime.snapshot.deviceCheck,
+        lastDeviceInfo: info,
+      );
+      runtime.states.add(runtime.snapshot);
+      await tester.pump();
+      expect(find.text('Check succeeded.'), findsOneWidget);
+      expect(find.text('Local cleanup is unconfirmed.'), findsOneWidget);
     },
   );
   testWidgets(

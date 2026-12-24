@@ -830,6 +830,9 @@ void main() {
           expect((factories, subscriptions), (0, 0));
           resume.complete();
         }
+        final registration = await dispatcher.when(
+          (s) => s.operation?.registration != null || s.operation?.done == true,
+        );
         final settled = await dispatcher.when(
           (s) => s.operation!.done && s.gate == DeviceGateState.free,
         );
@@ -873,6 +876,14 @@ void main() {
         final attempts = dispatcher.worker.attempts;
         expect((attempts.requests, attempts.children), (1, 1));
         final child = attempts.retained.single;
+        if (mode == 'registration failure' ||
+            mode == 'cancel before record returns') {
+          final first = registration.operation!.observedAt;
+          expect(first?.isUtc, isTrue);
+          expect(operation.observedAt, first);
+          expect(child.observedAt, first);
+          expect(child.recording!.observedAt, isNull);
+        }
         expect(child.key.runtime, 1);
         expect(child.key.id, operation.attemptId);
         expect(child.lease, operation.generation);

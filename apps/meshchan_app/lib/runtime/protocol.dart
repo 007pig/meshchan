@@ -29,6 +29,8 @@ enum RuntimePhase {
 
 enum OwnerFact { none, held, released, unknown }
 
+enum DeviceRestriction { stopped, stale, busy, quarantined, ownership, expired }
+
 enum DeviceGateState { free, occupied, quarantined }
 
 enum CoordinationFault {
@@ -126,6 +128,7 @@ final class SaveSnapshot {
 final class OperationSnapshot {
   const OperationSnapshot({
     required this.generation,
+    this.observedAt,
     this.runId,
     this.attemptId,
     this.preparation = DiagnosticPreparation.recording,
@@ -155,6 +158,9 @@ final class OperationSnapshot {
     this.done = false,
   });
   final int generation;
+
+  /// UTC logical observation (or preparation failure), independent of saves.
+  final DateTime? observedAt;
   final int? attemptId;
   final DiagnosticPreparation preparation;
   final bool cancelRequested,
@@ -218,6 +224,11 @@ final class RuntimeSnapshot {
     this.storage,
     this.gate = DeviceGateState.free,
     this.scanQuarantined = false,
+    this.restrictions = const {},
+    this.reviewAvailable = false,
+    this.wiredDestinationHold = false,
+    this.checkCleanup,
+    this.diagnosticCleanup,
     this.stopReceived = false,
     this.stopApplied = false,
     this.admissionPaused = false,
@@ -234,6 +245,16 @@ final class RuntimeSnapshot {
   final OwnerFact owner;
   final StorageState? storage;
   final DeviceGateState gate;
+  // Conservative for all destinations. A qualified owner may refine only
+  // the ownership hold for a particular choice, never the local holds.
+  final Set<DeviceRestriction> restrictions;
+  final bool reviewAvailable, wiredDestinationHold;
+  Set<DeviceRestriction> restrictionsFor(ConnectionTarget target) =>
+      wiredDestinationHold && target is! BleTarget
+      ? {...restrictions, DeviceRestriction.ownership}
+      : restrictions;
+  final DeviceRestriction? checkCleanup, diagnosticCleanup;
+  int? get checkSubmissions => deviceCheck?.submissions;
   final bool scanQuarantined;
   final bool stopReceived, stopApplied, admissionPaused, workerExited;
   final RuntimeFault? error;
@@ -476,6 +497,34 @@ final class BleScanRelease {
 sealed class WorkerEvent {
   const WorkerEvent(this.generation);
   final int generation;
+}
+
+/// Independent of the request stream, just like a subscription update.
+/// No action ID, Prepare, admission, or dispatch is associated with this.
+final class ObserveRecovery {
+  const ObserveRecovery(
+    this.generation,
+    this.sequence,
+    this.id,
+    this.target,
+    this.source,
+  );
+  final int generation, sequence, id;
+  final ConnectionTarget target;
+  final SavedSource? source;
+}
+
+final class RecoveryObservation extends WorkerEvent {
+  const RecoveryObservation(
+    super.generation,
+    this.sequence,
+    this.id,
+    this.restrictions,
+    this.remaining,
+  );
+  final int sequence, id;
+  final Set<DeviceRestriction> restrictions;
+  final Duration? remaining;
 }
 
 final class WorkerHello extends WorkerEvent {

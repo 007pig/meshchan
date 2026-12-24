@@ -73,6 +73,9 @@ final class FiniteDeviceCheck {
     resultObservedAt: _resultObservedAt,
     bleRelease: _bleRelease,
     gateReleased: _gateReleased,
+    submissions: evidence?.observationIncomplete == false
+        ? evidence?.submissions
+        : null,
     settled: _settled,
   );
   void _emit() => publish(snapshot);
@@ -105,7 +108,9 @@ final class FiniteDeviceCheck {
   };
 
   void _observeFailure(Object error) {
-    _failure ??= _describe(error);
+    _failure ??= evidence?.temporaryLookupFailure == true
+        ? DeviceFailure.from(error, temporaryLookupFailure: true)
+        : _describe(error);
     _resultObservedAt ??= DateTime.now().toUtc();
   }
 

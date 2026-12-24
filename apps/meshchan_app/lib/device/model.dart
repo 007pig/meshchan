@@ -40,7 +40,13 @@ final class DeviceModel extends ChangeNotifier {
   late final connectionEditor = ConnectionEditor(runtime);
   bool _disposed = false;
   void _notify() {
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    _controller?.observeRecovery(
+      selectedTarget,
+      source: selectedSource,
+      selection: selectionIdentity,
+    );
+    notifyListeners();
   }
 
   final request = TextEditingController(text: '5');
@@ -111,6 +117,12 @@ final class DeviceModel extends ChangeNotifier {
 
   void _observeRuntimeState(RuntimeSnapshot state) {
     final attempt = state.deviceCheck;
+    if (attempt != null &&
+        handle?.key == (generation: state.generation, id: attempt.id)) {
+      _observed = handle!.key;
+      _attemptSelection = _requestedSelection;
+      _attemptBleLabel = _checkBleLabel;
+    }
     final info = attempt?.info;
     final label = _checkBleLabel;
     if (label != null &&
@@ -256,8 +268,90 @@ final class DeviceModel extends ChangeNotifier {
           connections?.currentScan == true);
 
   bool get canSelectBle => canScanBle && hasCurrentBleList;
+  int _choice = 0, _checkVersion = 0;
+  Record get selectionIdentity => (
+    snapshot.generation,
+    _choice,
+    mode,
+    selectedTarget,
+    selectedSource,
+    connections?.discoveryGeneration,
+    _currentRefresh,
+    bleChoiceVersion,
+  );
+
+  Record get checkIdentity =>
+      (selectionIdentity, snapshot.sequence, _checkVersion);
+
+  Set<DeviceRestriction> get restrictions {
+    final target = selectedTarget;
+    if (target == null) return snapshot.restrictions;
+    return _controller?.recoveryFor(
+          target,
+          source: selectedSource,
+          selection: selectionIdentity,
+        ) ??
+        snapshot.restrictionsFor(target);
+  }
+
+  String? get restrictionMessage {
+    final holds = restrictions;
+    if (holds.isEmpty) return null;
+    return [
+      if (holds.contains(DeviceRestriction.stopped))
+        'Device access is stopped.',
+      if (holds.contains(DeviceRestriction.stale))
+        'The selection or authorization is no longer current.',
+      if (holds.contains(DeviceRestriction.busy) && !snapshot.workerExited)
+        'Waiting for device resources to be released.',
+      if (holds.contains(DeviceRestriction.quarantined) ||
+          (snapshot.workerExited && holds.contains(DeviceRestriction.busy)))
+        'Local cleanup is unconfirmed. Device access is blocked.',
+      if (holds.contains(DeviceRestriction.expired))
+        'Command authorization expired.',
+      if (holds.contains(DeviceRestriction.ownership))
+        'A reply from a previous operation may still arrive. '
+            'Meshchan cannot verify exclusive reply ownership. '
+            'Related checks and diagnostics are blocked, even after a successful check.',
+    ].join(' ');
+  }
+
+  Record? _requestedSelection, _attemptSelection;
+  DeviceCheckKey? _observed;
+  String? _attemptBleLabel;
+  String? get attemptBleLabel =>
+      _observed == _displayKey ? _attemptBleLabel : null;
+  DeviceCheckKey? get _displayKey => snapshot.deviceCheck == null
+      ? null
+      : (generation: snapshot.generation, id: snapshot.deviceCheck!.id);
+
+  bool get selectionChanged =>
+      _observed != null &&
+      _observed == _displayKey &&
+      _attemptSelection != selectionIdentity;
+
+  bool get canCheckAgain {
+    final attempt = checkAttempt;
+    return attempt != null &&
+        attempt.failure != null &&
+        attempt.target is! BleTarget &&
+        !attempt.cancelApplied &&
+        attempt.resultObservedAt != null &&
+        attempt.released &&
+        attempt.gateReleased &&
+        snapshot.checkCleanup == null &&
+        snapshot.checkSubmissions == 0 &&
+        _observed == _displayKey &&
+        _attemptSelection == selectionIdentity &&
+        canCheck;
+  }
+
   bool get canCheck =>
-      canAccess && allowAction() && selectedTarget != null && options != null;
+      canAccess &&
+      allowAction() &&
+      selectedTarget != null &&
+      options != null &&
+      restrictions.isEmpty;
 
   int? get _cancelableCheck {
     final attempt = checkAttempt;
@@ -300,10 +394,12 @@ final class DeviceModel extends ChangeNotifier {
   // Only a committed endpoint edit can reactivate the manual form.
   var _lastEndpoint = ('', '');
   void _changed() {
+    ++_checkVersion;
     if (!composing) {
       final endpoint = (host.text, port.text);
       if (endpoint != _lastEndpoint) {
         _lastEndpoint = endpoint;
+        ++_choice;
         if (_canResumeManualTcp) connections?.useManual()?.ignore();
       }
     }
@@ -334,6 +430,7 @@ final class DeviceModel extends ChangeNotifier {
     connections?.useManual()?.ignore();
     selected = null;
     actionFailure = null;
+    ++_choice;
     _mode = value;
     if (port != null) {
       // Only the clicked row survives the switch to manual discovery.
@@ -432,6 +529,7 @@ final class DeviceModel extends ChangeNotifier {
       return;
     }
     _mode = DeviceConnectionMode.usb;
+    ++_choice;
     selected = path;
     _notify();
   }
@@ -537,8 +635,14 @@ final class DeviceModel extends ChangeNotifier {
     }
   }
 
-  Future<void> check() async {
-    if (!canAccess || !allowAction()) return;
+  Future<void> check({Record? expected}) async {
+    if (_disposed ||
+        expected != null && expected != checkIdentity ||
+        !canAccess ||
+        !allowAction() ||
+        restrictions.isNotEmpty) {
+      return;
+    }
     final checkOptions = options;
     if (checkOptions == null) return;
     final target = selectedTarget;
@@ -552,6 +656,8 @@ final class DeviceModel extends ChangeNotifier {
       }
       return;
     }
+    ++_checkVersion;
+    _requestedSelection = selectionIdentity;
     starting = true;
     actionFailure = null;
     checkRequestFailure = null;

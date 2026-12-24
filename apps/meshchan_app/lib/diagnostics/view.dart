@@ -4,7 +4,7 @@ import '../widgets/selectable_label.dart';
 
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show BleTarget, TcpTarget, UsbSerialTarget;
+    show BleTarget, CompanionTransportKind, TcpTarget, UsbSerialTarget;
 
 import '../ble/ble_discovery.dart';
 import '../device/model.dart';
@@ -49,6 +49,8 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
     builder: (context, _) {
       final m = widget.model;
       final a = m.attempt;
+      final workerExited = m.runtime.snapshot.workerExited;
+      final identity = m.startIdentity;
       final current = m.matchingAttempt;
       final session = m.device.connections;
       final target = m.device.selectedTarget;
@@ -112,7 +114,8 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                     ? 'Manual input'
                     : 'Saved connection · Selected for this session',
               ),
-            if (m.runtime.snapshot.gate == DeviceGateState.occupied)
+            if (!workerExited &&
+                m.runtime.snapshot.gate == DeviceGateState.occupied)
               const Text(
                 'Device busy. Wait for release before starting another operation.',
               )
@@ -130,11 +133,21 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
               },
               child: const Text('Choose or refresh on Device'),
             ),
+            Text(_parameters(m)),
+            if (m.device.restrictionMessage case final reason?) Text(reason),
             Wrap(
               spacing: 12,
               children: [
                 FilledButton(
-                  onPressed: m.canStart ? m.startDiagnostic : null,
+                  onPressed: m.canStart
+                      ? () {
+                          if (mounted &&
+                              identical(widget.model, m) &&
+                              identity == m.startIdentity) {
+                            m.startDiagnostic();
+                          }
+                        }
+                      : null,
                   child: const Text('Start and record'),
                 ),
                 TextButton(
@@ -147,37 +160,70 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 ),
               ],
             ),
-            if (m.starting && current == null)
+            if (!workerExited && m.starting && current == null)
               const Text('Start request submitted. Waiting for admission.')
             else if (m.actionFailure case final failure?)
               Text(_startFailure(failure, ble: m.frozenTarget is BleTarget))
-            else if (m.handle != null && current == null)
+            else if (!workerExited && m.handle != null && current == null)
               const Text('Start acknowledged. Waiting for its operation.'),
+            if (m.failedRequest case final failure?)
+              Text(
+                'Latest Start request · ${_operationName(failure.operation)} · ${_connectionName(failure.transport)} · ${failure.at.toIso8601String()}',
+              ),
             if (m.cancelFailure case final failure?)
               Text('Cancel acknowledgment failed (${failure.code}).')
             else if (m.cancelRequested != null ||
                 current?.cancelRequested == true)
               Text(
-                current?.done == false || m.starting
+                !workerExited && (current?.done == false || m.starting)
                     ? 'Cancel requested. Waiting for task, cleanup, and save settlement.'
                     : 'Cancel was requested.',
               ),
             if (a != null && current == null && m.handle != null)
               Text('Showing previous attempt ${a.attemptId}.'),
-            if (a != null)
+            if (a != null && !a.done && workerExited)
+              const Text('Worker exited before settlement.')
+            else if (a != null && !a.done && a.summary == null)
               Text(
-                a.done
-                    ? 'Observation ended; review independent outcomes.'
-                    : a.preparation == DiagnosticPreparation.resolving
+                a.preparation == DiagnosticPreparation.resolving
                     ? 'Resolving captured parameters.'
                     : a.registration?.state == RecordingSaveState.committed
-                    ? 'Record created; finite task or settlement in progress.'
+                    ? 'Record created. The task is in progress.'
                     : 'Creating record.',
               ),
-            if (a?.summary != null && a?.done == false)
-              const Text(
-                'Logical result available; cleanup and saves settle independently.',
+            if (a != null && (a.done || a.summary != null || workerExited)) ...[
+              Text(
+                [
+                  _operationName(
+                    a.summary?.operation ??
+                        a.registration?.snapshot?.operation ??
+                        (current == null ? null : m.frozenRequest?.operation),
+                  ),
+                  _connectionName(m.attemptTarget?.kind),
+                  if (m.selectionChanged) 'Previous selection',
+                  a.observedAt?.toIso8601String() ?? 'Observation time unknown',
+                ].join(' · '),
               ),
+              if (a.summary case final summary?)
+                Text(diagnosticResult(summary))
+              else if (a.error case final failure?)
+                Text('Preparation failed (${failure.code}).')
+              else if (a.cancelRequested)
+                const Text(
+                  'Cancellation requested. No logical result observed.',
+                ),
+              Text(
+                diagnosticSettlement(
+                  a,
+                  m.runtime.snapshot.diagnosticCleanup,
+                  workerExited: workerExited,
+                ),
+              ),
+              if (m.previousRun?.summary case final previous?)
+                Text(
+                  'Previous run · ${m.previousRun!.observedAt?.toIso8601String() ?? "Observation time unknown"} · ${diagnosticResult(previous)}',
+                ),
+            ],
             if (m.notice != null) Text(m.notice!),
             GuardedChoice<DiagnosticOperation>(
               key: const ValueKey('diagnostic-operation'),
@@ -318,7 +364,10 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 ),
                 _ => const Text('Captured connection: Unavailable'),
               },
-              DiagnosticOutcomes(value: a),
+              DiagnosticOutcomes(
+                value: a,
+                cleanupHold: m.runtime.snapshot.diagnosticCleanup,
+              ),
             ],
             if (m.runtime.snapshot.maintenance case final h?)
               SelectableLabel(
@@ -331,25 +380,67 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
   );
 }
 
-String _startFailure(RuntimeFault failure, {required bool ble}) =>
-    switch (failure.host) {
-      CoordinationFault.commandPathUnverified => 'Diagnostic could not start because Meshchan could not verify the Companion command path (commandPathUnverified).',
-      CoordinationFault.bleSelectionUnavailable =>
-        'The BLE selection expired. Select a Companion again on Device.',
-      CoordinationFault.bleAdmissionTimeout =>
-        'BLE Start timed out before the diagnostic was admitted.',
-      CoordinationFault.bleAdmissionInterrupted =>
-        'BLE Start preparation was interrupted before Commit.',
-      CoordinationFault.startCanceled =>
-        'The Start request was canceled before it started.',
-      CoordinationFault.requestUnknown when ble =>
-        'The BLE Commit was sent. Its acknowledgment is unknown.',
-      CoordinationFault.requestUnknown =>
-        'The Start acknowledgment is unknown.',
-      _ when failure.core == CoreErrorCode.invalidInput =>
-        'Check the syntax of the diagnostic inputs (invalid_input).',
-      _ => 'Start request failed (${failure.code}).',
-    };
+String _operationName(DiagnosticOperation? operation) => switch (operation) {
+  DiagnosticOperation.ping => 'PING',
+  DiagnosticOperation.respond => 'Responder',
+  _ => 'Diagnostic',
+};
+
+String _connectionName(CompanionTransportKind? kind) => switch (kind) {
+  CompanionTransportKind.tcp => 'TCP',
+  CompanionTransportKind.ble => 'BLE',
+  CompanionTransportKind.usbSerial => 'USB',
+  null => 'Unknown connection',
+};
+
+String _parameters(DiagnosticsModel model) {
+  final preview = model.result?.parameters;
+  final values = preview == null ? null : model.form.values(preview);
+  String field(ParameterField key, [String unit = '']) {
+    try {
+      final number = values?[key] ?? model.form.number(key)?.toString();
+      return number == null ? 'inherited' : '$number$unit';
+    } on FormatException {
+      return 'invalid';
+    }
+  }
+
+  return [
+    if (model.form.operation == DiagnosticOperation.ping)
+      'PING · Reply timeout: ${field(ParameterField.responseTimeoutSeconds, ' s')}'
+    else ...[
+      'Responder · Listen: ${field(ParameterField.listenDurationSeconds, ' s')}',
+      'Response limit: ${field(ParameterField.maxResponses)}',
+    ],
+    'Task timeout: ${field(ParameterField.taskTimeoutSeconds, ' s')}',
+    if (preview != null) 'Preview',
+  ].join(' · ');
+}
+
+String _startFailure(
+  RuntimeFault failure, {
+  required bool ble,
+}) => switch (failure.host) {
+  CoordinationFault.commandPathUnverified => 'Diagnostic could not start because Meshchan could not verify the Companion command path (commandPathUnverified).',
+  CoordinationFault.bleSelectionUnavailable =>
+    'The BLE selection expired. Select a Companion again on Device.',
+  CoordinationFault.bleAdmissionTimeout =>
+    'BLE Start timed out before the diagnostic was admitted.',
+  CoordinationFault.bleAdmissionInterrupted =>
+    'BLE Start preparation was interrupted before Commit.',
+  CoordinationFault.startCanceled =>
+    'The Start request was canceled before it started.',
+  CoordinationFault.requestUnknown when ble =>
+    'The BLE Commit was sent. Its acknowledgment is unknown.',
+  CoordinationFault.requestUnknown => 'The Start acknowledgment is unknown.',
+  CoordinationFault.deviceBusy ||
+  CoordinationFault.staleRequest ||
+  CoordinationFault.stopped =>
+    'The request did not start (${failure.code}). Review the current selection and availability.',
+  _ when failure.core == CoreErrorCode.invalidInput =>
+    'Check the syntax of the diagnostic inputs (invalid_input).',
+  _ => 'Start request failed (${failure.code}).',
+};
 
 /// The header and accessibility actions reach this public controller before
 /// expansion changes. Read live composition here, before any editor is removed.

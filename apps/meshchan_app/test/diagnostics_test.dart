@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/diagnostics/model.dart';
@@ -276,6 +277,270 @@ void main() {
   final usb = UsbSerialTarget(portPath: ' exact ');
   final tcpA = TcpTarget(host: 'A.EXAMPLE.', port: 8001);
   final tcpB = TcpTarget(host: 'B.EXAMPLE.', port: 8002);
+  testWidgets('Worker exit ends waiting without losing the PING result', (
+    tester,
+  ) async {
+    final profiles = ProfilesEditor(r, invalidatePreview: m.storageChanged);
+    addTearDown(profiles.dispose);
+    const operation = OperationSnapshot(
+      generation: 1,
+      attemptId: 1,
+      registration: SaveSnapshot(RecordingSaveState.committed, false, null),
+      summary: PingSummary(
+        reason: LogicalReason.responseTimeout,
+        send: SendFacts(
+          attempted: true,
+          pendingAtTermination: false,
+          deviceAcceptanceConfirmed: true,
+        ),
+        matchingPongObserved: false,
+      ),
+    );
+    void observe(bool exited) => r.observe(
+      RuntimeSnapshot(
+        generation: 1,
+        sequence: exited ? 2 : 1,
+        phase: exited ? RuntimePhase.fault : RuntimePhase.ready,
+        workerExited: exited,
+        operation: operation,
+        diagnosticCleanup: DeviceRestriction.busy,
+        restrictions: const {DeviceRestriction.busy},
+        gate: DeviceGateState.occupied,
+      ),
+    );
+    observe(false);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DiagnosticsView(
+            model: m,
+            profiles: profiles,
+            chooseDevice: () {},
+          ),
+        ),
+      ),
+    );
+    expect(
+      find.textContaining('Result: pending · Cleanup: pending'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Waiting for local cleanup.'), findsOneWidget);
+    observe(true);
+    await tester.pump();
+    expect(
+      find.textContaining('No matching PONG was observed.'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining(
+        'Registration: saved · Result: unknown · Cleanup: unknown',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Local release unconfirmed.'), findsOneWidget);
+    expect(find.textContaining('Waiting for local cleanup.'), findsNothing);
+    expect(find.textContaining('Device busy. Wait for release'), findsNothing);
+    expect(find.textContaining('Waiting for device resources'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets(
+    'R07 keyboard and mouse submit one Start and keep the original run after a skipped insert',
+    (tester) async {
+      selectTarget(tcpA);
+      final profiles = ProfilesEditor(r, invalidatePreview: m.storageChanged);
+      addTearDown(profiles.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiagnosticsView(
+              model: m,
+              profiles: profiles,
+              chooseDevice: () {},
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 2; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      final start = find.text('Start and record');
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('Start and record')),
+        isSemantics(
+          label: 'Start and record',
+          isButton: true,
+          isFocusable: true,
+          isFocused: true,
+          hasEnabledState: true,
+          isEnabled: true,
+          hasFocusAction: true,
+          hasTapAction: true,
+        ),
+      );
+      r.accepted = Completer<void>();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.tap(start, kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(r.diagnosticStarts, 1);
+      final time = DateTime.utc(2026, 12, 24);
+      final a = OperationSnapshot(
+        generation: 1,
+        attemptId: 1,
+        done: true,
+        runId: 'original',
+        coreCleanup: CleanupState.succeeded,
+        hostCleanup: CleanupState.succeeded,
+        aggregate: CleanupState.succeeded,
+        coreDoneObserved: true,
+        observerCleanupComplete: true,
+        observedAt: time,
+        summary: const PingSummary(
+          reason: LogicalReason.responseTimeout,
+          send: SendFacts(
+            attempted: true,
+            pendingAtTermination: false,
+            deviceAcceptanceConfirmed: true,
+          ),
+          matchingPongObserved: false,
+        ),
+      );
+      r.observe(
+        RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.ready,
+          operation: a,
+          diagnosticCleanup: DeviceRestriction.quarantined,
+          restrictions: const {
+            DeviceRestriction.quarantined,
+            DeviceRestriction.ownership,
+          },
+        ),
+      );
+      r.accepted.complete();
+      await tester.pump();
+      expect(
+        find.textContaining('No matching PONG was observed.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Local release unconfirmed.'), findsOneWidget);
+      expect(
+        find.textContaining('Resources confirmed released: true'),
+        findsNothing,
+      );
+      expect(m.canStart, isFalse);
+      r.observe(
+        RuntimeSnapshot(
+          generation: 1,
+          sequence: 2,
+          phase: RuntimePhase.ready,
+          operation: a,
+          restrictions: const {DeviceRestriction.ownership},
+        ),
+      );
+      await tester.pump();
+      expect(m.canStart, isFalse);
+      expect(find.textContaining('Local cleanup finished.'), findsOneWidget);
+      expect(
+        find.textContaining('Resources confirmed released: true'),
+        findsOneWidget,
+      );
+      r.observe(
+        RuntimeSnapshot(
+          generation: 1,
+          sequence: 3,
+          phase: RuntimePhase.ready,
+          operation: a,
+        ),
+      );
+      await tester.pump();
+      expect(m.canStart, isTrue);
+      expect(r.diagnosticStarts, 1);
+      r.accepted = Completer<void>();
+      await tester.tap(start);
+      r.observe(
+        const RuntimeSnapshot(
+          generation: 1,
+          sequence: 4,
+          phase: RuntimePhase.ready,
+          operation: OperationSnapshot(
+            generation: 2,
+            attemptId: 2,
+            done: true,
+            registration: SaveSnapshot(
+              RecordingSaveState.notAttempted,
+              false,
+              null,
+            ),
+            logicalSave: SaveSnapshot(
+              RecordingSaveState.notAttempted,
+              false,
+              null,
+            ),
+            cleanupSave: SaveSnapshot(
+              RecordingSaveState.notAttempted,
+              false,
+              null,
+            ),
+          ),
+        ),
+      );
+      r.accepted.complete();
+      await tester.pump();
+      expect(m.previousRun?.runId, 'original');
+      expect(
+        find.textContaining('Previous run · ${time.toIso8601String()}'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Cleanup: not attempted ·'), findsOneWidget);
+      expect(
+        find.textContaining('Registration: not attempted'),
+        findsOneWidget,
+      );
+      expect(r.diagnosticStarts, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  testWidgets(
+    'R07 old Start callbacks expire on selection, edits and navigation',
+    (tester) async {
+      selectTarget(tcpA);
+      m.mode = ContentMode.text;
+      m.content.text = '中文';
+      final profiles = ProfilesEditor(r, invalidatePreview: m.storageChanged);
+      addTearDown(profiles.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DiagnosticsView(
+              model: m,
+              profiles: profiles,
+              chooseDevice: () {},
+            ),
+          ),
+        ),
+      );
+      final start = find.widgetWithText(FilledButton, 'Start and record');
+      VoidCallback capture() => tester.widget<FilledButton>(start).onPressed!;
+      final selected = capture();
+      selectTarget(tcpB);
+      selectTarget(tcpA);
+      selected();
+      expect(r.diagnosticStarts, 0);
+      await tester.pump();
+      final edited = capture();
+      m.content.text = '中文🙂';
+      m.content.text = '中文';
+      edited();
+      expect(r.diagnosticStarts, 0);
+      await tester.pump();
+      final left = capture();
+      await tester.pumpWidget(const SizedBox.shrink());
+      left();
+      expect(r.diagnosticStarts, 0);
+      expect(m.content.text, '中文');
+    },
+  );
   for (final (firstTarget, nextTarget) in [
     (usb, tcpA),
     (tcpA, usb),
@@ -495,6 +760,10 @@ void main() {
       expect(find.textContaining('Round trip succeeded: true'), findsOneWidget);
       expect(find.textContaining('Cleanup save: committed'), findsOneWidget);
       expect(
+        find.textContaining('Cleanup: saved (intermediate)'),
+        findsOneWidget,
+      );
+      expect(
         find.textContaining('Cleanup final cleanup: false'),
         findsOneWidget,
       );
@@ -511,6 +780,7 @@ void main() {
       await tester.pump();
       expect(find.text('Device gate: free'), findsOneWidget);
       expect(find.textContaining('Cleanup save: failed'), findsOneWidget);
+      expect(find.textContaining('Cleanup: save failed ·'), findsOneWidget);
       expect(
         find.textContaining('Resources confirmed released: true'),
         findsOneWidget,
@@ -773,6 +1043,79 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.macOS),
     );
   }
+  for (final (kind, written) in [
+    (FailureKind.requestTimeout, false),
+    (FailureKind.requestTimeout, true),
+    (FailureKind.transport, false),
+    (FailureKind.deviceRejected, false),
+  ]) {
+    test(
+      'PING preserves an early OK without confirming acceptance on ${kind.name} (written=$written)',
+      () {
+        final ping = PingSummary(
+          reason: LogicalReason.sendFailed,
+          stage: DiagnosticStage.sending,
+          send: SendFacts(
+            attempted: true,
+            pendingAtTermination: false,
+            dispatched: true,
+            localWriteCompleted: written,
+            localOkObserved: true,
+            deviceAcceptanceConfirmed: false,
+            commandFailure: CommandFailureFacts(
+              commandOpcode: 0x3e,
+              dispatched: true,
+              localWriteCompleted: written,
+              matchingResponseObserved: true,
+              sessionFailure: SessionFailureSummary(
+                kind: kind,
+                stage: SessionStage.ready,
+                commandOpcode: 0x3e,
+              ),
+            ),
+          ),
+        );
+        final result = diagnosticResult(ping);
+        expect(result, contains('A matching OK was observed.'));
+        expect(result.contains('ERR'), kind == FailureKind.deviceRejected);
+        expect(result.contains('The local write completed.'), written);
+        expect(
+          result.contains('Local write completion is unconfirmed.'),
+          !written,
+        );
+        expect(result, contains('Device acceptance is unknown.'));
+        expect(result, contains('Review the original run in History.'));
+      },
+    );
+  }
+
+  test('a queue read ERR cannot be attributed to a pending send', () {
+    const ping = PingSummary(
+      send: SendFacts(
+        attempted: true,
+        dispatched: true,
+        pendingAtTermination: false,
+        deviceAcceptanceConfirmed: false,
+        localOkObserved: false,
+        commandFailure: CommandFailureFacts(
+          commandOpcode: 0x3e,
+          dispatched: true,
+          localWriteCompleted: true,
+          matchingResponseObserved: false,
+          sessionFailure: SessionFailureSummary(
+            kind: FailureKind.deviceRejected,
+            stage: SessionStage.ready,
+            commandOpcode: 0x0a,
+          ),
+        ),
+      ),
+    );
+    expect(
+      diagnosticResult(ping),
+      'The send was dispatched. Device acceptance is unknown.',
+    );
+  });
+
   testWidgets(
     'nullable PING and zero responder render distinct facts without invented RTT',
     (tester) async {

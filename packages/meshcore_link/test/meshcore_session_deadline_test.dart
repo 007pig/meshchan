@@ -808,6 +808,33 @@ void main() {
     },
   );
 
+  test(
+    'early OK and a write at the cutoff preserve both facts without success',
+    () {
+      fakeAsync((microtasks) {
+        final h = _Harness(microtasks)..ready();
+        final result = Outcome(sendData(h.session));
+        microtasks.flushMicrotasks();
+        final send = h.transport.writes.last;
+        h.clock.nowAt = send.deadline.cutoff - const Duration(microseconds: 1);
+        h.transport.input.add(Uint8List.fromList([0x00]));
+        microtasks.flushMicrotasks();
+        expect(result.done, isFalse);
+        h.clock.nowAt = send.deadline.cutoff;
+        h.completeWrite();
+        final failure = result.error! as MeshCoreSessionCommandFailure;
+        expect(failure.matchingResponseObserved, isTrue);
+        expect(failure.localWriteCompleted, isTrue);
+        expect(
+          failure.sessionFailure.kind,
+          MeshCoreSessionFailureKind.requestTimeout,
+        );
+        expect(h.transport.dispositions.last, (send.id, _unresolved));
+        h.release();
+      });
+    },
+  );
+
   test('late ready-state OK leaves the dispatched command unresolved', () {
     fakeAsync((microtasks) {
       final h = _Harness(microtasks)..ready();

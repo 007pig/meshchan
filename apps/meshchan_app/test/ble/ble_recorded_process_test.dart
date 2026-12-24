@@ -768,6 +768,14 @@ final class _Fixture {
 
   Future<int> start(DiagnosticOperation operation) async {
     await configure(operation);
+    if (runtime.snapshot.reviewAvailable &&
+        device.restrictions.contains(DeviceRestriction.ownership)) {
+      // A retained write needs an independent observation from the fixture.
+      // Its arrival can unlock the control, but must never trigger a Start.
+      final before = runtime.deviceIntentCount;
+      await state((_) => device.restrictions.isEmpty);
+      expect(runtime.deviceIntentCount, before);
+    }
     expect(diagnostics.canStart, isTrue);
     await diagnostics.startDiagnostic();
     expect(diagnostics.actionFailure, isNull);

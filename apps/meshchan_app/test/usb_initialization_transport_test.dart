@@ -342,7 +342,8 @@ void main() {
           ..releaseHeld = mode != 'no release'
           ..selfReply = mode != 'no self'
           ..lastQueryReply = mode != 'incomplete extra reply';
-        final session = _session(UsbInitializationTransport(raw));
+        final evidence = LinkEvidence();
+        final session = _session(UsbInitializationTransport(raw), evidence);
         MeshCoreSessionFailure? failure;
         var ready = false;
         session.connect().then<void>(
@@ -359,6 +360,12 @@ void main() {
         expect(session.info, isNull);
         expect(failure!.kind, MeshCoreSessionFailureKind.requestTimeout);
         expect(failure!.commandOpcode, mode == 'no release' ? 22 : 1);
+        if (mode != 'no release') {
+          // Both missing SELF_INFO and a missing completion reply time out
+          // under APP_START, even though different responses arrived.
+          expect(evidence.commands[2].responseObserved, mode != 'no self');
+          expect(evidence.commands[3].responseObserved, mode == 'no self');
+        }
         expect(raw.opcodes, mode == 'no release' ? [22, 22] : [22, 22, 1, 22]);
         expect(raw.closes, 1);
       },

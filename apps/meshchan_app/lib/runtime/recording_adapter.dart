@@ -14,6 +14,7 @@ final class RecordingAdapter {
     this.changed, {
     this.attemptId,
     this.evidence,
+    this.recordingEvidence,
     this.isCancelRequested,
     this.registrationError,
   }) {
@@ -39,7 +40,7 @@ final class RecordingAdapter {
     }
     _observe(operation.prepared, (v) {
       _preparedObserved = true;
-      registration = v;
+      _observeRegistration(v);
       _notify();
     });
     _observe(operation.logical, (v) {
@@ -70,7 +71,7 @@ final class RecordingAdapter {
       saves = v.saves.map(SaveSnapshot.from).toList(growable: false);
       coordination = v.coordinationFailure;
       fullySuccessful = v.fullySuccessful;
-      registration = v.registration;
+      _observeRegistration(v.registration);
       logical = v.logical?.reason;
       logicalSave = v.logicalSave;
       cleanupSave = v.cleanupSave;
@@ -82,6 +83,7 @@ final class RecordingAdapter {
   }
   final RecordedOperation operation;
   final LinkEvidence? evidence;
+  final RecordingEvidence? recordingEvidence;
   final int generation;
   final int? attemptId;
   final bool Function()? isCancelRequested;
@@ -107,10 +109,22 @@ final class RecordingAdapter {
   LogicalReason? logical;
   FailureKind? coordinationKind;
   RecordingSave? registration, logicalSave, cleanupSave;
+  DateTime? _registrationFailureAt;
+
+  // An unsuccessful registration has no logical result. Its receipt can
+  // arrive through saveUpdates, prepared and done for the same attempt.
+  void _observeRegistration(RecordingSave value) {
+    registration = value;
+    if (value.state != RecordingSaveState.committed) {
+      _registrationFailureAt ??= DateTime.now().toUtc();
+    }
+  }
+
   CleanupSummary? cleanup;
   Future<OperationSnapshot> get settled => _settled.future;
   OperationSnapshot get snapshot => OperationSnapshot(
     generation: generation,
+    observedAt: recordingEvidence?.observedAt ?? _registrationFailureAt,
     attemptId: attemptId,
     preparation: _finished
         ? DiagnosticPreparation.settled
@@ -196,7 +210,7 @@ final class RecordingAdapter {
     switch (value.phase) {
       case RecordingPhase.registration:
         if (_preparedObserved) return;
-        registration = value;
+        _observeRegistration(value);
       case RecordingPhase.logical:
         if (_logicalSavedObserved) return;
         logicalSave = value;

@@ -78,6 +78,8 @@ final class RawOperation {
 
   bool _check() {
     if (_terminal) return false;
+    // Send and Listen can finish before the access timer gets a turn.
+    session.checkAccessDeadline();
     final failure = session.lastFailure;
     if (failure != null) {
       _fail(failure);

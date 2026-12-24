@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
-import 'package:meshcore_link/meshcore_link.dart' show TcpTarget;
+import 'package:meshcore_link/meshcore_link.dart'
+    show TcpTarget, ProcessCompanionDeadlineClock;
 
 import 'tcp_fixture.dart';
 
@@ -32,8 +35,95 @@ Future<void> main(List<String> args) async {
   await stdout.flush().timeout(tcpWatchdog);
 }
 
+// The driver is the only command handler for these listeners. Each scripted
+// exchange ends with an exact transcript and client EOF. No other queue,
+// inbox reader, writer or deferred response exists. Publish that observation
+// explicitly after returning from the handler, never infer it from an address.
+final class _PeerOwner {
+  final _ready = ReceivePort();
+  late final Future<SendPort> _commands = _ready.cast<SendPort>().first;
+
+  void Function(WorkerBootstrap) get entry => _fixtureEntry(_ready.sendPort);
+
+  Future<void> retired(OwnedTcpLoopback listener) async {
+    await listener.peers.last.disconnected.timeout(tcpWatchdog);
+    final ack = ReceivePort();
+    try {
+      final commands = await _commands.timeout(tcpWatchdog);
+      commands.send((
+        listener.target,
+        const ProcessCompanionDeadlineClock().now(),
+        ack.sendPort,
+      ));
+      await ack.first.timeout(tcpWatchdog);
+    } finally {
+      ack.close();
+    }
+  }
+
+  void close() => _ready.close();
+}
+
+void Function(WorkerBootstrap) _fixtureEntry(SendPort ready) => (bootstrap) {
+  final commands = ReceivePort();
+  final retired = <TcpTarget, Duration>{};
+  final dispatcher = WorkerDispatcher(
+    bootstrap,
+    send: bootstrap.events.send,
+    finish: commands.close,
+    wiredEvidence: (request) {
+      final at = retired[request.source];
+      if (at == null || request.target is! TcpTarget) return null;
+      return WiredProof(
+        runtime: bootstrap.generation,
+        source: request.source,
+        target: request.target,
+        revision: request.revision,
+        observedAt: at,
+        validUntil: at + tcpWatchdog,
+        isolated: false,
+      );
+    },
+  );
+  commands.listen((message) {
+    if (message case (TcpTarget source, Duration at, SendPort ack)) {
+      retired[source] = at;
+      ack.send(true);
+    } else {
+      dispatcher.receive(message);
+    }
+  });
+  ready.send(commands.sendPort);
+  bootstrap.events.send(WorkerHello(bootstrap.generation, commands.sendPort));
+  dispatcher.start();
+};
+
 Future<Map<String, Object>> _exercise(Directory directory) async {
+  // Run the unmodified product entry first, without a fixture provider.
+  final control = await OwnedTcpLoopback.bind().timeout(tcpWatchdog);
+  try {
+    await _session(directory, (runtime) async {
+      await _check(runtime, control);
+      try {
+        await _ping(runtime, control);
+        throw StateError('Unexpected unqualified Ping');
+      } on RuntimeFault catch (error) {
+        requireTcpFact(
+          error.host == CoordinationFault.commandPathUnverified &&
+              control.peers.length == 1 &&
+              runtime.snapshot.operation == null &&
+              (await _history(runtime)).isEmpty,
+          'The production worker requires evidence after a matched Check',
+        );
+      }
+    });
+  } finally {
+    await control.close().timeout(tcpWatchdog);
+  }
+
+  final owner = _PeerOwner();
   final runtime = RuntimeController(
+    entry: owner.entry,
     resolveDirectory: () async => directory.path,
     deadline: tcpWatchdog,
   );
@@ -52,6 +142,7 @@ Future<Map<String, Object>> _exercise(Directory directory) async {
     );
 
     final checked = await _check(runtime, primary);
+    await owner.retired(primary);
     final failed = await _check(runtime, alternate, rejectQuery: true);
     requireTcpFact(
       failed.id != checked.id &&
@@ -59,9 +150,27 @@ Future<Map<String, Object>> _exercise(Directory directory) async {
       'A failed Check preserves the earlier information and its target',
     );
 
+    await owner.retired(alternate);
     final successful = await _ping(runtime, primary);
+    await owner.retired(primary);
     final timedOut = await _ping(runtime, alternate, timeout: true);
+    // Withhold the last retirement receipt. A different listener alone
+    // cannot authorize the next recording, even after EOF.
+    try {
+      await _respond(runtime, primary);
+      throw StateError('Unexpected unqualified Responder');
+    } on RuntimeFault catch (error) {
+      requireTcpFact(
+        error.host == CoordinationFault.commandPathUnverified &&
+            primary.peers.length == 2 &&
+            alternate.peers.length == 2 &&
+            runtime.snapshot.operation?.runId == timedOut.runId,
+        'No access or registration without a handler receipt',
+      );
+    }
+    await owner.retired(alternate);
     final response = await _respond(runtime, primary);
+    await owner.retired(primary);
     final runIds = [successful.runId!, timedOut.runId!, response.runId!];
     requireTcpFact(runIds.toSet().length == 3, 'Distinct recorded run IDs');
     requireTcpFact(
@@ -100,6 +209,8 @@ Future<Map<String, Object>> _exercise(Directory directory) async {
       'runIds': runIds,
       'checkAttemptIds': [checked.id, failed.id, interrupted.id],
       'quitWhileCheckInitializing': true,
+      'blockedWithoutReceipt': true,
+      'productionControlEof': control.peers.length,
       'diagnosticAttemptIds': [
         successful.attemptId,
         timedOut.attemptId,
@@ -116,6 +227,7 @@ Future<Map<String, Object>> _exercise(Directory directory) async {
     failure = error;
     rethrow;
   } finally {
+    owner.close();
     // When an assertion fails while a command is held, close the fixture to
     // unblock it. This path is never used to establish client EOF or release.
     final cleanup = await Future.wait([

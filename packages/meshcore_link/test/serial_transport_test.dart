@@ -128,6 +128,31 @@ void main() {
     },
   );
 
+  for (final stage in ['open', 'configure:115200']) {
+    test(
+      'revocation during $stage stops setup but still closes the port',
+      () async {
+        final h = Harness();
+        h.transport.guardAccess(() {
+          if (h.connection.calls.contains(stage)) throw StateError('Revoked');
+        });
+        await expectLater(
+          h.transport.open(),
+          throwsA(isA<SerialTransportFailure>()),
+        );
+        await h.finish();
+        expect(h.connection.calls, [
+          'open',
+          if (stage != 'open') stage,
+          'stop',
+          'close',
+          'dispose',
+        ]);
+        expect(h.connection.writes, isEmpty);
+      },
+    );
+  }
+
   test(
     'open, configuration, and reader setup failures clean acquired resources',
     () async {
@@ -287,7 +312,11 @@ void main() {
   test('encoder, byte ownership, short writes, zero progress, and one in-flight frame', () async {
     final clock = TestClock()..gate = Completer<void>();
     final h = Harness(clock: clock);
+    final checks = <int>[];
+    h.transport.guardAccess(() => checks.add(h.connection.writes.length));
     await h.transport.open();
+    expect(checks, isNotEmpty);
+    checks.clear();
     h.connection.writeCounts.addAll([2, 0, 1, 3]);
     final input = bytes([0x11, 0x13, 5]);
     final sending = h.transport.sendFrame(input);
@@ -312,6 +341,7 @@ void main() {
     await expectLater(h.transport.sendFrame(Uint8List(0)), throwsRangeError);
     await h.transport.sendFrame(bytes([7]));
     expect(h.errors, isEmpty);
+    expect(checks, [0, 1, 2, 3, 4]);
     await h.finish();
   });
 

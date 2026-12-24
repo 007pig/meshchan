@@ -98,7 +98,10 @@ final class MeshCoreSessionCommandFailure implements Exception {
   MeshCoreSessionCommandFailure._(_ReadyCommand command, this.sessionFailure)
     : commandOpcode = command.kind.commandOpcode,
       dispatched = command.dispatched,
-      localWriteCompleted = command.localWriteCompleted,
+      // A transport can confirm the write before rejecting an expired receipt.
+      localWriteCompleted =
+          command.localWriteCompleted ||
+          command.fact?.localWriteCompleted == true,
       matchingResponseObserved = command.matchingResponseObserved;
 
   final int commandOpcode;
@@ -236,6 +239,7 @@ final class MeshCoreSession {
   Future<void>? _closing;
   CompanionDeadline? _initializationDeadline;
   Timer? _initializationTimer;
+  final _accessWatches = <_AccessWatch>[];
   Timer? _startupTimer;
   _PendingRequest? _pending;
   final _queuedCommands = Queue<_ReadyCommand>();
@@ -412,20 +416,30 @@ final class MeshCoreSession {
         onDone: () => _transportError(null, StackTrace.current),
       );
       evidence?.resources[LinkResource.frames] = ReleaseState.acquired;
+      if (_transport is ExpiringCompanionTransport) {
+        _accessWatches.addAll(
+          ExpiringCompanionTransport.deadlinesOf(_transport)
+              .map(_AccessWatch.new),
+        );
+        checkAccessDeadline();
+        if (!_active) return connecting.future;
+      }
       if (_initializationDeadline case final deadline?) {
         if (_state == MeshCoreSessionState.opening) {
           _armInitializationDeadline(deadline);
           _openTransport(
             () => _expire(deadline)
                 ? Future.value()
-                : _countOpen(() => _deadlineTransport!.openBefore(deadline)),
+                : _openIfAllowed(
+                    () => _deadlineTransport!.openBefore(deadline),
+                  ),
           );
         }
       } else {
         _initializationTimer = Timer(timerDelay(initializationTimeout), () {
           _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
         });
-        _openTransport(() => _countOpen(_transport.open));
+        _openTransport(() => _openIfAllowed(_transport.open));
       }
     } catch (error, stack) {
       _transportError(error, stack);
@@ -433,7 +447,9 @@ final class MeshCoreSession {
     return connecting.future;
   }
 
-  Future<void> _countOpen(Future<void> Function() open) {
+  Future<void> _openIfAllowed(Future<void> Function() open) {
+    checkAccessDeadline();
+    if (_state != MeshCoreSessionState.opening) return Future.value();
     if (evidence?.deferredDispatch == false) evidence?.opens++;
     return open();
   }
@@ -452,6 +468,25 @@ final class MeshCoreSession {
         },
       ),
     );
+  }
+
+  /// Fail an expired session synchronously, including when a result is ready
+  /// to commit before the access timer has had a chance to run.
+  void checkAccessDeadline() {
+    if (!_active) return;
+    for (final watch in _accessWatches) {
+      final access = watch.deadline;
+      final remaining = access.cutoff - access.clock.now();
+      if (remaining <= Duration.zero) {
+        _transportError(access.error, StackTrace.current);
+        return;
+      }
+      // Clocks can advance independently, including while the inbox is idle.
+      watch.timer ??= access.clock.schedule(remaining, () {
+        watch.timer = null;
+        checkAccessDeadline();
+      });
+    }
   }
 
   void _armInitializationDeadline(CompanionDeadline deadline) {
@@ -527,6 +562,9 @@ final class MeshCoreSession {
     unawaited(
       Future<void>.sync(() {
         if (!_isCurrent(pending) || _expire(deadline)) return Future.value();
+        // Opening or waiting in the FIFO can outlive access before its timer runs.
+        checkAccessDeadline();
+        if (!_isCurrent(pending)) return Future.value();
         final trace = evidence;
         if (trace != null) {
           trace.current = pending.fact;
@@ -556,8 +594,13 @@ final class MeshCoreSession {
           _completeRequest(pending);
         },
         onError: (Object error, StackTrace stack) {
-          if (evidence?.usb == false && pending.fact?.dispatched == true) {
-            pending.fact?.writeFailed();
+          // A wrapper can reject a late receipt after recording local success.
+          final fact = pending.fact;
+          if (evidence?.usb == false &&
+              fact != null &&
+              fact.dispatched &&
+              !fact.localWriteCompleted) {
+            fact.writeFailed();
           }
           if (_isCurrent(pending)) _transportError(error, stack);
         },
@@ -653,10 +696,11 @@ final class MeshCoreSession {
       }
       return;
     }
-    // One observation per decoded input, independent of command matching and
-    // local write completion. Command Futures only control the drain.
-    _reception?._observe(response);
+    // Expiry detaches the pending request. Keep its slot for evidence, but
+    // never publish expired content, including unsolicited inbox entries.
     final pending = _pending;
+    checkAccessDeadline();
+    if (_active) _reception?._observe(response);
     if (response is DeviceErrorResponse && pending != null) {
       if (!_observeReply(pending, rejected: true)) return;
       _settleDisposition(pending, CompanionCommandDisposition.rejected);
@@ -668,7 +712,7 @@ final class MeshCoreSession {
       pending.response = response;
       pending.command?.matchingResponseObserved = true;
       _completeRequest(pending);
-    } else {
+    } else if (_active) {
       _emit(MeshCoreSessionUnassociatedResponse._(response, _state));
     }
   }
@@ -676,14 +720,18 @@ final class MeshCoreSession {
   bool _observeReply(_PendingRequest pending, {required bool rejected}) {
     // At the cutoff retain the observation on the old slot, even though
     // expiration has already settled the command and detached that slot.
-    final expired = _expire(pending.deadline);
+    // ERR can settle without a write receipt, so check access here too.
+    if (_isCurrent(pending) && !_expire(pending.deadline)) {
+      checkAccessDeadline();
+    }
+    final current = _isCurrent(pending);
     final trace = evidence;
     pending.fact?.reply(
       rejected: rejected,
-      requiresSettlement: pending.deadline != null,
-      attributable: !expired && trace?.canAttributeReplies == true,
+      requiresSettlement: pending.deadline != null || _accessWatches.isNotEmpty,
+      attributable: current && trace?.canAttributeReplies == true,
     );
-    return !expired;
+    return current;
   }
 
   void _completeRequest(_PendingRequest pending) {
@@ -691,6 +739,9 @@ final class MeshCoreSession {
       return;
     }
     if (_expire(pending.deadline)) return;
+    // The transport can accept a receipt before this continuation runs.
+    checkAccessDeadline();
+    if (!_isCurrent(pending)) return;
     pending.timer?.cancel();
     _settleDisposition(pending, CompanionCommandDisposition.response);
     if (pending.command case final command?) {
@@ -711,6 +762,10 @@ final class MeshCoreSession {
           _expire(_initializationDeadline)) {
         return;
       }
+      // The command has settled, but the next initialization step still
+      // requires access when this microtask runs.
+      checkAccessDeadline();
+      if (_state != MeshCoreSessionState.initializing) return;
       final response = pending.response!;
       if (response is DeviceInfoResponse) {
         _deviceInfo = response;
@@ -753,6 +808,9 @@ final class MeshCoreSession {
   }
 
   void _invalidate(MeshCoreSessionFailure failure) {
+    for (final watch in _accessWatches) {
+      watch.timer?.cancel();
+    }
     _initializationTimer?.cancel();
     _startupTimer?.cancel();
     if (_pending case final pending?) {
@@ -908,6 +966,12 @@ final class _ReadyCommand {
   bool dispatched = false;
   bool localWriteCompleted = false;
   bool matchingResponseObserved = false;
+}
+
+final class _AccessWatch {
+  _AccessWatch(this.deadline);
+  final CompanionAccessDeadline deadline;
+  Timer? timer;
 }
 
 final class _PendingRequest {

@@ -309,6 +309,8 @@ void main() {
           );
           expect(peer.markers(lane), ['ble-first', 'ble-first']);
           await refuseWired(shared);
+          // The private peer has completed both commands and retired its queue.
+          await fixture.prove(independent, independent: true);
 
           expect(peer.drain(), ['ble-first', 'ble-first']);
           await fixture.prove(shared);
@@ -334,13 +336,8 @@ void main() {
           expect(peer.markers(_Lane.ble), ['wired-pending']);
 
           Future<void> refuseBle(BleTarget target) async {
-            final (id, accepted) = fixture.begin(
-              target,
-              diagnostic: diagnostic,
-            );
-            final prepare = await fixture.preflight(id);
             final prior = await fixture.effects();
-            prepare.deliver();
+            final (_, accepted) = fixture.begin(target, diagnostic: diagnostic);
             await _expectFault(
               accepted,
               CoordinationFault.commandPathUnverified,
@@ -958,6 +955,7 @@ void Function(WorkerBootstrap) _worker(
           ..beforeFactory = (() => observer.send(_Fact.factory)),
     bleClock: clock,
     bleEvidence: evidence,
+    wiredEvidence: evidence.wired,
   );
   commands.listen((message) {
     switch (message) {
@@ -1042,6 +1040,26 @@ final class _WiredLink implements CompanionTransport {
 
 final class _Evidence implements BlePathEvidenceProvider {
   final proofs = <ConnectionTarget, _Proof>{};
+
+  WiredProof? wired(WiredRiskRequest request) {
+    final source = proofs[request.source];
+    final destination = proofs[request.target];
+    // Independent peers have a private responder per session. The shared
+    // responder requires a new observation after its mirrored queues drain.
+    final privateSource = source?.independent == true;
+    final proof = privateSource ? source : destination;
+    if (proof == null) return null;
+    return WiredProof(
+      runtime: proof.runtime,
+      source: request.source,
+      target: request.target,
+      revision: request.revision,
+      observedAt: proof.observed,
+      validUntil: proof.cutoff,
+      isolated: proof.independent && request.source != request.target,
+    );
+  }
+
   @override
   BlePathEvidence? evidenceFor(BlePathEvidenceRequest request) {
     final proof = proofs[request.target];

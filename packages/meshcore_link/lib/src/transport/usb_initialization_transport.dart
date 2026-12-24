@@ -32,18 +32,48 @@ void Function(String, Map<String, Object?>)? _usbInitializationTrace() {
 }
 
 /// Existing App policy seam for a framed transport.
-final class UsbInitializationTransport extends _UsbInitializationTransport {
+final class UsbInitializationTransport extends _UsbInitializationTransport
+    implements LayeredCompanionTransport {
   UsbInitializationTransport(CompanionTransport inner)
-    : super(
+    : _wrapped = inner,
+      super(
         () => const SerialPortDescription(path: ''),
         (_) => inner,
         true,
         null,
       );
+
+  @override
+  CompanionAccessDeadline? get accessDeadline => null;
+
+  final CompanionTransport _wrapped;
+
+  // Ownership starts at construction, even if access expires before open.
+  @override
+  CompanionTransport get _ownedTransport => _wrapped;
+
+  // Use the same cutoffs Session observes, even across awaited writes.
+  @override
+  late final List<CompanionAccessDeadline> innerAccessDeadlines =
+      List.unmodifiable(ExpiringCompanionTransport.deadlinesOf(_wrapped));
+
+  @override
+  void _checkAccess() {
+    super._checkAccess();
+    for (final limit in innerAccessDeadlines) {
+      if (limit.clock.now() >= limit.cutoff) throw limit.error;
+    }
+  }
 }
 
 class _UsbInitializationTransport
-    implements CompanionTransport, EvidenceTransport {
+    implements GuardedCompanionTransport, EvidenceTransport {
+  void Function()? _guard;
+  @override
+  void guardAccess(void Function() guard) => _guard = guard;
+
+  void _checkAccess() => _guard?.call();
+
   _UsbInitializationTransport(
     this._describe,
     this._create,
@@ -90,6 +120,7 @@ class _UsbInitializationTransport
 
   StreamSubscription<Uint8List>? _subscription;
   CompanionTransport? _inner;
+  CompanionTransport? get _ownedTransport => _inner;
   Future<void>? _closed;
   bool _candidate = false;
   bool _heltec = false;
@@ -112,10 +143,15 @@ class _UsbInitializationTransport
       throw StateError('Subscribe to frames before open().');
     }
     final metadata = _describe();
+    _checkAccess();
     _candidate = metadata.usbVid == 0x303a && metadata.usbPid == 0x1001;
     final inner = _inner = _create(
       _candidate ? _UsbStartupSync(_trace == null ? null : _report) : null,
     );
+    final guard = _guard;
+    if (guard != null && inner is GuardedCompanionTransport) {
+      inner.guardAccess(guard);
+    }
     _evidence?.bind(inner);
     _subscription = inner.frames.listen(
       _receive,
@@ -135,6 +171,7 @@ class _UsbInitializationTransport
       onDone: () => unawaited(_frames.close()),
     );
     _evidence?.resources[LinkResource.usbReader] = ReleaseState.acquired;
+    _checkAccess();
     await inner.open();
   }
 
@@ -192,7 +229,7 @@ class _UsbInitializationTransport
     }
     var closeFailed = false;
     try {
-      await _inner?.close();
+      await _ownedTransport?.close();
     } catch (_) {
       closeFailed = true;
       rethrow;
@@ -222,6 +259,7 @@ class _UsbInitializationTransport
       throw StateError('USB initialization is closing or writing.');
     }
     final inner = _requireInner(_inner);
+    _checkAccess();
     final command = _evidence?.current;
     if (_commands == 2 || (!_app && !_candidate)) {
       command?.dispatch();
@@ -253,6 +291,7 @@ class _UsbInitializationTransport
       if (_closing) throw StateError('USB initialization was closed.');
       final completion = !first && _heltec && inner is SerialTransport;
       if (completion || _app) {
+        _checkAccess();
         final extra = _extra = _evidence?.extraQuery();
         extra?.dispatch();
         try {
@@ -314,11 +353,15 @@ class _UsbInitializationTransport
 /// Exercises the production wiring without enumerating or opening hardware.
 CompanionTransport usbInitializationTransportForTest({
   required SerialPortDescription metadata,
+  void Function()? onDescribe,
   required NativeSerialConnection connection,
   required bool appCompletionQueries,
   void Function(String, Map<String, Object?>)? trace,
 }) => _UsbInitializationTransport(
-  () => metadata,
+  () {
+    onDescribe?.call();
+    return metadata;
+  },
   (startup) => SerialTransport._(
     metadata.path,
     115200,

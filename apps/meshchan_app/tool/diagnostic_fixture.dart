@@ -61,8 +61,10 @@ void Function(WorkerBootstrap) diagnosticFixtureEntry(
   final held = <WorkerEvent>[];
   bool delayed = false;
   void fact(String name) => observer.send(DiagnosticFact(name));
+  final peers = ScriptedPeerOwner();
   final dispatcher = WorkerDispatcher(
     b,
+    wiredEvidence: peers.evidence,
     finish: commands.close,
     send: (e) {
       if (delayAck && !delayed && e is RequestReply && e.value is Accepted) {
@@ -84,14 +86,17 @@ void Function(WorkerBootstrap) diagnosticFixtureEntry(
       }
       fact('factory');
       observer.send(target);
-      return DiagnosticFixtureTransport(
-        closeBarrier: holdCleanup ? cleanup : null,
-        failClose: failCleanup,
+      return peers.track(
+        target,
+        DiagnosticFixtureTransport(
+          closeBarrier: holdCleanup ? cleanup : null,
+          failClose: failCleanup,
+        ),
       );
     },
     createCheckTransport: (target) {
       observer.send(target);
-      return DeviceFixtureTransport();
+      return peers.track(target, DeviceFixtureTransport());
     },
     enumeratePorts: () => [
       SerialPortDescription(path: expectedPortPath),
@@ -108,6 +113,7 @@ void Function(WorkerBootstrap) diagnosticFixtureEntry(
       }
       held.clear();
     } else {
+      peers.observe();
       dispatcher.receive(message);
     }
   });
@@ -150,6 +156,7 @@ final class _Storage implements CoreStorage {
 
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -158,6 +165,7 @@ final class _Storage implements CoreStorage {
   }) {
     fact('record');
     final op = inner.record(
+      beforeRegistration: beforeRegistration,
       evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,

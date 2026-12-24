@@ -63,10 +63,16 @@ void Function(WorkerBootstrap) connectionWorker(
     }
   }
 
+  final peers = ScriptedPeerOwner();
   final worker = WorkerDispatcher(
     bootstrap,
     finish: port.close,
+    wiredEvidence: peers.evidence,
     send: (event) {
+      if (event is SnapshotEvent &&
+          event.snapshot.gate == DeviceGateState.free) {
+        peers.observe();
+      }
       if (delayPause &&
           event is SnapshotEvent &&
           event.snapshot.admissionPaused) {
@@ -102,7 +108,7 @@ void Function(WorkerBootstrap) connectionWorker(
       if (open != null) {
         unawaited(transport.opened.future.then((_) => observer.send(target)));
       }
-      return transport;
+      return peers.track(target, transport);
     },
     createDiagnosticTransport: (target) {
       final transport = DiagnosticFixtureTransport(closeBarrier: open);
@@ -110,7 +116,7 @@ void Function(WorkerBootstrap) connectionWorker(
         unawaited(transport.closing.future.then((_) => observer.send(target)));
       }
       transports.add(transport);
-      return transport;
+      return peers.track(target, transport);
     },
   );
   port.listen((message) {

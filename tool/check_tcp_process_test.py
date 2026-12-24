@@ -51,6 +51,8 @@ class TcpProcessTest(unittest.TestCase):
             'receivePorts': 0,
             'clientEof': 6,
             'quitWhileCheckInitializing': True,
+            'blockedWithoutReceipt': True,
+            'productionControlEof': 1,
             'runIds': ['ping', 'timeout', 'responder'],
             'diagnosticReasons': ['completed', 'responseTimeout', 'completed'],
         }

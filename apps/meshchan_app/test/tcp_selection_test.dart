@@ -50,17 +50,26 @@ class _Observed implements CompanionTransport {
 // connector never contact an external service.
 void Function(WorkerBootstrap) _entry(SendPort events) => (bootstrap) {
   final port = ReceivePort();
+  final peers = ScriptedPeerOwner();
   CompanionTransport observe(
     ConnectionTarget target,
     CompanionTransport inner,
   ) {
     events.send(target);
+    if (inner is DeviceFixtureTransport) peers.track(target, inner);
     return _Observed(inner, events);
   }
 
   final worker = WorkerDispatcher(
     bootstrap,
-    send: bootstrap.events.send,
+    wiredEvidence: peers.evidence,
+    send: (event) {
+      if (event is SnapshotEvent &&
+          event.snapshot.gate == DeviceGateState.free) {
+        peers.observe();
+      }
+      bootstrap.events.send(event);
+    },
     finish: port.close,
     createCheckTransport: (target) => observe(
       target,

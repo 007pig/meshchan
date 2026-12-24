@@ -942,8 +942,8 @@ void main() {
             containsPair('writeCutoffMicros', laterCutoff.inMicroseconds),
           );
           expect(
-            (later.call.arguments as Map).containsKey('evidenceCutoffMicros'),
-            isFalse,
+            (later.call.arguments as Map)['evidenceCutoffMicros'],
+            (first.call.arguments as Map)['evidenceCutoffMicros'],
           );
           expect(reply, isA<BleBridgeWriteResult>());
           final result = reply as BleBridgeWriteResult;
@@ -2357,7 +2357,7 @@ void main() {
             operation = await bridge.query(cutoff);
             await fixture.submission(1, BleWriteSubmission.submitted);
           }
-          final sessionTimer = bridge.clock.timers[opening ? 0 : 2];
+          final sessionTimer = bridge.operationTimers[opening ? 0 : 2];
           expect(sessionTimer.cutoff, cutoff);
           expect(sessionTimer.isActive, isTrue);
           fixture.clock.jump(cutoff);
@@ -2410,7 +2410,7 @@ void main() {
         (await fixture.enable()).reply(true);
         final query = await bridge.query(second * 5);
         await fixture.submission(1, BleWriteSubmission.submitted);
-        final proxyTimer = bridge.clock.timers[3];
+        final proxyTimer = bridge.operationTimers[3];
         query.reply();
         await proxyTimer.cancelled;
         expect(bridge.connecting.completed, isFalse);
@@ -2420,7 +2420,7 @@ void main() {
           second * 5 - (expired ? Duration.zero : microsecond),
         );
         if (timerFirst) {
-          bridge.clock.timers[2].fire();
+          bridge.operationTimers[2].fire();
           await bridge.connecting.done;
         }
         await fixture.notification(Uint8List.fromList([0x01, 4]));
@@ -2510,7 +2510,7 @@ void main() {
             MeshCoreSessionFailureKind.initializationTimeout,
           );
           expect(bridge.session.lastFailure?.commandOpcode, isNull);
-          expect(bridge.clock.timers.first.tick, 0);
+          expect(bridge.operationTimers.first.tick, 0);
         }
         final count = cutoffAfter == 1 ? 1 : 2;
         expect(bridge.writes, [
@@ -2748,6 +2748,9 @@ final class _SessionBridge {
   final events = <MeshCoreSessionEvent>[];
   final releases = <BleBridgeReleaseFact>[];
   final evidenceCutoff = const Duration(minutes: 1);
+  // The access timer spans the entire session, beyond these short requests.
+  List<_ManualTimer> get operationTimers =>
+      clock.timers.where((timer) => timer.cutoff != evidenceCutoff).toList();
   final initializing = Completer<void>();
   late final BleWorkerBridge worker;
   late final BleWorkerProxy proxy;
@@ -2839,8 +2842,12 @@ final class _SessionBridge {
     evidenceCutoff: evidenceCutoff,
   );
 
-  Future<FakeBleRequest> appStart(Duration cutoff) =>
-      fixture.write(2, encodeAppStart(appName: appName), writeCutoff: cutoff);
+  Future<FakeBleRequest> appStart(Duration cutoff) => fixture.write(
+    2,
+    encodeAppStart(appName: appName),
+    writeCutoff: cutoff,
+    evidenceCutoff: evidenceCutoff,
+  );
 
   Future<void> expectConnectFailure(MeshCoreSessionFailureKind kind) async {
     await connecting.done;

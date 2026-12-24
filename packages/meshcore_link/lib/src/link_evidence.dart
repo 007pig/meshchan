@@ -192,6 +192,20 @@ final class LinkEvidence {
       current = reserve(0x16, parent: current?.ordinal);
 }
 
+/// Run permission checks even when evidence collection is disabled.
+void beginGuardedWrite(CommandEvidence? command, void Function()? guard) {
+  try {
+    guard?.call();
+  } catch (_) {
+    // A previous native call is ambiguous even if it returned zero bytes.
+    if (command != null && command.writeCalls == null) {
+      command.proveUnsubmitted();
+    }
+    rethrow;
+  }
+  command?.writeCall();
+}
+
 final class CommandEvidence {
   CommandEvidence._(this._owner, this.ordinal, this.opcode, this.parent);
   final LinkEvidence _owner;

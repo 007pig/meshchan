@@ -123,6 +123,7 @@ final class _Storage implements CoreStorage {
   ) => inner.resolveParameters(request);
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -130,6 +131,7 @@ final class _Storage implements CoreStorage {
     List<RecordingSubscription> subscriptions = const [],
   }) {
     final op = inner.record(
+      beforeRegistration: beforeRegistration,
       evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,

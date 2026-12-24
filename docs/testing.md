@@ -550,16 +550,21 @@ production-factory process check from the root with a new evidence directory:
   --evidence-root "$(mktemp -d)/app-tcp"
 ```
 
-The process starts the App's production worker and uses both default TCP
-factories, owned loopback peers, and a separate SQLite directory. It observes
-Check, bounded Ping and Responder, delayed acceptance, safe initialization
-failure, and normal release. It verifies recorded History and safe export
+The production worker completes one Check and refuses a follow-on Ping
+without ownership evidence. Its single client EOF is counted separately.
+A test entry then uses both default TCP factories and publishes owner
+receipts after the scripted handlers finish and the client closes. It
+withholds the timeout receipt to verify refusal across listeners before
+a new explicit Responder request. The six client EOFs cover Check, bounded
+Ping and Responder, delayed acceptance, safe initialization failure and
+shutdown. The driver verifies recorded History and safe export
 from an independent process after shutdown. The process check and the
 injected USB and fault harnesses cover different boundaries.
 
 The same command runs [TCP-09](validation/phase-2d6-usb-tcp-selection.md)
 in a second empty directory. Check the nested `saved` receipt for two
 connections, two client EOFs, one settled Ping and a pending restore.
+The saved Check also requires an owner receipt before Ping.
 The `saved` and `inspect-saved` processes run sequentially. Run
 `test/usb_selection_test.dart` and `test/tcp_selection_test.dart` from
 the App directory with `flutter test --no-pub --concurrency=1` for the

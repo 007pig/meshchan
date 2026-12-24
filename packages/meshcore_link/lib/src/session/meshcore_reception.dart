@@ -110,6 +110,8 @@ final class MeshCoreReception {
       return Future.error(StateError('This reception permits one start.'));
     }
     try {
+      // A paused listener can acquire the inbox without dispatching a read.
+      _session.checkAccessDeadline();
       _session._requireReady();
       if (!_entries.hasListener) {
         throw StateError('Reception requires an entries listener.');

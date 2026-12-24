@@ -19,9 +19,11 @@ TcpTarget _selected(
 
 Future<({T value, Map<String, Object> release})> _session<T>(
   Directory directory,
-  Future<T> Function(RuntimeController) body,
-) async {
+  Future<T> Function(RuntimeController) body, {
+  _PeerOwner? owner,
+}) async {
   final runtime = RuntimeController(
+    entry: owner?.entry ?? runtimeWorkerEntry,
     resolveDirectory: () async => directory.path,
     deadline: tcpWatchdog,
   );
@@ -35,6 +37,7 @@ Future<({T value, Map<String, Object> release})> _session<T>(
     );
     value = await body(runtime);
   } finally {
+    owner?.close();
     shutdown = await runtime.shutdown().timeout(tcpWatchdog);
     requireTcpFact(
       shutdown.canExit &&
@@ -151,6 +154,7 @@ Future<Map<String, Object>> _exerciseSaved(Directory directory) async {
     await receipt.writeAsString(jsonEncode([id.value, endpoint.port]));
 
     final stages = <List<int>>[];
+    final owner = _PeerOwner();
     final result = await _session(directory, (runtime) async {
       await _restore(runtime, id, endpoint);
       await runtime.connections.confirmTcp();
@@ -194,6 +198,7 @@ Future<Map<String, Object>> _exerciseSaved(Directory directory) async {
       await observe(0, null);
       final check = await _check(runtime, listener, saved: source);
       await observe(1, null);
+      await owner.retired(listener);
       final ping = await _ping(runtime, listener, saved: source);
       await observe(2, ping.runId!);
       return {
@@ -202,7 +207,7 @@ Future<Map<String, Object>> _exerciseSaved(Directory directory) async {
         'diagnosticAttemptIds': [ping.attemptId!],
         'diagnosticReasons': [ping.logical!.name],
       };
-    });
+    }, owner: owner);
     requireTcpFact(listener.peers.length == 2, 'No extra socket through Quit');
     return {
       ...result.value,

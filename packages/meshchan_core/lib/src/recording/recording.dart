@@ -245,12 +245,18 @@ final class Recording implements RecordedOperation {
 
   Future<RecordingSave> _save(
     RecordingPhase phase,
-    Future<DiagnosticRun> Function() action, {
+    Future<DiagnosticRun> Function(void Function() begin) action, {
+    bool guarded = false,
     bool finalCleanup = false,
   }) async {
-    final save = evidence?._begin(phase, finalCleanup);
+    SaveEvidence? save;
+    void begin() {
+      save ??= evidence?._begin(phase, finalCleanup);
+    }
+
+    if (!guarded) begin();
     try {
-      final snapshot = await action();
+      final snapshot = await action(begin);
       save?._state = SaveOutcome.committed;
       evidence?._runId ??= snapshot.runId;
       // This callback only registers independent maintenance. It never awaits
@@ -264,7 +270,14 @@ final class Recording implements RecordedOperation {
           finalCleanup: finalCleanup,
         ),
       );
+    } on RegistrationDenied {
+      // A refusal before the first insert leaves no save to report.
+      return const RecordingSave(
+        RecordingPhase.registration,
+        RecordingSaveState.notAttempted,
+      );
     } on CoreException catch (e) {
+      begin();
       save?._state = SaveOutcome.failed;
       return _report(
         RecordingSave(
@@ -288,7 +301,7 @@ final class Recording implements RecordedOperation {
       _pendingSaves.add(
         _save(
           RecordingPhase.cleanup,
-          () => _store.saveCleanup(_id!, core: core, host: host),
+          (_) => _store.saveCleanup(_id!, core: core, host: host),
         ),
       );
     }
@@ -514,7 +527,7 @@ final class Recording implements RecordedOperation {
           )
         : _save(
             RecordingPhase.logical,
-            () => _store.saveLogical(_id!, summary, observed!),
+            (_) => _store.saveLogical(_id!, summary, observed!),
           );
     // Queue the logical write before any buffered cleanup observation. Cleanup
     // itself has already started, and never waits on this database queue.
@@ -524,7 +537,10 @@ final class Recording implements RecordedOperation {
   }
 
   /// The storage admission spans this Future, including all cleanup and saves.
-  Future<void> run(CoreDatabase db) async {
+  Future<void> run(
+    CoreDatabase db, {
+    void Function()? beforeRegistration,
+  }) async {
     _store = RunStore(
       db,
       generateId: generateId,
@@ -533,12 +549,17 @@ final class Recording implements RecordedOperation {
     );
     final registration = await _save(
       RecordingPhase.registration,
-      () => _store.register(
+      (begin) => _store.register(
+        beforeRegistration: () {
+          beforeRegistration?.call();
+          begin();
+        },
         appVersion: appVersion,
         configuration: projectConfiguration(input),
         profileId: input.profileId,
         hostRequired: _slots.isNotEmpty,
       ),
+      guarded: beforeRegistration != null,
     );
     if (registration.snapshot case final run?) {
       _id = run.runId;
@@ -694,7 +715,7 @@ final class Recording implements RecordedOperation {
       await Future.wait(_pendingSaves);
       final finalSave = await _save(
         RecordingPhase.cleanup,
-        () => _store.saveCleanup(_id!, core: _core, host: _host),
+        (_) => _store.saveCleanup(_id!, core: _core, host: _host),
         finalCleanup:
             terminalCleanup(_core.state) && terminalCleanup(_host.state),
       );

@@ -11,9 +11,11 @@ import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 import 'package:meshcore_link/src/transport/tcp_transport.dart';
 
+import '../../../packages/meshcore_link/test/support/tcp_ownership_fixture.dart';
 import '../tool/device_fixture.dart';
 import '../tool/diagnostic_fixture.dart';
 import '../tool/tcp_fixture.dart';
+import 'diagnostic_admission_test.dart' show ControlledStorage;
 
 enum _Trial { check, lookup, query, start, read, send, accepted, quiet, twice }
 
@@ -203,59 +205,30 @@ void main() {
     expect(evidence.unresolved.map((c) => c.opcode), [0x16, 1]);
   });
 
-  for (final trial in _Trial.values) {
+  const heldTrials = {_Trial.query, _Trial.start, _Trial.send, _Trial.read};
+  final scenarios = [
+    for (final trial in _Trial.values)
+      for (final recordB in [false, if (heldTrials.contains(trial)) true])
+        for (final timing
+            in trial == _Trial.send
+                ? ['queued OK', 'late OK', 'queued ERR', 'late ERR']
+                : [''])
+          (trial, recordB, timing),
+  ];
+  for (final (trial, recordB, timing) in scenarios) {
+    final blocked = heldTrials.contains(trial);
+    final successor = blocked ? (recordB ? 'Start' : 'Check') : 'none';
     test(
-      'Worker correlates ${trial.name} with peer EOF and reopened History',
+      'Worker correlates ${trial.name} $timing B=$successor with peer EOF and reopened History',
       () async {
-        final directory = Directory.systemTemp.createTempSync('attempt-');
-        addTearDown(() => directory.deleteSync(recursive: true));
-        final listener = await OwnedTcpLoopback.bind();
-        addTearDown(listener.close);
-        final port = ReceivePort();
-        addTearDown(port.close);
-        final ready = Completer<void>(), settled = Completer<void>();
-        final released = Completer<ReleaseReport>();
-        var factories = 0, lookups = 0;
-        final target = TcpTarget(
-          host: 'owned.invalid',
-          port: listener.target.port,
+        final owner = await TcpOwnershipFixture.bind();
+        final listener = owner.endpoint;
+        final fixture = await _WorkerFixture.open(
+          listener,
+          lookupFailure: trial == _Trial.lookup,
         );
-        CompanionTransport create(ConnectionTarget selected) {
-          expect(selected, target);
-          factories++;
-          return TcpTransport(
-            target,
-            resolver: (host) async {
-              expect(host, target.host);
-              lookups++;
-              if (trial == _Trial.lookup) throw const TemporaryLookupFailure();
-              return InternetAddress.loopbackIPv4;
-            },
-          );
-        }
-
-        final worker = WorkerDispatcher(
-          WorkerBootstrap(7, directory.path, port.sendPort),
-          createCheckTransport: create,
-          createDiagnosticTransport: create,
-          finish: () {},
-          send: (event) {
-            if (event is ReleaseReport) released.complete(event);
-            if (event is RequestReply) expect(event.error, isNull);
-            if (event is! SnapshotEvent) return;
-            final s = event.snapshot;
-            if (!ready.isCompleted && s.phase == RuntimePhase.ready) {
-              ready.complete();
-            }
-            if (!settled.isCompleted &&
-                s.gate == DeviceGateState.free &&
-                (s.operation?.done == true || s.deviceCheck?.settled == true)) {
-              settled.complete();
-            }
-          },
-        );
-        worker.start();
-        await ready.future.timeout(tcpWatchdog);
+        final worker = fixture.worker;
+        final target = fixture.target;
         final recorded = trial.index >= _Trial.read.index;
         final request = recorded
             ? StartRecordedDiagnostic(4, target, _parameters(trial))
@@ -264,7 +237,7 @@ void main() {
                 target,
                 const DeviceCheckOptions(requestSeconds: 1),
               );
-        worker.receive(RequestEnvelope(7, 91, request));
+        await fixture.submit(request);
         final attempt = worker.attempts.latest!;
         final link = attempt.link;
         expect(
@@ -276,20 +249,78 @@ void main() {
           ),
           (7, 4, 1, 91),
         );
+        CompanionWork? send;
+        QueuedReply? queued;
+        QueuedReply generate() {
+          final reply = owner.generate(
+            send!,
+            timing.endsWith('OK') ? [0] : [1, 4],
+          );
+          owner.enqueue(reply, Owner.a);
+          return reply;
+        }
+
         if (trial != _Trial.lookup) {
           final peer = AppTcpPeer(await listener.accept().timeout(tcpWatchdog));
           await _drive(peer, trial).timeout(tcpWatchdog);
+          if (trial == _Trial.send) {
+            send = owner.beginWork(Owner.a, 0x3e);
+            if (timing.startsWith('queued')) queued = generate();
+          }
           await peer.peer.disconnected.timeout(tcpWatchdog);
         }
-        await settled.future.timeout(tcpWatchdog);
-        worker.receive(const RequestEnvelope(7, 92, ShutdownRuntime()));
-        expect(
-          (await released.future.timeout(tcpWatchdog)).resourcesReleased,
-          isTrue,
-        );
-        await listener.close();
+        await fixture.settle();
+        if (blocked) {
+          expect(link.resources[LinkResource.lease], ReleaseState.released);
+          final before = fixture.counts;
+          final outcome = attempt.terminalOperation;
+          if (send != null) expect(owner.isQuiescent, isFalse);
+          await fixture.refuse(
+            recordB,
+            CoordinationFault.commandPathUnverified,
+          );
+          expect(fixture.counts, before);
+          if (send != null) {
+            final usb = UsbSerialTarget(portPath: 'fixture-only');
+            await fixture.submit(
+              recordB
+                  ? StartRecordedDiagnostic(100, usb, _parameters(trial))
+                  : StartDeviceCheck(100, usb, const DeviceCheckOptions()),
+              CoordinationFault.commandPathUnverified,
+            );
+            expect(fixture.counts, before);
+            await owner.write(
+              queued ?? generate(),
+              replaceDestination: Owner.b,
+            );
+            expect(owner.audit.last.phase, OwnershipPhase.discarded);
+            expect(owner.isQuiescent, isTrue);
+            expect(attempt.terminalOperation, same(outcome));
+          }
+          expect(fixture.counts, before);
+        }
+        await fixture.shutdown();
         final connected = trial == _Trial.lookup ? 0 : 1;
-        expect((factories, lookups, worker.attempts.requests), (1, 1, 1));
+        expect(
+          (
+            fixture.factories,
+            fixture.lookups,
+            worker.attempts.requests,
+            fixture.storage.records,
+            fixture.other.peers.length,
+          ),
+          (
+            1,
+            1,
+            send != null
+                ? 3
+                : blocked
+                ? 2
+                : 1,
+            recorded ? 1 : 0,
+            0,
+          ),
+        );
         expect(
           (
             worker.attempts.children,
@@ -370,6 +401,12 @@ void main() {
               summary.send!.deviceAcceptanceConfirmed,
               trial != _Trial.send,
             );
+            if (trial == _Trial.send) {
+              expect(
+                summary.send!.commandFailure?.sessionFailure.kind,
+                FailureKind.requestTimeout,
+              );
+            }
             expect(summary.roundTripSucceeded, isFalse);
             expect(link.pongMatches, 0);
           }
@@ -386,7 +423,7 @@ void main() {
           expect(held.localWriteCompleted, isTrue);
           expect(held.succeeded, isFalse);
         }
-        final reader = await CoreStorage.open(dataDirectory: directory);
+        final reader = await CoreStorage.open(dataDirectory: fixture.directory);
         try {
           final rows = (await reader.history.query()).items;
           expect(rows.map((r) => r.runId), [
@@ -404,5 +441,384 @@ void main() {
         }
       },
     );
+  }
+  _barrierTests();
+  _proofTests();
+}
+
+final class _WorkerFixture {
+  _WorkerFixture(this.storage, this.directory, this.other, this.target);
+  final ControlledStorage storage;
+  final Directory directory;
+  final OwnedTcpLoopback other;
+  final TcpTarget target;
+  late final WorkerDispatcher worker;
+  final _released = Completer<ReleaseReport>();
+  var _settled = Completer<void>();
+  final _pending = <int, Completer<RequestReply>>{};
+  int factories = 0, lookups = 0, _id = 90;
+  WiredProof? Function(WiredRiskRequest)? evidence;
+
+  static Future<_WorkerFixture> open(
+    OwnedTcpLoopback listener, {
+    bool lookupFailure = false,
+    Future<void> Function()? resolving,
+    TcpConnector? connector,
+    Future<void> Function(StreamSubscription<MeshCoreSessionEvent>)?
+    cancelObserver,
+  }) async {
+    final directory = Directory.systemTemp.createTempSync('attempt-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final other = await OwnedTcpLoopback.bind();
+    addTearDown(other.close);
+    final port = ReceivePort();
+    addTearDown(port.close);
+    final ready = Completer<void>();
+    final fixture = _WorkerFixture(
+      ControlledStorage(await CoreStorage.open(dataDirectory: directory)),
+      directory,
+      other,
+      TcpTarget(host: 'owned.invalid', port: listener.target.port),
+    );
+    CompanionTransport create(ConnectionTarget selected) {
+      fixture.factories++;
+      expect(selected, anyOf(fixture.target, other.target));
+      return TcpTransport(
+        selected as TcpTarget,
+        connector: connector,
+        resolver: (host) async {
+          fixture.lookups++;
+          expect(host, selected.host);
+          await resolving?.call();
+          if (lookupFailure && fixture.lookups == 1) {
+            throw const TemporaryLookupFailure();
+          }
+          return InternetAddress.loopbackIPv4;
+        },
+      );
+    }
+
+    fixture.worker = WorkerDispatcher(
+      WorkerBootstrap(7, directory.path, port.sendPort),
+      createCheckTransport: create,
+      createDiagnosticTransport: create,
+      cancelCheckObserver: cancelObserver,
+      wiredEvidence: (request) => fixture.evidence?.call(request),
+      openStorage: (_) async => fixture.storage,
+      finish: () {},
+      send: (event) {
+        if (event is ReleaseReport) fixture._released.complete(event);
+        if (event is RequestReply) {
+          fixture._pending.remove(event.id)?.complete(event);
+        }
+        if (event is! SnapshotEvent) return;
+        final s = event.snapshot;
+        if (!ready.isCompleted && s.phase == RuntimePhase.ready) {
+          ready.complete();
+        }
+        if (!fixture._settled.isCompleted &&
+            s.gate == DeviceGateState.free &&
+            (s.operation?.done == true || s.deviceCheck?.settled == true)) {
+          fixture._settled.complete();
+        }
+      },
+    );
+    fixture.worker.start();
+    await ready.future.timeout(tcpWatchdog);
+    return fixture;
+  }
+
+  Future<void> submit(
+    RuntimeRequest request, [
+    CoordinationFault? failure,
+  ]) async {
+    final reply = _pending[++_id] = Completer<RequestReply>();
+    worker.receive(RequestEnvelope(7, _id, request));
+    final result = await reply.future.timeout(tcpWatchdog);
+    if (failure == null) {
+      expect(result.error, isNull);
+    } else {
+      expect(result.error?.host, failure);
+    }
+  }
+
+  Future<void> refuse(bool record, CoordinationFault fault) => submit(
+    record
+        ? StartRecordedDiagnostic(_id, other.target, _parameters(_Trial.send))
+        : StartDeviceCheck(_id, other.target, const DeviceCheckOptions()),
+    fault,
+  );
+
+  (int, int, int, int, int, int, int, int) get counts => (
+    worker.attempts.children,
+    factories,
+    lookups,
+    other.peers.length,
+    storage.records,
+    storage.resolves,
+    worker.attempts.latest!.link.submissions,
+    worker.attempts.latest!.link.datagrams,
+  );
+
+  Future<void> settle() async {
+    await _settled.future.timeout(tcpWatchdog);
+    _settled = Completer<void>();
+  }
+
+  Future<void> shutdown() async {
+    worker.receive(RequestEnvelope(7, ++_id, const ShutdownRuntime()));
+    expect(
+      (await _released.future.timeout(tcpWatchdog)).resourcesReleased,
+      isTrue,
+    );
+    await other.close();
+  }
+}
+
+void _barrierTests() {
+  for (final barrier in ['resolver', 'transfer', 'close and observer']) {
+    test('Worker holds the lease through $barrier', () async {
+      final listener = await OwnedTcpLoopback.bind();
+      addTearDown(listener.close);
+      final entered = Completer<void>(), resume = Completer<void>();
+      final observer = Completer<void>(), allowCancel = Completer<void>();
+      late _HeldSocket socket;
+      var canceled = 0;
+      final fixture = await _WorkerFixture.open(
+        listener,
+        resolving: barrier == 'resolver'
+            ? () async {
+                entered.complete();
+                await resume.future;
+                throw const TemporaryLookupFailure();
+              }
+            : null,
+        connector: (host, port) async {
+          final task = await RawSocket.startConnect(host, port);
+          return TcpConnectionTask(
+            socket: task.socket.then((raw) async {
+              socket = _HeldSocket(raw);
+              if (barrier == 'transfer') {
+                entered.complete();
+                await resume.future;
+              }
+              return socket;
+            }),
+            cancel: () {
+              canceled++;
+            },
+          );
+        },
+        cancelObserver: (subscription) async {
+          observer.complete();
+          await allowCancel.future;
+          await subscription.cancel();
+        },
+      );
+      await fixture.submit(
+        StartDeviceCheck(4, fixture.target, const DeviceCheckOptions()),
+      );
+      final link = fixture.worker.attempts.latest!.link;
+      Future<void> bothBlocked() async {
+        final before = fixture.counts;
+        expect(fixture.worker.gate.state, DeviceGateState.occupied);
+        for (final record in [false, true]) {
+          await fixture.refuse(record, CoordinationFault.deviceBusy);
+          expect(fixture.counts, before);
+        }
+      }
+
+      if (barrier == 'close and observer') {
+        final peer = AppTcpPeer(await listener.accept().timeout(tcpWatchdog));
+        await peer.initialize();
+        await socket.closing.future.timeout(tcpWatchdog);
+        expect(link.resources[LinkResource.socket], ReleaseState.releasing);
+        await bothBlocked();
+        socket.allowClose.complete();
+        await peer.expectEof([0x16, 1]);
+      } else {
+        await entered.future.timeout(tcpWatchdog);
+        await fixture.submit(const CancelDeviceCheck(7, 4));
+        await bothBlocked();
+        resume.complete();
+        if (barrier == 'transfer') {
+          await socket.closing.future.timeout(tcpWatchdog);
+          expect(canceled, 1);
+          socket.allowClose.complete();
+        }
+      }
+      await observer.future.timeout(tcpWatchdog);
+      expect(
+        link.resources[LinkResource.checkObserver],
+        ReleaseState.releasing,
+      );
+      await bothBlocked();
+      allowCancel.complete();
+      await fixture.settle();
+      await fixture.shutdown();
+      if (barrier != 'resolver') {
+        expect((socket.closes, socket.completed), (1, 1));
+      }
+      expect(fixture.counts, (
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        barrier == 'close and observer' ? 2 : 0,
+        0,
+      ));
+    });
+  }
+}
+
+void _proofTests() {
+  for (final mode in ['independent', 'quiescent', 'unsubmitted']) {
+    test('Only a fresh explicit request starts the $mode successor', () async {
+      final owner = await TcpOwnershipFixture.bind();
+      final listener = owner.endpoint;
+      CompanionWork? delayed;
+      final isolated = mode == 'independent';
+      final lookup = mode == 'unsubmitted';
+      final fixture = await _WorkerFixture.open(
+        listener,
+        lookupFailure: lookup,
+      );
+      final worker = fixture.worker;
+      await fixture.submit(
+        isolated
+            ? StartRecordedDiagnostic(
+                4,
+                fixture.target,
+                _parameters(_Trial.send),
+              )
+            : StartDeviceCheck(4, fixture.target, const DeviceCheckOptions()),
+      );
+      if (!lookup) {
+        final peer = AppTcpPeer(await listener.accept().timeout(tcpWatchdog));
+        await _drive(
+          peer,
+          isolated ? _Trial.send : _Trial.check,
+        ).timeout(tcpWatchdog);
+        if (isolated) delayed = owner.beginWork(Owner.a, 0x3e);
+        await peer.peer.disconnected.timeout(tcpWatchdog);
+      }
+      await fixture.settle();
+      final a = worker.attempts.latest!;
+      final destination = isolated ? fixture.other : listener;
+      final target = isolated ? fixture.other.target : fixture.target;
+      const clock = ProcessCompanionDeadlineClock();
+      if (!lookup) {
+        final before = fixture.counts;
+        await fixture.submit(
+          StartDeviceCheck(5, target, const DeviceCheckOptions()),
+          CoordinationFault.commandPathUnverified,
+        );
+        // Both listeners and all synthetic handlers are owned by this test.
+        // A's pending send remains on A in the independent case. In the
+        // sequential case both Check replies and EOF have been observed.
+        final observed = clock.now();
+        fixture.evidence = (request) =>
+            request.source == fixture.target && request.target == target
+            ? WiredProof(
+                runtime: 7,
+                source: fixture.target,
+                target: target,
+                revision: a.lease,
+                observedAt: observed,
+                validUntil: observed + tcpWatchdog,
+                isolated: isolated,
+              )
+            : null;
+        expect(fixture.counts, before);
+      } else {
+        expect(a.link.submissions, 0);
+      }
+      final ping = mode == 'quiescent';
+      await fixture.submit(
+        ping
+            ? StartRecordedDiagnostic(6, target, _parameters(_Trial.accepted))
+            : StartDeviceCheck(6, target, const DeviceCheckOptions()),
+      );
+      final b = worker.attempts.latest!;
+      final peer = AppTcpPeer(await destination.accept().timeout(tcpWatchdog));
+      if (delayed != null) {
+        await peer.expectQuery();
+        final oldReply = owner.generate(delayed, [0]);
+        owner.enqueue(oldReply, Owner.a);
+        await owner.write(oldReply);
+        expect(owner.audit.last.phase, OwnershipPhase.discarded);
+        expect(b.terminalCheck, isNull);
+        expect(b.link.submissions, 1);
+        await peer.reply(fixtureDeviceInfo());
+        expect((await peer.peer.nextFrame().timeout(tcpWatchdog)).first, 1);
+        await peer.reply(fixtureSelfInfo());
+      } else {
+        await _drive(
+          peer,
+          ping ? _Trial.accepted : _Trial.check,
+        ).timeout(tcpWatchdog);
+      }
+      await peer.peer.disconnected.timeout(tcpWatchdog);
+      await fixture.settle();
+      if (ping) {
+        expect(
+          (b.operation!.summary! as PingSummary)
+              .send!
+              .deviceAcceptanceConfirmed,
+          isTrue,
+        );
+      } else {
+        expect(b.checkSucceeded, isTrue);
+      }
+      if (isolated) {
+        final sources = <ConnectionTarget?>{};
+        final observed = clock.now();
+        fixture.evidence = (request) {
+          sources.add(request.source);
+          // B has quiesced. This does not account for A's pending handler.
+          if (request.source != target) return null;
+          return WiredProof(
+            runtime: 7,
+            source: target,
+            target: fixture.target,
+            revision: b.lease,
+            observedAt: observed,
+            validUntil: observed + tcpWatchdog,
+            isolated: false,
+          );
+        };
+        await fixture.submit(
+          StartDeviceCheck(7, fixture.target, const DeviceCheckOptions()),
+          CoordinationFault.commandPathUnverified,
+        );
+        expect(sources, {fixture.target, target});
+        expect(a.link.commands.last.disposition, CommandDisposition.unresolved);
+      }
+      await fixture.shutdown();
+      expect(
+        (
+          worker.attempts.children,
+          fixture.factories,
+          fixture.lookups,
+          fixture.storage.records,
+        ),
+        (2, 2, 2, lookup ? 0 : 1),
+      );
+      expect(
+        (listener.peers.length, fixture.other.peers.length),
+        (ping ? 2 : 1, isolated ? 1 : 0),
+      );
+      final reader = await CoreStorage.open(dataDirectory: fixture.directory);
+      try {
+        expect((await reader.history.query()).items.map((r) => r.runId), [
+          if (isolated) a.recording!.runId,
+          if (ping) b.recording!.runId,
+        ]);
+      } finally {
+        await reader.close();
+      }
+    });
   }
 }

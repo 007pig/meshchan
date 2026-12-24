@@ -5,12 +5,334 @@ import 'package:fake_async/fake_async.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 import 'package:test/test.dart';
 
+import 'support/fake_companion_transport.dart';
 import 'support/session_test_support.dart';
 
 const second = Duration(seconds: 1);
 const epoch = Duration(days: 3);
 
 void main() {
+  for (final failClose in [false, true]) {
+    test('USB exposes inner expiry before open failClose=$failClose', () async {
+      final transport = _ExpiringTransport();
+      transport.clock.nowAt += second;
+      final failure = StateError('Close failed');
+      if (failClose) transport.inner.closing = () => Future.error(failure);
+      final evidence = LinkEvidence();
+      final session = MeshCoreSession(
+        transport: UsbInitializationTransport(transport),
+        evidence: evidence,
+      );
+      await expectLater(
+        session.connect(),
+        throwsA(isA<MeshCoreSessionFailure>()),
+      );
+      expect(transport.inner.openCount, 0);
+      expect(session.lastFailure?.cause, same(transport.expiry));
+      expect(transport.inner.closeCount, 1);
+      if (failClose) {
+        await expectLater(
+          session.close(),
+          throwsA(
+            isA<MeshCoreSessionFailure>()
+                .having(
+                  (error) => error.kind,
+                  'kind',
+                  MeshCoreSessionFailureKind.cleanup,
+                )
+                .having((error) => error.cause, 'cause', same(failure)),
+          ),
+        );
+      } else {
+        await session.close();
+      }
+      expect(transport.inner.closeCount, 1);
+      expect(
+        evidence.resources[LinkResource.transport],
+        failClose ? ReleaseState.failed : ReleaseState.released,
+      );
+    });
+  }
+
+  for (final appStart in [false, true]) {
+    test('USB skips extra query at inner cutoff appStart=$appStart', () {
+      fakeAsync((async) {
+        final transport = _ExpiringTransport();
+        final receipt = Completer<void>();
+        final writes = appStart ? 3 : 1;
+        transport.inner.sending = (_, index) =>
+            index == writes - 1 ? receipt.future : Future.value();
+        final evidence = LinkEvidence();
+        final session = MeshCoreSession(
+          transport: UsbInitializationTransport(transport),
+          evidence: evidence,
+        );
+        final connecting = Outcome(session.connect());
+        async.flushMicrotasks();
+        if (appStart) {
+          transport.inner.receive(deviceInfo());
+          transport.inner.receive(deviceInfo());
+          async.flushMicrotasks();
+        }
+        expect(transport.inner.sent, hasLength(writes));
+        // The receipt runs before the access timer gets a turn.
+        transport.clock.nowAt += second;
+        receipt.complete();
+        async.flushMicrotasks();
+        expect(transport.inner.sent, hasLength(writes));
+        expect(evidence.commands, hasLength(writes));
+        expect(evidence.commands.last.localWriteCompleted, isTrue);
+        expect(connecting.error, isA<MeshCoreSessionFailure>());
+        expect(session.lastFailure?.cause, same(transport.expiry));
+        expect(transport.inner.closeCount, 1);
+        expect(transport.clock.timers.single.isActive, isFalse);
+      });
+    });
+  }
+
+  test('USB keeps the inner access timer active while idle', () {
+    fakeAsync((async) {
+      final transport = _ExpiringTransport();
+      final session = MeshCoreSession(
+        transport: UsbInitializationTransport(transport),
+      );
+      final connected = Outcome(session.connect());
+      async.flushMicrotasks();
+      transport.inner.receive(deviceInfo());
+      transport.inner.receive(deviceInfo());
+      async.flushMicrotasks();
+      transport.inner.receive(selfInfo());
+      transport.inner.receive(deviceInfo());
+      async.flushMicrotasks();
+      expect(connected.value, isNotNull);
+      transport.clock.nowAt += second;
+      transport.clock.timers.single.fire();
+      async.flushMicrotasks();
+      expect(session.lastFailure?.cause, same(transport.expiry));
+      expect(transport.inner.closeCount, 1);
+    });
+  });
+
+  test('access expiry during timer setup prevents open', () {
+    fakeAsync((async) {
+      final transport = _ExpiringTransport();
+      transport.clock.advanceOnSchedule = second;
+      final session = MeshCoreSession(transport: transport);
+      final connecting = Outcome(session.connect());
+      async.flushMicrotasks();
+      expect(transport.inner.openCount, 0);
+      expect(transport.inner.sent, isEmpty);
+      expect(connecting.error, isA<MeshCoreSessionFailure>());
+      expect(session.lastFailure?.cause, same(transport.expiry));
+    });
+  });
+
+  test(
+    'access expiry during open prevents DEVICE_QUERY without a timer wake',
+    () {
+      fakeAsync((async) {
+        final transport = _ExpiringTransport();
+        final opened = Completer<void>();
+        transport.inner.opening = () => opened.future;
+        final evidence = LinkEvidence();
+        final session = MeshCoreSession(
+          transport: transport,
+          evidence: evidence,
+        );
+        final connecting = Outcome(session.connect());
+        expect(transport.inner.openCount, 1);
+        transport.clock.nowAt += second;
+        opened.complete();
+        async.flushMicrotasks();
+        expect(transport.inner.sent, isEmpty);
+        expect(evidence.submissions, 0);
+        expect(evidence.unresolvedCount, 0);
+        expect(connecting.error, isA<MeshCoreSessionFailure>());
+        expect(session.lastFailure?.cause, same(transport.expiry));
+        expect(transport.inner.closeCount, 1);
+        expect(transport.clock.timers.single.isActive, isFalse);
+      });
+    },
+  );
+
+  for (final expired in [false, true]) {
+    test('paused inbox checks access before acquisition expired=$expired', () {
+      fakeAsync((async) {
+        final transport = _ExpiringTransport();
+        final evidence = LinkEvidence();
+        final session = transport.connectReady(async, evidence);
+        final receiver = session.createReception(duration: second);
+        final subscription = receiver.entries.listen((_) {})..pause();
+        final done = Outcome(receiver.done);
+        // Neither the access timer nor a first read can enforce this check.
+        transport.clock.nowAt = transport.accessDeadline.cutoff;
+        if (!expired) transport.clock.nowAt -= const Duration(microseconds: 1);
+        final started = Outcome(receiver.start());
+        async.flushMicrotasks();
+        expect(started.done, isTrue);
+        expect(
+          evidence.resources[LinkResource.inbox],
+          expired ? ReleaseState.unused : ReleaseState.acquired,
+        );
+        if (expired) {
+          expect(started.error, isA<StateError>());
+          expect(done.value!.reason, MeshCoreReceptionStopReason.startRejected);
+          expect(session.lastFailure?.cause, same(transport.expiry));
+        } else {
+          expect(started.error, isNull);
+          expect(done.done, isFalse);
+        }
+        Outcome(subscription.cancel());
+        Outcome(session.close());
+        async.flushMicrotasks();
+        expect(done.value!.dispatchedReads, 0);
+        expect(transport.inner.sent, hasLength(2));
+        expect(transport.inner.closeCount, 1);
+        expect(transport.clock.timers.single.isActive, isFalse);
+      });
+    });
+  }
+
+  for (final pending in [false, true]) {
+    for (final expired in [false, true]) {
+      test(
+        'inbox delivery checks access pending=$pending expired=$expired',
+        () {
+          fakeAsync((async) {
+            final transport = _ExpiringTransport();
+            final evidence = LinkEvidence(exclusive: true);
+            final session = transport.connectReady(async, evidence);
+            final events = <MeshCoreSessionEvent>[];
+            session.events.listen(events.add);
+            final receiver = session.createReception(
+              duration: second * 5,
+              maxEntries: 1,
+            );
+            final entries = <CompanionResponse>[];
+            receiver.entries.listen(entries.add);
+            final done = Outcome(receiver.done);
+            Outcome(receiver.start());
+            async.flushMicrotasks();
+            final read = evidence.commands.last;
+            expect(read.opcode, 0x0a);
+            if (!pending) {
+              transport.inner.receive([0x0a]);
+              async.flushMicrotasks();
+              expect(read.succeeded, isTrue);
+            }
+            // Leave the access timer dormant until after the synchronous frame.
+            transport.clock.nowAt =
+                epoch +
+                second -
+                (expired ? Duration.zero : const Duration(microseconds: 1));
+            transport.inner.receive(datagram([1]));
+            async.flushMicrotasks();
+            expect(entries, hasLength(expired ? 0 : 1));
+            expect(done.value!.publishedEntries, entries.length);
+            expect(
+              events.whereType<MeshCoreSessionUnassociatedResponse>(),
+              hasLength(!pending && !expired ? 1 : 0),
+            );
+            expect(transport.inner.sent, hasLength(3));
+            expect(read.responseObserved, isTrue);
+            expect(
+              read.disposition,
+              pending && expired
+                  ? CommandDisposition.unresolved
+                  : CommandDisposition.response,
+            );
+            if (expired) {
+              expect(session.lastFailure?.cause, same(transport.expiry));
+              expect(session.state, MeshCoreSessionState.failed);
+            } else {
+              expect(session.state, MeshCoreSessionState.ready);
+            }
+            final closed = Outcome(session.close());
+            async.flushMicrotasks();
+            expect(closed.done, isTrue);
+            expect(transport.inner.closeCount, 1);
+            expect(transport.clock.timers.single.isActive, isFalse);
+          });
+        },
+      );
+    }
+  }
+
+  for (final expired in [false, true]) {
+    test('early reply requires timely access receipt expired=$expired', () {
+      fakeAsync((async) {
+        final transport = _ExpiringTransport();
+        final evidence = LinkEvidence(exclusive: true);
+        final session = transport.connectReady(async, evidence);
+        final receipt = Completer<void>();
+        transport.inner.sending = (_, _) => receipt.future;
+        final read = Outcome(session.readNextMessage());
+        async.flushMicrotasks();
+        transport.inner.receive([0x0a]);
+        final command = evidence.commands.last;
+        expect(command.responseObserved, isTrue);
+        expect(read.done, isFalse);
+        transport.clock.nowAt = transport.accessDeadline.cutoff;
+        if (!expired) transport.clock.nowAt -= const Duration(microseconds: 1);
+        receipt.complete();
+        async.flushMicrotasks();
+        expect(read.done, isTrue);
+        expect(command.localWriteCompleted, isTrue);
+        expect(command.succeeded, !expired);
+        expect(
+          command.disposition,
+          expired ? CommandDisposition.unresolved : CommandDisposition.response,
+        );
+        expect(evidence.unresolvedCount, expired ? 1 : 0);
+        if (expired) expect(session.lastFailure?.cause, same(transport.expiry));
+        Outcome(session.close());
+        async.flushMicrotasks();
+      });
+    });
+
+    test('queued read checks access at dispatch expired=$expired', () {
+      fakeAsync((async) {
+        final transport = _ExpiringTransport();
+        final evidence = LinkEvidence(exclusive: true);
+        final session = transport.connectReady(async, evidence);
+        final first = Outcome(session.readNextMessage());
+        final secondRead = Outcome(session.readNextMessage());
+        async.flushMicrotasks();
+        expect(transport.inner.sent, hasLength(3));
+        transport.inner.receive([0x0a]);
+        // The first reply schedules the queued read in a separate microtask.
+        transport.clock.nowAt =
+            epoch +
+            second -
+            (expired ? Duration.zero : const Duration(microseconds: 1));
+        async.flushMicrotasks();
+        expect(first.value, isNotNull);
+        expect(transport.inner.sent, hasLength(expired ? 3 : 4));
+        if (expired) {
+          expect(
+            (secondRead.error as MeshCoreSessionCommandFailure).dispatched,
+            isFalse,
+          );
+          expect(session.lastFailure?.cause, same(transport.expiry));
+          expect(
+            evidence.commands.last.disposition,
+            CommandDisposition.unsubmitted,
+          );
+        } else {
+          transport.inner.receive([0x0a]);
+          async.flushMicrotasks();
+          expect(secondRead.value, isNotNull);
+        }
+        expect(evidence.unresolvedCount, 0);
+        final closed = Outcome(session.close());
+        async.flushMicrotasks();
+        expect(closed.done, isTrue);
+        expect(transport.inner.closeCount, 1);
+        expect(transport.clock.timers.single.isActive, isFalse);
+      });
+    });
+  }
+
   test('open uses the explicit absolute cutoff and rejects late Ready', () {
     fakeAsync((microtasks) {
       final h = _Harness(microtasks, initialization: second * 31);
@@ -551,6 +873,37 @@ final class _Harness {
     expect(closing.error, isNull);
     expect(clock.timers.where((timer) => timer.isActive), isEmpty);
   }
+}
+
+// No transport-level guard or per-command deadline support.
+final class _ExpiringTransport implements ExpiringCompanionTransport {
+  final inner = FakeCompanionTransport();
+  final clock = _ManualClock();
+  final expiry = StateError('Access expired');
+
+  MeshCoreSession connectReady(FakeAsync async, LinkEvidence evidence) {
+    final session = MeshCoreSession(transport: this, evidence: evidence);
+    final connected = Outcome(session.connect());
+    async.flushMicrotasks();
+    inner.receive(deviceInfo());
+    async.flushMicrotasks();
+    inner.receive(selfInfo());
+    async.flushMicrotasks();
+    expect(connected.value, isNotNull);
+    return session;
+  }
+
+  @override
+  CompanionAccessDeadline get accessDeadline =>
+      (clock: clock, cutoff: epoch + second, error: expiry);
+  @override
+  Stream<Uint8List> get frames => inner.frames;
+  @override
+  Future<void> open() => inner.open();
+  @override
+  Future<void> sendFrame(Uint8List content) => inner.sendFrame(content);
+  @override
+  Future<void> close() => inner.close();
 }
 
 final class _DeadlineTransport implements DeadlineCompanionTransport {

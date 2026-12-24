@@ -225,6 +225,7 @@ abstract class _DiagnosticTask<R extends DiagnosticTaskResult> {
   }
 
   bool _readyToCommit() {
+    session.checkAccessDeadline();
     if (!_check()) return false;
     if (session.state != MeshCoreSessionState.ready) {
       _finish(

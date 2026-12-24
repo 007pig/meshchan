@@ -46,6 +46,7 @@ final class ControlledStorage implements CoreStorage {
 
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -57,6 +58,7 @@ final class ControlledStorage implements CoreStorage {
     final result =
         operation ??
         inner.record(
+          beforeRegistration: beforeRegistration,
           evidence: evidence,
           parameters: parameters,
           appVersion: appVersion,
@@ -79,11 +81,14 @@ final class _AdmissionDispatcher {
     ControlledStorage storage,
     String path, {
     required List<SerialPortDescription> Function() enumeratePorts,
-    required CompanionTransportFactory createCheckTransport,
-    required CompanionTransportFactory createDiagnosticTransport,
+    required DeviceFixtureTransport Function(ConnectionTarget)
+    createCheckTransport,
+    required DeviceFixtureTransport Function(ConnectionTarget)
+    createDiagnosticTransport,
   }) {
     worker = WorkerDispatcher(
       WorkerBootstrap(1, path, _port.sendPort),
+      wiredEvidence: _peers.evidence,
       send: (event) {
         if (event is SnapshotEvent) _snapshots.add(event.snapshot);
         if (event is RequestReply) {
@@ -95,8 +100,10 @@ final class _AdmissionDispatcher {
       finish: () {},
       openStorage: (_) async => storage,
       enumeratePorts: enumeratePorts,
-      createCheckTransport: createCheckTransport,
-      createDiagnosticTransport: createDiagnosticTransport,
+      createCheckTransport: (target) =>
+          _peers.track(target, createCheckTransport(target)),
+      createDiagnosticTransport: (target) =>
+          _peers.track(target, createDiagnosticTransport(target)),
     );
     addTearDown(() async {
       await _snapshots.close();
@@ -104,6 +111,7 @@ final class _AdmissionDispatcher {
     });
   }
 
+  final _peers = ScriptedPeerOwner();
   final _port = ReceivePort();
   final _snapshots = StreamController<RuntimeSnapshot>.broadcast();
   final _release = Completer<ReleaseReport>();
@@ -120,6 +128,7 @@ final class _AdmissionDispatcher {
   }
 
   RequestReply send(RuntimeRequest request, {int generation = 1, int? id}) {
+    _peers.observe();
     _reply = null;
     worker.receive(RequestEnvelope(generation, id ?? ++_lastId, request));
     return _reply!;
@@ -636,7 +645,7 @@ void main() {
     }
     await inner.profiles.delete(profile.id);
     final attempts = dispatcher.worker.attempts.retained;
-    expect(attempts.first.terminalOperation, isNull);
+    expect(attempts.first.terminalOperation!.summary, same(firstSummary));
     expect(attempts.first.recording!.logicalSummary, same(firstSummary));
     expect(attempts.first.link.commands, isEmpty);
     expect(
@@ -845,9 +854,17 @@ void main() {
               operation.cleanupSave!.state,
               RecordingSaveState.notAttempted,
             );
+          case 'cancel before record returns':
+            // The public call ran, but the transaction has not inserted a row.
+            expect(storage.records, 1);
+            expect(
+              operation.registration!.state,
+              RecordingSaveState.notAttempted,
+            );
+            expect(operation.logical, isNull);
+            expect(operation.resourcesReleased, isTrue);
           case 'cancel after durable registration':
           case 'cancel during commit':
-          case 'cancel before record returns':
             expect(storage.records, 1);
             expect(operation.registration!.state, RecordingSaveState.committed);
             expect(operation.logical, LogicalReason.canceled);
@@ -867,6 +884,11 @@ void main() {
         expect(child.link.resources[LinkResource.lease], ReleaseState.released);
         final recording = child.recording!;
         await dispatcher.shutdown();
+        if (mode == 'cancel before record returns') {
+          expect(recording.saves, isEmpty);
+          expect(recording.runId, isNull);
+          expect(await fixture.ids(await fixture.open()), isEmpty);
+        }
         if (mode == 'cancel after durable registration') {
           expect(child.factoryCalls, 0);
           expect(recording.logicalReason, LogicalReason.canceled);

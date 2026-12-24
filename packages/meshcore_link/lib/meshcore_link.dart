@@ -89,7 +89,8 @@ export 'src/session/meshcore_session.dart'
         MeshCoreSessionStateChanged,
         MeshCoreSessionUnassociatedResponse,
         MeshCoreSessionFailed;
-export 'src/transport/companion_transport.dart' show CompanionTransport;
+export 'src/transport/companion_transport.dart'
+    show CompanionTransport, GuardedCompanionTransport;
 export 'src/transport/companion_deadline.dart'
     show
         CompanionDeadlineKind,
@@ -97,6 +98,9 @@ export 'src/transport/companion_deadline.dart'
         CompanionDeadlineExpired,
         CompanionTransportDisconnected,
         CompanionDeadlineClock,
+        CompanionAccessDeadline,
+        ExpiringCompanionTransport,
+        LayeredCompanionTransport,
         ProcessCompanionDeadlineClock,
         CompanionCommandDisposition,
         DeadlineCompanionTransport;
@@ -112,4 +116,4 @@ export 'src/transport/serial_transport.dart'
         SerialTransportFailureKind,
         UsbInitializationTransport,
         createUsbCompanionTransport;
-export 'src/link_evidence.dart';
+export 'src/link_evidence.dart' hide beginGuardedWrite;

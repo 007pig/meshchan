@@ -84,6 +84,46 @@ Uint8List fixtureSelfInfo() => Uint8List.fromList([
   ...utf8.encode('Fixture node'),
 ]);
 
+/// The scripted handlers execute synchronously and own a private response
+/// stream and inbox per factory call. A closed instance has no deferred
+/// handler and cannot enqueue anything into the next instance.
+final class ScriptedPeerOwner {
+  final _instances = <ConnectionTarget, DeviceFixtureTransport>{};
+  final _retired = <ConnectionTarget, Duration>{};
+
+  DeviceFixtureTransport track(
+    ConnectionTarget target,
+    DeviceFixtureTransport instance,
+  ) {
+    _instances[target] = instance;
+    _retired.remove(target);
+    return instance;
+  }
+
+  void observe() {
+    for (final entry in _instances.entries) {
+      final peer = entry.value;
+      if (!peer.failClose && peer.received.isClosed && peer.closes == 1) {
+        _retired[entry.key] = const ProcessCompanionDeadlineClock().now();
+      }
+    }
+  }
+
+  WiredProof? evidence(WiredRiskRequest request) {
+    final at = _retired[request.source];
+    if (at == null) return null;
+    return WiredProof(
+      runtime: request.runtime,
+      source: request.source,
+      target: request.target,
+      revision: request.revision,
+      observedAt: at,
+      validUntil: at + const Duration(minutes: 1),
+      isolated: false,
+    );
+  }
+}
+
 enum DeviceFixtureControl { release, releaseProfileAck }
 
 final class DeviceFixtureFact {
@@ -107,8 +147,10 @@ void Function(WorkerBootstrap) deviceFixtureEntry(
   final heldReplies = <RequestReply>[];
   RequestReply? profileReply;
   bool profileHeld = false;
+  final peers = ScriptedPeerOwner();
   final dispatcher = WorkerDispatcher(
     bootstrap,
+    wiredEvidence: peers.evidence,
     send: (event) {
       if (holdProfileCreate &&
           !profileHeld &&
@@ -131,8 +173,10 @@ void Function(WorkerBootstrap) deviceFixtureEntry(
       SerialPortDescription(path: ' fixture A ', transport: 'USB'),
       SerialPortDescription(path: 'fixture B', warning: 'Metadata unavailable'),
     ],
-    createCheckTransport: (_) =>
-        DeviceFixtureTransport(closeBarrier: release, failClose: failClose),
+    createCheckTransport: (target) => peers.track(
+      target,
+      DeviceFixtureTransport(closeBarrier: release, failClose: failClose),
+    ),
   );
   commands.listen((message) {
     if (message == DeviceFixtureControl.releaseProfileAck) {
@@ -146,6 +190,7 @@ void Function(WorkerBootstrap) deviceFixtureEntry(
         bootstrap.events.send(reply);
       }
     } else {
+      peers.observe();
       dispatcher.receive(message);
     }
   });

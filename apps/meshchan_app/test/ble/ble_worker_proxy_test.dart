@@ -9,6 +9,8 @@ import 'package:meshchan_app/ble/ble_worker_proxy.dart';
 import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
+import '../../tool/device_fixture.dart' show fixtureDeviceInfo, fixtureSelfInfo;
+
 void main() {
   test('construction and close before Open send no attempt messages', () async {
     final fixture = _Fixture();
@@ -492,6 +494,193 @@ void main() {
     fixture.replyRelease(close, BleBridgeReleaseFact.released);
     await session.close();
   });
+
+  test(
+    'a BLE reply at evidence expiry leaves the dispatched write uncertain',
+    () async {
+      final fixture = _Fixture();
+      final cutoff = fixture.clock.now() + const Duration(seconds: 1);
+      final proxy = await fixture.proxy(evidenceCutoff: cutoff);
+      final received = Completer<Object>();
+      proxy.frames.listen(received.complete, onError: received.complete);
+      final open = await fixture.open(proxy);
+      final sending = proxy.sendFrameBefore(
+        Uint8List.fromList([0x16, 3]),
+        deadline: fixture.deadline(CompanionDeadlineKind.request),
+        commandId: 1,
+      );
+      final write = await fixture.nextOrdered<BleBridgeWrite>();
+      open.replies.send(fixture.writeResult(open, write));
+      await sending;
+      fixture.clock.current = cutoff;
+      open.replies.send(
+        BleBridgeFrame(
+          runtime: open.runtime,
+          attempt: open.attempt,
+          nativeGeneration: _native,
+          sequence: 3,
+          frame: 1,
+          bytes: Uint8List.fromList([0]),
+        ),
+      );
+      expect(
+        await received.future,
+        isA<BleBridgeTransportException>().having(
+          (e) => e.failure,
+          'failure',
+          BleBridgeFailure.evidenceExpired,
+        ),
+      );
+      await fixture.release(proxy);
+      expect(fixture.settlements, [
+        (write.write, BlePathWriteDisposition.uncertain),
+      ]);
+    },
+  );
+
+  for (final (expired, afterReceipt) in [
+    (false, false),
+    (true, false),
+    (true, true),
+  ]) {
+    test(
+      'SelfInfo precedes APP_START receipt expired=$expired afterReceipt=$afterReceipt',
+      () async {
+        final fixture = _Fixture();
+        final cutoff = fixture.clock.now() + const Duration(seconds: 1);
+        final proxy = await fixture.proxy(evidenceCutoff: cutoff);
+        final evidence = LinkEvidence(exclusive: true);
+        final session = MeshCoreSession(transport: proxy, evidence: evidence);
+        final connecting = session.connect().then<Object>(
+          (info) => info,
+          onError: (Object error) => error,
+        );
+        final open = await fixture.nextOrdered<BleBridgeOpen>();
+        fixture.ready(open);
+        Future<void> reply(int frame, Uint8List bytes) async {
+          open.replies.send(
+            BleBridgeFrame(
+              runtime: open.runtime,
+              attempt: open.attempt,
+              nativeGeneration: _native,
+              sequence: frame * 2,
+              frame: frame,
+              bytes: bytes,
+            ),
+          );
+          await fixture.nextOrdered<BleBridgeFrameConsumed>();
+        }
+
+        final query = await fixture.nextOrdered<BleBridgeWrite>();
+        await reply(1, fixtureDeviceInfo());
+        open.replies.send(fixture.writeResult(open, query, sequence: 3));
+        await fixture.nextOrdered<BleBridgeWriteSettled>();
+        final start = await fixture.nextOrdered<BleBridgeWrite>();
+        await reply(2, fixtureSelfInfo());
+        final command = evidence.commands.last;
+        expect(command.responseObserved, isTrue);
+        expect(command.localWriteCompleted, isFalse);
+        fixture.clock.current = expired && !afterReceipt
+            ? cutoff
+            : cutoff - const Duration(microseconds: 1);
+        // Let the proxy accept success, then expire before Session handles it.
+        if (afterReceipt) fixture.clock.advanceAfterRead = cutoff;
+        open.replies.send(fixture.writeResult(open, start, sequence: 5));
+        final result = await connecting;
+        final closing = session.close();
+        final close = await fixture.nextControl<BleBridgeClose>();
+        fixture.replyRelease(close, BleBridgeReleaseFact.released);
+        await closing;
+        expect(command.localWriteCompleted, isTrue);
+        expect(command.localWriteFailed, isFalse);
+        if (expired) {
+          expect(
+            result,
+            isA<MeshCoreSessionFailure>().having(
+              (e) => e.cause,
+              'cause',
+              isA<BleBridgeTransportException>().having(
+                (e) => e.failure,
+                'failure',
+                BleBridgeFailure.evidenceExpired,
+              ),
+            ),
+          );
+          expect(command.disposition, CommandDisposition.unresolved);
+          expect(fixture.settlements.last, (
+            start.write,
+            BlePathWriteDisposition.uncertain,
+          ));
+        } else {
+          expect(result, isA<MeshCoreSessionInfo>());
+          expect(command.disposition, CommandDisposition.response);
+          expect(fixture.settlements.last, (
+            start.write,
+            BlePathWriteDisposition.response,
+          ));
+        }
+      },
+    );
+  }
+
+  for (final expired in [false, true]) {
+    test('BLE ERR attribution after proxy delivery expired=$expired', () async {
+      final fixture = _Fixture();
+      final cutoff = fixture.clock.now() + const Duration(seconds: 1);
+      final proxy = await fixture.proxy(evidenceCutoff: cutoff);
+      final evidence = LinkEvidence(exclusive: true);
+      final session = MeshCoreSession(transport: proxy, evidence: evidence);
+      final connecting = session.connect().then<Object>(
+        (info) => info,
+        onError: (Object error) => error,
+      );
+      final open = await fixture.nextOrdered<BleBridgeOpen>();
+      fixture.ready(open);
+      final write = await fixture.nextOrdered<BleBridgeWrite>();
+      // The proxy accepts the frame just before expiry. Session receives it
+      // synchronously, before a timer or microtask can run.
+      fixture.clock.current = cutoff - const Duration(microseconds: 1);
+      if (expired) fixture.clock.advanceOnRead = cutoff;
+      open.replies.send(
+        BleBridgeFrame(
+          runtime: open.runtime,
+          attempt: open.attempt,
+          nativeGeneration: _native,
+          sequence: 2,
+          frame: 1,
+          bytes: Uint8List.fromList([0x01, 4]),
+        ),
+      );
+      final failure = await connecting as MeshCoreSessionFailure;
+      final close = await fixture.nextControl<BleBridgeClose>();
+      fixture.replyRelease(close, BleBridgeReleaseFact.released);
+      await session.close();
+      final command = evidence.commands.single;
+      expect(command.rejectionObserved, isTrue);
+      if (expired) {
+        expect(command.disposition, CommandDisposition.unresolved);
+        expect(
+          failure.cause,
+          isA<BleBridgeTransportException>().having(
+            (e) => e.failure,
+            'failure',
+            BleBridgeFailure.evidenceExpired,
+          ),
+        );
+        expect(fixture.settlements.single, (
+          write.write,
+          BlePathWriteDisposition.uncertain,
+        ));
+      } else {
+        expect(command.disposition, CommandDisposition.rejected);
+        expect(failure.kind, MeshCoreSessionFailureKind.deviceRejected);
+        expect(fixture.settlements.single, (
+          write.write,
+          BlePathWriteDisposition.response,
+        ));
+      }
+    });
+  }
 
   test('expired evidence fences the first worker Write after Ready', () async {
     final fixture = _Fixture();
@@ -998,9 +1187,22 @@ final class _Fixture {
 // Port delivery and advancement of now are independent of Timer callbacks.
 final class _Clock implements CompanionDeadlineClock {
   Duration current = const Duration(seconds: 100);
+  Duration? advanceAfterRead;
+  Duration? advanceOnRead;
 
   @override
-  Duration now() => current;
+  Duration now() {
+    final reading = current;
+    if (advanceOnRead case final cutoff?) {
+      advanceOnRead = null;
+      current = cutoff;
+    }
+    if (advanceAfterRead case final cutoff?) {
+      advanceAfterRead = null;
+      scheduleMicrotask(() => current = cutoff);
+    }
+    return reading;
+  }
 
   @override
   Timer schedule(Duration delay, void Function() callback) => _DormantTimer();

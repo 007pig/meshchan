@@ -57,7 +57,11 @@ abstract interface class CoreStorage {
   /// transport factory must return a fresh, unused transport and is invoked
   /// only after prepared commits. No port hint authorizes this factory.
   /// Invalid input or a closing handle is rejected before device construction.
+  /// [beforeRegistration] runs synchronously inside the transaction before
+  /// each candidate insert. Throw to decline registration without opening a
+  /// transport. The callback must only consult existing facts.
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -306,6 +310,7 @@ final class StorageHandle implements CoreStorage {
 
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -336,15 +341,17 @@ final class StorageHandle implements CoreStorage {
     // This admission is deliberately outside useDatabase's row classification:
     // all device/host boundaries are observed by the recording coordinator.
     unawaited(
-      recording.run(_db).whenComplete(() {
-        final id = recording.runId;
-        if (id != null) {
-          _pinnedRuns.remove(id);
-          invalidateHistorySelection();
-          requestHistoryMaintenance();
-        }
-        if (--_active == 0) _idle?.complete();
-      }),
+      recording.run(_db, beforeRegistration: beforeRegistration).whenComplete(
+        () {
+          final id = recording.runId;
+          if (id != null) {
+            _pinnedRuns.remove(id);
+            invalidateHistorySelection();
+            requestHistoryMaintenance();
+          }
+          if (--_active == 0) _idle?.complete();
+        },
+      ),
     );
     return recording;
   }

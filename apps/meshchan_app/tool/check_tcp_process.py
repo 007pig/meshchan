@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production App worker and independently reopen its TCP records."""
+"""Exercise the App worker with owned TCP peers and independently reopen its TCP records."""
 
 import argparse
 import json
@@ -73,6 +73,8 @@ def main():
             'receivePorts': 0,
             'clientEof': 6,
             'quitWhileCheckInitializing': True,
+            'blockedWithoutReceipt': True,
+            'productionControlEof': 1,
         }
         if any(exercise.get(key) != value for key, value in expected.items()):
             raise RuntimeError(f'Missing actual release or EOF evidence in {evidence}')

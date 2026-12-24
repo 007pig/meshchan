@@ -64,6 +64,7 @@ final class StorageGates implements CoreStorage {
   DiagnosticHistory get history => inner.history;
   @override
   RecordedOperation record({
+    void Function()? beforeRegistration,
     RecordingEvidence? evidence,
     required EffectiveParameters parameters,
     required String appVersion,
@@ -72,6 +73,7 @@ final class StorageGates implements CoreStorage {
   }) {
     recordings++;
     return inner.record(
+      beforeRegistration: beforeRegistration,
       evidence: evidence,
       parameters: parameters,
       appVersion: appVersion,

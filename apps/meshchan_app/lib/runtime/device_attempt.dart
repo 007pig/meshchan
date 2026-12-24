@@ -44,6 +44,30 @@ final class DeviceAttempt {
     );
   }
 
+  Duration? _settledAt, _cutoff;
+  bool get _wiredRisk =>
+      grant == null &&
+      (link.unresolvedCount != 0 || link.observationIncomplete);
+  DeviceRestriction? get _localHold {
+    if (_bleRelease == BleBridgeReleaseFact.failed ||
+        _bleRelease == BleBridgeReleaseFact.unknown) {
+      return DeviceRestriction.quarantined;
+    }
+    DeviceRestriction? result;
+    for (final state in [
+      ...link.resources.values,
+      ...?recording?.subscriptions,
+    ]) {
+      if (state == ReleaseState.failed || state == ReleaseState.unknown) {
+        return DeviceRestriction.quarantined;
+      }
+      if (state != ReleaseState.unused && state != ReleaseState.released) {
+        result = DeviceRestriction.busy;
+      }
+    }
+    return result;
+  }
+
   final int envelope, lease;
   final BleBridgeGrant? grant;
   final _nativeWrites = <int, CommandEvidence>{};
@@ -97,12 +121,12 @@ final class DeviceAttempt {
       link.compactMatchedCommands();
     }
     if (_checkSucceeded == true && _check?.released == true) {
-      _check = _terminalCheck = null;
+      _check = null;
     }
     if (_operation?.fullySuccessful == true &&
         _operation?.resourcesReleased == true &&
         recording?.done == true) {
-      _operation = _terminalOperation = null;
+      _operation = null;
     }
   }
 
@@ -110,14 +134,7 @@ final class DeviceAttempt {
 
   bool get _otherHold =>
       link.observationIncomplete ||
-      (recording?.subscriptions.any(
-            (s) => s != ReleaseState.unused && s != ReleaseState.released,
-          ) ??
-          false) ||
-      link.resources.values.any(
-        (state) =>
-            state != ReleaseState.unused && state != ReleaseState.released,
-      ) ||
+      _localHold != null ||
       recording?.logicalClockFailed == true ||
       (recording?.saves.any((s) => s.state != SaveOutcome.committed) ??
           false) ||
@@ -132,6 +149,8 @@ typedef AttemptHoldSummary = ({
   int datagrams,
   int unresolvedCount,
   int otherHolds,
+  bool localHold,
+  _Risk? risk,
 });
 
 /// Each Start or Prepare envelope is one request reaching this Worker.
@@ -176,7 +195,16 @@ final class DeviceAttempts {
         : null;
     final prior = _summaries[key];
     final link = attempt.link;
+    final risk = prior?.risk;
     _summaries[key] = (
+      localHold: prior?.localHold == true || attempt._localHold != null,
+      risk:
+          attempt._wiredRisk && (risk == null || attempt.lease > risk.revision)
+          ? (
+              revision: attempt.lease,
+              after: attempt._settledAt ?? Duration.zero,
+            )
+          : risk,
       attempts: (prior?.attempts ?? 0) + 1,
       submissions: (prior?.submissions ?? 0) + link.submissions,
       datagrams: (prior?.datagrams ?? 0) + link.datagrams,

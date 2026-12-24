@@ -21,6 +21,7 @@ import '../../tool/diagnostic_fixture.dart'
     show diagnosticRequest, DiagnosticFixtureTransport;
 import '../../tool/device_fixture.dart' show DeviceFixtureTransport;
 import '../diagnostic_admission_test.dart' show ControlledStorage;
+import '../support/manual_deadline_clock.dart';
 import 'support/fake_ble_backend.dart';
 
 void main() {
@@ -166,6 +167,63 @@ void main() {
     }
   });
 
+  test('denied wired factory preserves earlier BLE quiescence', () async {
+    final first = UsbSerialTarget(portPath: 'owned');
+    final denied = TcpTarget(host: 'owned.invalid', port: 5000);
+    var checks = 0;
+    Duration? observedAt;
+    final fixture = await _WorkerFixture.start(
+      createCheckTransport: (_) => DeviceFixtureTransport(),
+      evidenceObservedAt: () => observedAt,
+      wiredEvidence: (r) {
+        if (r.target == denied && ++checks > 1) return null;
+        return WiredProof(
+          runtime: r.runtime,
+          source: r.source,
+          target: r.target,
+          revision: r.revision,
+          observedAt: r.now,
+          validUntil: r.now + const Duration(minutes: 1),
+          isolated: true,
+        );
+      },
+    );
+    try {
+      Future<void> check(int id, ConnectionTarget target) async {
+        final request = fixture.send(
+          StartDeviceCheck(id, target, const DeviceCheckOptions()),
+        );
+        expect((await fixture.reply(request)).value, isA<Accepted>());
+        await fixture.when(
+          (s) => s.deviceCheck?.id == id && s.gate == DeviceGateState.free,
+        );
+      }
+
+      await check(1, first);
+      expect(fixture.worker.attempts.latest!.checkSucceeded, isTrue);
+      fixture.clock.current += const Duration(seconds: 1);
+      observedAt = fixture.clock.now();
+      fixture.clock.current += const Duration(seconds: 1);
+      await check(2, denied);
+      expect(checks, 2);
+      expect(fixture.worker.attempts.latest!.factoryCalls, 0);
+      expect(
+        fixture.worker.lastAdmission!.restrictions,
+        contains(DeviceRestriction.ownership),
+      );
+      final next = fixture.send(
+        PrepareBleStart(
+          fixture.check(3),
+          fixture.clock.now() + const Duration(seconds: 2),
+        ),
+      );
+      fixture.approve(await fixture.next<BleBridgePreflight>());
+      expect((await fixture.reply(next)).value, isA<BleStartPrepared>());
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test(
     'worker invalidates BLE evidence observed before its wired Check settled',
     () async {
@@ -175,6 +233,18 @@ void main() {
       final fixture = await _WorkerFixture.start(
         createCheckTransport: (_) => transport,
         evidenceObservedAt: () => observedAt,
+        // The private scripted stream cannot route to the BLE broker.
+        wiredEvidence: (r) => transport.received.isClosed
+            ? WiredProof(
+                runtime: r.runtime,
+                source: r.source,
+                target: r.target,
+                revision: r.revision,
+                observedAt: observedAt!,
+                validUntil: observedAt + const Duration(minutes: 1),
+                isolated: true,
+              )
+            : null,
       );
       final check = fixture.send(
         StartDeviceCheck(
@@ -1000,6 +1070,40 @@ void _recordedBleAdmissionTests() {
     );
   }
 
+  test(
+    'expired BLE evidence before registration records ownership denial',
+    () async {
+      final probe = await _RecordingProbe.start();
+      final fixture = probe.worker;
+      try {
+        probe.storage.beforeRecord = probe.expireEvidence;
+        await fixture.commit(
+          StartRecordedDiagnostic(1, fixture.target, diagnosticRequest()),
+        );
+        final settled = await fixture.when(
+          (s) =>
+              s.operation?.attemptId == 1 &&
+              s.operation!.done &&
+              s.gate == DeviceGateState.free,
+        );
+        await fixture.next<BleBridgeRetirePreflight>();
+        expect(
+          settled.operation!.error?.host,
+          CoordinationFault.commandPathUnverified,
+        );
+        expect(settled.operation!.runId, isNull);
+        expect(probe.factoryRows, isEmpty);
+        expect(await fixture.history(), [probe.oldRun.runId.value]);
+        expect(
+          fixture.worker.lastAdmission!.restrictions,
+          contains(DeviceRestriction.ownership),
+        );
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
   for (final mode in _RecordingCase.values) {
     test(
       'recorded BLE ${mode.name} keeps record and transport facts separate',
@@ -1071,6 +1175,12 @@ void _recordedBleAdmissionTests() {
           await fixture.next<BleBridgeRetirePreflight>();
           final status = settled.operation!;
           expect(status.resourcesReleased, isTrue);
+          if (mode == _RecordingCase.expiredFactoryEvidence) {
+            expect(
+              fixture.worker.lastAdmission!.restrictions,
+              contains(DeviceRestriction.ownership),
+            );
+          }
           switch (mode) {
             case _RecordingCase.invalidParameters:
               expect(status.error?.core, CoreErrorCode.invalidInput);
@@ -1139,6 +1249,48 @@ void _recordedBleAdmissionTests() {
       },
     );
   }
+  for (final timerFirst in [true, false]) {
+    test('silent BLE Responder at expiry timerFirst=$timerFirst', () async {
+      final fixture = await _WorkerFixture.start(
+        evidenceValidUntil: () => const Duration(seconds: 2),
+      );
+      fixture.releaseGeneration = 1;
+      try {
+        await fixture.commit(
+          StartRecordedDiagnostic(
+            1,
+            fixture.target,
+            diagnosticRequest(respond: true),
+          ),
+        );
+        final open = await fixture.next<BleBridgeOpen>();
+        await fixture.serveCommands(open, 1, [0x16, 0x01, 0x0a]);
+        while (true) {
+          final event = await fixture.next<Object>();
+          if (event is BleBridgeWriteSettled) break;
+          expect(event, isA<BleBridgeFrameConsumed>());
+        }
+        final link = fixture.worker.attempts.latest!.link;
+        expect(link.resources[LinkResource.inbox], ReleaseState.acquired);
+        fixture.clock.current = open.evidenceCutoff;
+        if (timerFirst) fixture.clock.fireDue();
+        final settled = await fixture.when(
+          (s) => s.operation?.done == true && s.gate == DeviceGateState.free,
+        );
+        expect(
+          settled.operation!.logical,
+          timerFirst
+              ? LogicalReason.receptionFailed
+              : LogicalReason.sessionFailed,
+        );
+        expect(link.resources[LinkResource.inbox], ReleaseState.released);
+        expect(link.submissions, 3);
+        expect(fixture.clock.hasActiveTimers, isFalse);
+      } finally {
+        await fixture.close();
+      }
+    });
+  }
   for (final failLogicalSave in [false, true]) {
     test(
       'BLE Ping keeps protocol and release evidence when logical save fails=$failLogicalSave',
@@ -1163,7 +1315,13 @@ void _recordedBleAdmissionTests() {
               throw StateError('PRIVATE LOGICAL SAVE');
             };
           }
-          await fixture.completePing(open, nativeGeneration);
+          await fixture.serveCommands(open, nativeGeneration, [
+            0x16,
+            0x01,
+            0x0a,
+            0x3e,
+            0x0a,
+          ]);
           final close = await closeHeld.future;
           final pending = await fixture.when(
             (s) =>
@@ -1322,6 +1480,7 @@ final class _WorkerFixture {
   static Future<_WorkerFixture> start({
     Future<CoreStorage> Function(Directory)? openStorage,
     CompanionTransportFactory? createCheckTransport,
+    WiredProof? Function(WiredRiskRequest)? wiredEvidence,
     Duration? Function()? evidenceObservedAt,
     Duration? Function()? evidenceValidUntil,
     bool provideEvidence = true,
@@ -1334,6 +1493,7 @@ final class _WorkerFixture {
       directory,
       openStorage,
       createCheckTransport,
+      wiredEvidence,
       evidenceObservedAt,
       evidenceValidUntil,
       provideEvidence,
@@ -1353,6 +1513,7 @@ final class _WorkerFixture {
     this.directory,
     Future<CoreStorage> Function(Directory)? openStorage,
     CompanionTransportFactory? createCheckTransport,
+    WiredProof? Function(WiredRiskRequest)? wiredEvidence,
     Duration? Function()? evidenceObservedAt,
     Duration? Function()? evidenceValidUntil,
     bool provideEvidence,
@@ -1377,6 +1538,7 @@ final class _WorkerFixture {
           ),
         ),
         bleClock: clock,
+        wiredEvidence: wiredEvidence,
         bleEvidence: provideEvidence
             ? _Evidence(
                 () => onEvidence?.call(),
@@ -1416,7 +1578,7 @@ final class _WorkerFixture {
       control = ReceivePort();
   final events = StreamController<WorkerEvent>.broadcast();
   final replies = <int, Completer<RequestReply>>{};
-  final clock = _ManualClock();
+  final clock = ManualDeadlineClock();
   final target = BleTarget(selectionId: 'transient-selection');
   late final StreamIterator<Object?> messages;
   late final WorkerDispatcher worker;
@@ -1477,7 +1639,11 @@ final class _WorkerFixture {
     return value.run;
   }
 
-  Future<void> completePing(BleBridgeOpen open, int nativeGeneration) async {
+  Future<void> serveCommands(
+    BleBridgeOpen open,
+    int nativeGeneration,
+    List<int> commands,
+  ) async {
     final peer = DiagnosticFixtureTransport();
     var sequence = 1, frame = 0;
     open.replies.send(
@@ -1503,7 +1669,7 @@ final class _WorkerFixture {
       );
     });
     try {
-      for (final command in [0x16, 0x01, 0x0a, 0x3e, 0x0a]) {
+      for (final command in commands) {
         Object event;
         do {
           event = await next<Object>();
@@ -1729,49 +1895,6 @@ final class _Evidence implements BlePathEvidenceProvider {
   }
 }
 
-final class _ManualClock implements CompanionDeadlineClock {
-  Duration current = const Duration(seconds: 1);
-  final _timers = <_ManualTimer>[];
-
-  @override
-  Duration now() => current;
-
-  @override
-  Timer schedule(Duration delay, void Function() callback) {
-    final timer = _ManualTimer(current + delay, callback);
-    _timers.add(timer);
-    return timer;
-  }
-
-  void fireDue() {
-    for (final timer in _timers.toList()) {
-      if (timer.isActive && current >= timer.cutoff) timer.fire();
-    }
-  }
-
-  void fireFirst() => _timers.firstWhere((timer) => timer.isActive).fire();
-}
-
-final class _ManualTimer implements Timer {
-  _ManualTimer(this.cutoff, this.callback);
-  final Duration cutoff;
-  final void Function() callback;
-
-  @override
-  bool isActive = true;
-  @override
-  int tick = 0;
-
-  void fire() {
-    cancel();
-    tick++;
-    callback();
-  }
-
-  @override
-  void cancel() => isActive = false;
-}
-
 Matcher _hostFault(CoordinationFault fault) =>
     isA<RuntimeFault>().having((error) => error.host, 'host fault', fault);
 
@@ -1799,7 +1922,7 @@ final class _HostFixture {
   }
 
   final backend = FakeBleBackend();
-  final clock = _ManualClock();
+  final clock = ManualDeadlineClock();
   final events = ReceivePort();
   late final StreamIterator<Object?> messages;
   late final RuntimeController runtime;

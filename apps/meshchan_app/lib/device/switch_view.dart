@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
 import '../runtime/protocol.dart';
+import 'connection_editor.dart';
 import 'model.dart';
 
 /// Native Escape should target this picker only while its route is on top.
@@ -112,8 +113,7 @@ class _PickerState extends State<_Picker> {
   late Future<ConnectionPage> _page = model.switchPage();
   final _cursors = <LocalId?>[null];
   DeviceConnectionMode? _manual;
-  SavedConnection? _saved;
-  int? _revision;
+  ({SavedConnection row, int? revision, String label})? _saved;
 
   bool get _current => model.switchIdentity == widget.identity;
 
@@ -128,8 +128,9 @@ class _PickerState extends State<_Picker> {
     model.stopAndSwitch(
       widget.identity,
       manual: _manual,
-      saved: _saved,
-      revision: _revision,
+      saved: _saved?.row,
+      revision: _saved?.revision,
+      savedLabel: _saved?.label,
     );
   }
 
@@ -160,7 +161,7 @@ class _PickerState extends State<_Picker> {
                     const SizedBox(height: 8),
                     if (selected) ...[
                       Text(
-                        'Next: ${_saved == null ? _label(_manual!) : _summary(_saved!)}',
+                        'Next: ${_saved?.label ?? _label(_manual!)}',
                         style: Theme.of(context).textTheme.titleMedium,
                       ),
                       const SizedBox(height: 8),
@@ -225,7 +226,6 @@ class _PickerState extends State<_Picker> {
               onPressed: () => setState(() {
                 _manual = null;
                 _saved = null;
-                _revision = null;
               }),
               child: const Text('Back'),
             ),
@@ -275,29 +275,24 @@ class _PickerState extends State<_Picker> {
               ),
           ],
         ),
-      for (final row in page.items)
-        TextButton(
-          key: ValueKey('switch-${row.id.value}'),
-          onPressed: () => setState(() {
-            _saved = row;
-            _revision = page.revisions[row.id];
-          }),
-          child: Text(_summary(row)),
-        ),
+      for (final (index, row) in page.items.indexed)
+        _row(row, page.revisions[row.id], index + 1),
     ],
   );
 
+  Widget _row(SavedConnection row, int? revision, int number) {
+    final label =
+        '${row.content.name} · ${connectionDetail(row.content)}\n'
+        '${connectionPosition(number, _cursors.length)}';
+    return TextButton(
+      key: ValueKey('switch-${row.id.value}'),
+      onPressed: () => setState(() {
+        _saved = (row: row, revision: revision, label: label);
+      }),
+      child: Text(label),
+    );
+  }
+
   String _label(DeviceConnectionMode mode) =>
       'Manual ${mode.name.toUpperCase()}';
-
-  String _summary(SavedConnection row) {
-    final detail = switch (row.content) {
-      UsbConnectionContent(:final portPath) => 'USB · $portPath',
-      TcpConnectionContent(:final host, :final port) =>
-        'TCP · $host · Port $port',
-      BleConnectionContent(:final hint) =>
-        'BLE · ${hint?.isNotEmpty == true ? hint : "No hint"}',
-    };
-    return '${row.content.name} · $detail';
-  }
 }

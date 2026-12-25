@@ -309,6 +309,10 @@ void main() {
                 ? isNull
                 : contains('Open it again'),
           );
+          if (outcome == 'read error') {
+            device.useManual(DeviceConnectionMode.tcp);
+            expect(device.switchNotice, isNull);
+          }
         }
         await f.verify(f.b, counts: [0, 1, 1, 1]);
       },
@@ -340,7 +344,13 @@ void main() {
       await _switchDone(f.device);
       expect(f.device.switchNotice, contains('Open it again'));
       expect(f.session.candidate?.id, f.b);
-      await f.verify(f.b, counts: [0, 1, 1, 1]);
+      await f.session.list();
+      expect(f.device.switchNotice, contains('Open it again'));
+      await f.session.read(b.id);
+      expect(f.device.switchNotice, isNull);
+      await f.session.confirmTcp();
+      expect(f.device.switchNotice, isNull);
+      await f.verify(b.id, counts: [0, 1, 1, 1]);
     },
   );
 

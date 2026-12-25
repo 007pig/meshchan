@@ -20,11 +20,14 @@ final class _TargetSwitch {
   _Destination? next;
   String? notice;
 
-  void clear([String? message]) {
+  int? reviewGeneration;
+
+  void clear({int? reviewGeneration}) {
     ++version;
     next = null;
     reading = null;
-    notice = message;
+    notice = null;
+    this.reviewGeneration = reviewGeneration;
   }
 }
 
@@ -82,7 +85,13 @@ extension TargetSwitchActions on DeviceModel {
   int get switchVersion => _switch.version;
   String get switchOperation => _switch.operation;
   String? get switchDestination => _switch.next?.label;
-  String? get switchNotice => _switch.notice;
+  // Opening a row or choosing manual input advances the generation.
+  // Browsing another page leaves the failed selection's warning in place.
+  String? get switchNotice =>
+      _switch.reviewGeneration != null &&
+          _switch.reviewGeneration == connections?.discoveryGeneration
+      ? _review
+      : _switch.notice;
 
   bool get _liveParent => switch (_switch.parent) {
     DeviceCheckHandle h =>
@@ -125,13 +134,15 @@ extension TargetSwitchActions on DeviceModel {
   Future<ConnectionPage> switchPage({LocalId? after}) async {
     final controller = _controller;
     if (controller == null) return ConnectionPage([], null);
-    return await controller.request(ListConnections(10, after))
-        as ConnectionPage;
+    return await controller.request(
+      ListConnections(savedConnectionPageSize, after),
+    ) as ConnectionPage;
   }
 
   void stopAndSwitch(
     Record identity, {
     SavedConnection? saved,
+    String? savedLabel,
     DeviceConnectionMode? manual,
     int? revision,
   }) {
@@ -149,7 +160,9 @@ extension TargetSwitchActions on DeviceModel {
         id: saved?.id,
         revision: revision,
         manual: manual,
-        label: saved?.content.name ?? 'Manual ${manual!.name.toUpperCase()}',
+        label: saved == null
+            ? 'Manual ${manual!.name.toUpperCase()}'
+            : savedLabel ?? saved.content.name,
       )
       ..notice = 'Waiting for cleanup before changing the target.';
     // Consume the scoped action before synchronous notifications can reenter.
@@ -193,7 +206,7 @@ extension TargetSwitchActions on DeviceModel {
     }
     if (next.id != null && connections!.changing(next.id!) ||
         connections?.phase == ConnectionPhase.unknown) {
-      _switch.clear(_review);
+      _requireReview();
       return;
     }
     if (snapshot.gate == DeviceGateState.quarantined) {
@@ -205,6 +218,9 @@ extension TargetSwitchActions on DeviceModel {
     _switch.notice = 'Reviewing the destination…';
     unawaited(_finishSwitch(switchVersion, next));
   }
+
+  void _requireReview() =>
+      _switch.clear(reviewGeneration: connections?.discoveryGeneration);
 
   static const _review =
       'The destination changed or could not be verified. Open it again on Device.';
@@ -228,14 +244,14 @@ extension TargetSwitchActions on DeviceModel {
           _completeSwitch,
         );
         // A successful installation consumes the version synchronously.
-        if (version == switchVersion) _switch.clear(_review);
+        if (version == switchVersion) _requireReview();
       } else {
         connections?.useManual()?.ignore();
         _mode = next.manual!;
         _completeSwitch();
       }
     } catch (_) {
-      if (version == switchVersion) _switch.clear(_review);
+      if (version == switchVersion) _requireReview();
     } finally {
       _notify();
     }

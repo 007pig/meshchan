@@ -189,13 +189,8 @@ class _SavedConnectionsState extends State<SavedConnections> {
 
   Widget _row(SavedConnection row, int number) {
     final content = row.content;
-    final detail = switch (content) {
-      UsbConnectionContent() => 'USB · ${content.portPath}',
-      TcpConnectionContent() => 'TCP · ${content.host} · Port ${content.port}',
-      BleConnectionContent() =>
-        'BLE · ${content.hint?.isNotEmpty == true ? content.hint : "No hint"}',
-    };
-    final label = 'Item $number on page ${editor.pageNumber}';
+    final detail = connectionDetail(content);
+    final label = connectionPosition(number, editor.pageNumber);
     final active = session.candidate?.id == row.id;
     final editable = enabled && !session.changing(row.id);
     Widget action(String name, VoidCallback? callback) => TextButton(

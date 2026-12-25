@@ -6,10 +6,51 @@ import 'package:meshchan_app/ble/ble_backend.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshcore_link/meshcore_link.dart' show TcpTarget;
 
 import 'ble/support/fake_ble_backend.dart';
 
 void main() {
+  test('Worker loss during backoff cannot reopen device admission', () async {
+    final probe = _WorkerProbe();
+    addTearDown(probe.dispose);
+    final runtime = RuntimeController(
+      resolveDirectory: () async => '/unused',
+      entry: _controlledEntry(probe.port.sendPort, false),
+    );
+    await runtime.start();
+    final worker = await probe.waitFor<_WorkerReady>((_) => true);
+    addTearDown(() => worker.commands.send(_WorkerControl.exit));
+    final generation = runtime.generation;
+    final target = TcpTarget(host: 'owned.invalid', port: 434);
+    const options = DeviceCheckOptions(retryTemporaryDns: true);
+    final first = runtime.startDeviceCheck(target, options);
+    await first.accepted;
+    expect(runtime.snapshot.gate, DeviceGateState.free);
+    expect(runtime.snapshot.retry?.active, isTrue);
+    expect(runtime.deviceMutationOpen, isFalse);
+    worker.commands.send(VerifyCheckRetry(generation - 1, first.id, 2, 1));
+    worker.commands.send(VerifyCheckRetry(generation, first.id, 2, 2));
+    final reply = await probe.waitFor<ConfirmCheckRetry>(
+      (e) => e.schedule == 2,
+    );
+    expect(reply.allowed, isTrue);
+    expect(probe.seen.whereType<ConfirmCheckRetry>(), hasLength(1));
+    final shutdown = runtime.shutdown();
+    final close = await probe.waitFor<_ShutdownSeen>((_) => true);
+    worker.commands.send(_WorkerControl.exit);
+    await _state(runtime, (s) => s.workerExited);
+    expect((await shutdown).canExit, isFalse);
+    expect(runtime.snapshot.phase, RuntimePhase.fault);
+    expect(runtime.deviceMutationOpen, isFalse);
+    expect(runtime.pendingCount, 0);
+    expect(runtime.deviceIntentCount, 1);
+    // As in the late-release tests, the controlled Worker owns no resources.
+    worker.events.send(_release(generation, close.id));
+    await runtime.changes.drain<void>();
+    expect(runtime.openPortCount, 0);
+  });
+
   for (final order in _ReleaseOrder.values) {
     test(
       'timed-out shutdown reconciles $order without closing again',
@@ -319,6 +360,14 @@ void _controlledWorker(
   final commands = ReceivePort();
   var shutdownId = 0, shutdownCount = 0;
   commands.listen((message) {
+    if (message is VerifyCheckRetry) {
+      bootstrap.events.send(message);
+      return;
+    }
+    if (message is ConfirmCheckRetry) {
+      observer.send(message);
+      return;
+    }
     if (message == _WorkerControl.exit) {
       commands.close();
       return;
@@ -332,6 +381,33 @@ void _controlledWorker(
       return; // Exit is held independently until the test permits it.
     }
     if (message is! RequestEnvelope) return;
+    if (message.request case StartDeviceCheck start) {
+      bootstrap.events.send(
+        SnapshotEvent(
+          bootstrap.generation,
+          RuntimeSnapshot(
+            generation: bootstrap.generation,
+            sequence: 2,
+            phase: RuntimePhase.ready,
+            owner: OwnerFact.held,
+            deviceCheck: DeviceCheckSnapshot(
+              id: start.id,
+              target: start.target,
+              options: start.options,
+              settled: true,
+              gateReleased: true,
+            ),
+            retry: CheckRetryStatus(
+              start.id,
+              1,
+              [],
+              const Duration(seconds: 1),
+              null,
+            ),
+          ),
+        ),
+      );
+    }
     if (message.request is ShutdownRuntime) {
       shutdownId = message.id;
       observer.send(_ShutdownSeen(shutdownId, ++shutdownCount));

@@ -1,17 +1,229 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:meshcore_link/meshcore_link.dart';
+import 'package:meshcore_link/src/transport/tcp_transport.dart';
 import 'package:test/test.dart';
 
+import 'support/controlled_tcp.dart';
 import 'support/fake_companion_transport.dart';
 import 'support/session_test_support.dart';
 
 const second = Duration(seconds: 1);
 const epoch = Duration(days: 3);
 
+CompanionAccessDeadline _limit(_ManualClock clock) => (
+  clock: clock,
+  cutoff: epoch + second * 5,
+  error: const CompanionDeadlineExpired(CompanionDeadlineKind.initialization),
+);
+
 void main() {
+  test('a parent deadline preserves permission revoked during DNS', () {
+    fakeAsync((async) {
+      final clock = _ManualClock();
+      final dns = Completer<InternetAddress>();
+      var allowed = true;
+      var dials = 0;
+      final transport =
+          TcpTransport(
+            TcpTarget(host: 'owned.invalid', port: 4321),
+            resolver: (_) => dns.future,
+            connector: (_, _) {
+              dials++;
+              throw StateError('Unexpected dial.');
+            },
+          )..guardAccess(() {
+            if (!allowed) throw StateError('Permission revoked.');
+          });
+      final session = MeshCoreSession(
+        transport: transport,
+        initializationLimit: _limit(clock),
+      );
+      final result = Outcome(session.connect());
+      allowed = false;
+      dns.complete(InternetAddress.loopbackIPv4);
+      async.flushMicrotasks();
+      expect(dials, 0);
+      expect(result.error, same(session.lastFailure));
+      expect(session.lastFailure?.kind, MeshCoreSessionFailureKind.transport);
+      expect(clock.timers.where((t) => t.isActive), isEmpty);
+    });
+  });
+
+  test('a different clock receives only the remaining two seconds', () {
+    fakeAsync((async) {
+      final parent = _ManualClock()..nowAt += second * 3;
+      final native = _ManualClock()..nowAt = const Duration(days: 50);
+      final transport = _DeadlineTransport(native);
+      final session = MeshCoreSession(
+        transport: transport,
+        initializationLimit: _limit(parent),
+      );
+      final result = Outcome(session.connect());
+      expect(transport.openDeadline?.cutoff, native.now() + second * 2);
+      parent.nowAt += second * 2;
+      transport.opened.complete();
+      async.flushMicrotasks();
+      expect(transport.writes, isEmpty);
+      expect(result.error, same(session.lastFailure));
+      expect(
+        session.lastFailure?.kind,
+        MeshCoreSessionFailureKind.initializationTimeout,
+      );
+      expect(transport.closeCalls, 1);
+      transport.closed.complete();
+      async.flushMicrotasks();
+      expect(parent.timers.single.isActive, isFalse);
+      expect(native.timers.where((t) => t.isActive), isEmpty);
+    });
+  });
+
+  test('an early startup timer cannot shorten the delay', () {
+    fakeAsync((async) {
+      final parent = _ManualClock();
+      final transport = FakeCompanionTransport();
+      final session = MeshCoreSession(
+        transport: transport,
+        initializationLimit: _limit(parent),
+        startupDelay: second,
+      );
+      final result = Outcome(session.connect());
+      async.flushMicrotasks();
+      parent.nowAt += second - const Duration(microseconds: 1);
+      parent.timers.last.fire();
+      async.flushMicrotasks();
+      expect(transport.sent, isEmpty);
+      parent.nowAt += const Duration(microseconds: 1);
+      parent.timers.last.fire();
+      async.flushMicrotasks();
+      expect(transport.sent, hasLength(1));
+      transport.receive(deviceInfo());
+      // The response was timely. The next command's microtask is late.
+      parent.nowAt = _limit(parent).cutoff;
+      async.flushMicrotasks();
+      expect(transport.sent, hasLength(1));
+      expect(result.error, same(session.lastFailure));
+      expect(
+        session.lastFailure?.kind,
+        MeshCoreSessionFailureKind.initializationTimeout,
+      );
+      expect(parent.timers.where((t) => t.isActive), isEmpty);
+    });
+  });
+
+  test('late DNS completion cannot dial before the parent timer fires', () {
+    fakeAsync((async) {
+      final clock = _ManualClock()..nowAt += second * 3;
+      final dns = Completer<InternetAddress>();
+      var dials = 0;
+      var permissionChecks = 0;
+      final evidence = LinkEvidence();
+      final session = MeshCoreSession(
+        initializationLimit: _limit(clock),
+        evidence: evidence,
+        transport: TcpTransport(
+          TcpTarget(host: 'owned.invalid', port: 4321),
+          resolver: (_) => dns.future,
+          connector: (_, _) {
+            dials++;
+            throw StateError('Unexpected dial.');
+          },
+        )..guardAccess(() => permissionChecks++),
+      );
+      final result = Outcome(session.connect());
+      expect(evidence.dnsCalls, 1);
+      clock.nowAt += second * 2;
+      dns.complete(InternetAddress.loopbackIPv4);
+      async.flushMicrotasks();
+      expect(evidence.dnsSettled, 1);
+      expect(permissionChecks, 1);
+      expect(dials, 0);
+      expect(result.error, same(session.lastFailure));
+      expect(
+        session.lastFailure?.kind,
+        MeshCoreSessionFailureKind.initializationTimeout,
+      );
+      expect(clock.timers.single.isActive, isFalse);
+    });
+  });
+
+  for (final (step, writes) in [
+    ('delivery', 0),
+    ('startup', 0),
+    ('partial write', 1),
+    ('between commands', 1),
+    ('last reply', 2),
+  ]) {
+    test('plain TCP stops at the original parent cutoff during $step', () {
+      fakeAsync((async) {
+        final clock = _ManualClock()..nowAt += second * 3;
+        final tcp = ControlledTcp();
+        final evidence = LinkEvidence();
+        final session = MeshCoreSession(
+          initializationLimit: _limit(clock),
+          startupDelay: step == 'startup' ? second : Duration.zero,
+          transport: tcp.transport,
+          evidence: evidence,
+        );
+        final result = Outcome(session.connect());
+        tcp.provideTask();
+        async.flushMicrotasks();
+        if (step == 'delivery') clock.nowAt += second * 2;
+        if (step == 'partial write') tcp.socket.writeSizes.add(1);
+        tcp.provideSocket();
+        async.flushMicrotasks();
+        if (step == 'last reply' || step == 'between commands') {
+          tcp.socket.input(peerFrame(deviceInfo()));
+          if (step == 'last reply') async.flushMicrotasks();
+        }
+        clock.nowAt = _limit(clock).cutoff;
+        switch (step) {
+          case 'startup':
+            clock.timers.last.fire();
+          case 'partial write':
+            tcp.socket.writable();
+          case 'last reply':
+            tcp.socket.input(peerFrame(selfInfo()));
+        }
+        async.flushMicrotasks();
+        expect(result.error, same(session.lastFailure));
+        expect(
+          session.lastFailure?.kind,
+          MeshCoreSessionFailureKind.initializationTimeout,
+        );
+        expect(evidence.deliveries, 1);
+        expect(tcp.socket.writes, hasLength(writes));
+        expect(tcp.socket.closeCalls, 1);
+        expect(clock.timers.where((t) => t.isActive), isEmpty);
+      });
+    });
+  }
+
+  test('remaining microseconds never renew or round up at Open', () {
+    fakeAsync((async) {
+      final clock = _ManualClock();
+      final limit = _limit(clock);
+      clock.nowAt = limit.cutoff - const Duration(microseconds: 1);
+      final transport = FakeCompanionTransport();
+      final session = MeshCoreSession(
+        transport: transport,
+        initializationLimit: limit,
+      );
+      final result = Outcome(session.connect());
+      expect(transport.openCount, 1);
+      clock.nowAt = limit.cutoff;
+      async.flushMicrotasks();
+      expect(transport.sent, isEmpty);
+      expect(result.error, same(session.lastFailure));
+      expect(
+        session.lastFailure?.kind,
+        MeshCoreSessionFailureKind.initializationTimeout,
+      );
+    });
+  });
   for (final failClose in [false, true]) {
     test('USB exposes inner expiry before open failClose=$failClose', () async {
       final transport = _ExpiringTransport();

@@ -34,6 +34,7 @@ extension _ConnectionWorker on WorkerDispatcher {
   }
 
   void _retireSource(SavedSource source) {
+    if (_retry?.start.source == source) _retry?.retire(RetryEnd.revoked);
     if (_blePreparation?.start.source == source) {
       _retirePreparation(CoordinationFault.staleRequest);
     }

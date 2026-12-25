@@ -54,7 +54,19 @@ enum TcpTransportFailureKind {
 enum TcpCleanupStep { cancelConnect, disableWrites, closeSocket, cancelReader }
 
 final class TcpTransportFailure implements Exception {
-  const TcpTransportFailure(this.kind, {this.decoderKind, this.cleanupStep});
+  const TcpTransportFailure(this.kind, {this.decoderKind, this.cleanupStep})
+    : _lookupOwner = null;
+
+  TcpTransportFailure._lookup(this._lookupOwner)
+    : kind = TcpTransportFailureKind.connect,
+      decoderKind = null,
+      cleanupStep = null;
+
+  // Only the explicit resolver can create this cause. A late observation
+  // cannot turn a cancellation or a different Open failure into this cause.
+  final LinkEvidence? _lookupOwner;
+  bool isTemporaryLookupFor(LinkEvidence evidence) =>
+      identical(_lookupOwner, evidence);
 
   final TcpTransportFailureKind kind;
   final SerialFrameDecodeErrorKind? decoderKind;
@@ -77,7 +89,8 @@ final class TcpTransport
 
   void Function()? _guard;
   @override
-  void guardAccess(void Function() guard) => _guard = guard;
+  void guardAccess(void Function() guard) =>
+      _guard = GuardedCompanionTransport.compose(_guard, guard);
 
   LinkEvidence? _evidence;
 
@@ -142,9 +155,12 @@ final class TcpTransport
         _evidence?.dnsCalls = 1;
         try {
           host = (await resolve(host)).address;
-        } on TemporaryLookupFailure {
+        } on TemporaryLookupFailure catch (_, stack) {
           _evidence?.temporaryLookupFailure = true;
-          rethrow;
+          if (_state == _State.opening) {
+            _stop(TcpTransportFailure._lookup(_evidence), stack);
+          }
+          return;
         } finally {
           _evidence?.dnsSettled++;
         }

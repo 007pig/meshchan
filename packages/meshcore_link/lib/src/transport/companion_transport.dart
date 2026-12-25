@@ -17,5 +17,18 @@ abstract interface class CompanionTransport {
 /// A thrown error stops access. Cleanup must remain unconditional.
 abstract interface class GuardedCompanionTransport
     implements CompanionTransport {
+  /// Add a required check without replacing any earlier permission checks.
   void guardAccess(void Function() guard);
+
+  /// Run checks in installation order, stopping at the first rejection.
+  static void Function() compose(
+    void Function()? previous,
+    void Function() next,
+  ) {
+    if (previous == null) return next;
+    return () {
+      previous();
+      next();
+    };
+  }
 }

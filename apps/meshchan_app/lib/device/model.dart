@@ -41,10 +41,15 @@ final class DeviceModel extends ChangeNotifier {
   bool _disposed = false;
   void _notify() {
     if (_disposed) return;
+    final selection = selectionIdentity;
+    if (_retrySelection != selection) _retrySelection = null;
+    if (handle case final current? when _requestedSelection != selection) {
+      _controller?.retireCheckRetry(key: current.key);
+    }
     _controller?.observeRecovery(
       selectedTarget,
       source: selectedSource,
-      selection: selectionIdentity,
+      selection: selection,
     );
     notifyListeners();
   }
@@ -231,10 +236,22 @@ final class DeviceModel extends ChangeNotifier {
 
   bool get canAccess =>
       !connectionEditor.quitting &&
+      snapshot.retry?.active != true &&
       (_controller?.deviceMutationOpen ?? runtime.ordinaryAdmissionOpen) &&
       snapshot.gate == DeviceGateState.free &&
       !refreshing &&
       !starting;
+
+  // During backoff a new selection can revoke consent without taking a lease.
+  bool get canChooseTarget =>
+      canAccess ||
+      (snapshot.retry?.waiting != null &&
+          snapshot.retry!.active &&
+          snapshot.gate == DeviceGateState.free &&
+          runtime.ordinaryAdmissionOpen &&
+          !connectionEditor.quitting &&
+          !starting &&
+          !refreshing);
   bool get canDiscover =>
       canAccess &&
       allowAction() &&
@@ -282,6 +299,23 @@ final class DeviceModel extends ChangeNotifier {
 
   Record get checkIdentity =>
       (selectionIdentity, snapshot.sequence, _checkVersion);
+
+  Record? _retrySelection;
+  bool get retryTemporaryDns =>
+      mode == DeviceConnectionMode.tcp && _retrySelection == selectionIdentity;
+
+  void setRetryTemporaryDns(bool enabled, {Record? expected}) {
+    if (_disposed ||
+        expected != null && expected != selectionIdentity ||
+        !canAccess ||
+        !allowAction() ||
+        selectedTarget is! TcpTarget) {
+      return;
+    }
+    _retrySelection = enabled ? selectionIdentity : null;
+    ++_checkVersion;
+    _notify();
+  }
 
   Set<DeviceRestriction> get restrictions {
     final target = selectedTarget;
@@ -358,7 +392,10 @@ final class DeviceModel extends ChangeNotifier {
     if (snapshot.phase == RuntimePhase.fault || !allowAction()) return null;
     final id = starting && attempt == null
         ? handle?.id
-        : attempt != null && !attempt.settled
+        : attempt != null &&
+              (!attempt.settled ||
+                  snapshot.retry?.active == true &&
+                      snapshot.retry?.id == attempt.id)
         ? attempt.id
         : null;
     return id == cancelRequested ? null : id;
@@ -375,6 +412,7 @@ final class DeviceModel extends ChangeNotifier {
         s = _decimal(startup.text);
     if (r == null || i == null || s == null) return null;
     final value = DeviceCheckOptions(
+      retryTemporaryDns: retryTemporaryDns,
       requestSeconds: r,
       initializationSeconds: i,
       startupMilliseconds: s,
@@ -408,7 +446,7 @@ final class DeviceModel extends ChangeNotifier {
 
   bool allowAction() => !composing;
   void selectMode(DeviceConnectionMode value) {
-    if (!canAccess || !allowAction()) return;
+    if (!canChooseTarget || !allowAction()) return;
     if (value == mode && !_canResumeManualTcp) return;
     useManual(value);
   }
@@ -416,7 +454,7 @@ final class DeviceModel extends ChangeNotifier {
   void useManual(DeviceConnectionMode value) => _useManual(value);
 
   void _useManual(DeviceConnectionMode value, {SerialPortDescription? port}) {
-    if (!canAccess || !allowAction()) return;
+    if (!canChooseTarget || !allowAction()) return;
     if (value == DeviceConnectionMode.ble &&
         !supportsBleDiscovery &&
         value != mode) {
@@ -657,6 +695,7 @@ final class DeviceModel extends ChangeNotifier {
       return;
     }
     ++_checkVersion;
+    _retrySelection = null;
     _requestedSelection = selectionIdentity;
     starting = true;
     actionFailure = null;
@@ -701,6 +740,9 @@ final class DeviceModel extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (handle case final current?) {
+      _controller?.retireCheckRetry(key: current.key);
+    }
     _disposed = true;
     connectionEditor.dispose();
     unawaited(_states.cancel());

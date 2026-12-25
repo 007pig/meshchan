@@ -161,6 +161,49 @@ final class RuntimeController implements AppRuntime {
   bool _diagnosticStarting = false;
   bool _checkStarting = false;
   bool _deviceRequestPending = false;
+  // Root-isolate consent only. The Worker owns scheduling and admission.
+  StartDeviceCheck? _retryConsent;
+
+  void retireCheckRetry({DeviceCheckKey? key}) {
+    final start = _retryConsent;
+    if (start == null ||
+        key != null && key != (generation: generation, id: start.id)) {
+      return;
+    }
+    _retryConsent = null;
+    _commands?.send(RetireCheckRetry(generation, start.id));
+  }
+
+  void _verifyCheckRetry(VerifyCheckRetry event) {
+    final start = _retryConsent;
+    final status = snapshot.retry;
+    final allowed =
+        start != null &&
+        start.id == event.id &&
+        status != null &&
+        status.active &&
+        status.waiting != null &&
+        status.child + 1 == event.child &&
+        status.id == event.id &&
+        snapshot.deviceCheck?.id == start.id &&
+        snapshot.deviceCheck?.target == start.target &&
+        snapshot.gate == DeviceGateState.free &&
+        ordinaryAdmissionOpen &&
+        (start.source == null
+            ? connections.phase == ConnectionPhase.manual
+            : connections.source == start.source &&
+                  connections.target == start.target);
+    _commands?.send(
+      ConfirmCheckRetry(
+        generation,
+        event.id,
+        event.child,
+        event.schedule,
+        allowed,
+      ),
+    );
+  }
+
   late final BleDiscoveryBinding? _ble;
   late final BleRootBroker? _bleBroker;
   bool _bleBridgeSettled = false;
@@ -200,6 +243,7 @@ final class RuntimeController implements AppRuntime {
 
   bool get deviceMutationOpen =>
       ordinaryAdmissionOpen &&
+      _snapshot.retry?.active != true &&
       _snapshot.gate == DeviceGateState.free &&
       !_deviceRequestPending &&
       !_checkStarting &&
@@ -581,6 +625,8 @@ final class RuntimeController implements AppRuntime {
       return;
     }
     switch (event) {
+      case VerifyCheckRetry():
+        _verifyCheckRetry(event);
       case RecoveryObservation():
         _acceptRecovery(event);
       case WorkerHello():
@@ -661,6 +707,10 @@ final class RuntimeController implements AppRuntime {
     bool retainFault = false,
   }) {
     if (!force && value.sequence < _snapshot.sequence) return;
+    if (value.retry case final retry?
+        when !retry.active && retry.id == _retryConsent?.id) {
+      _retryConsent = null;
+    }
     _snapshot = RuntimeSnapshot(
       generation: generation,
       sequence: value.sequence,
@@ -682,6 +732,7 @@ final class RuntimeController implements AppRuntime {
       maintenance: value.maintenance,
       operation: value.operation,
       deviceCheck: value.deviceCheck,
+      retry: value.retry,
       lastDeviceInfo: value.lastDeviceInfo,
       maintenanceAction: value.maintenanceAction,
     );
@@ -692,6 +743,7 @@ final class RuntimeController implements AppRuntime {
     if (_disposed || (_terminalFault && !creationRejected)) return;
     assert(!creationRejected || !_workerMayOwnResources);
     _terminalFault = true;
+    retireCheckRetry();
     stopBleScan();
     _retirePreparingStart(fault);
     if (!_workerMayOwnResources) {
@@ -731,6 +783,7 @@ final class RuntimeController implements AppRuntime {
       maintenance: _snapshot.maintenance,
       operation: _snapshot.operation,
       deviceCheck: _snapshot.deviceCheck,
+      retry: _snapshot.retry,
       lastDeviceInfo: _snapshot.lastDeviceInfo,
       maintenanceAction: _snapshot.maintenanceAction,
     );
@@ -795,6 +848,7 @@ final class RuntimeController implements AppRuntime {
         request is StartRecordedDiagnostic;
     if (deviceRequest &&
         (_snapshot.gate != DeviceGateState.free ||
+            _snapshot.retry?.active == true ||
             _bleRequest != null ||
             _ble?.resourcesReleased == false ||
             _deviceRequestPending ||
@@ -899,6 +953,9 @@ final class RuntimeController implements AppRuntime {
       );
     }
     if (deviceRequest) {
+      if (request is StartDeviceCheck && request.options.retryTemporaryDns) {
+        _retryConsent = request;
+      }
       _deviceRequestPending = true;
       // Even a refusal with no child (and therefore no new snapshot)
       // consumes the observation that the controls showed at dispatch.
@@ -913,6 +970,10 @@ final class RuntimeController implements AppRuntime {
     };
     return deviceRequest
         ? reply.whenComplete(() {
+            if (identical(_retryConsent, request) &&
+                _snapshot.retry?.active != true) {
+              _retryConsent = null;
+            }
             _deviceRequestPending = false;
             _notifySession();
           })

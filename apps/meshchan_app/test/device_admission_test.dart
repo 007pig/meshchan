@@ -12,7 +12,7 @@ import 'package:meshcore_link/meshcore_link.dart';
 import 'package:meshcore_link/src/transport/serial_transport.dart'
     show serialTransportForTest, usbInitializationTransportForTest;
 import 'package:meshcore_link/src/transport/tcp_transport.dart'
-    show TcpTransport;
+    show TcpTransport, TemporaryLookupFailure;
 
 import '../../../packages/meshcore_link/test/serial_transport_test.dart'
     show TestClock, TestConnection;
@@ -148,6 +148,151 @@ void main() {
       dir.deleteSync(recursive: true);
     });
   });
+
+  const retry = DeviceCheckOptions(retryTemporaryDns: true);
+  Future<void> startRetry({bool quarantined = false}) async {
+    transport = TcpTransport(
+      destination,
+      resolver: (_) async => throw const TemporaryLookupFailure(),
+      connector: (_, _) => fail('Unexpected dial'),
+    );
+    quarantineOnSettlement = quarantined;
+    final settled = events.stream.firstWhere(
+      (e) =>
+          e is SnapshotEvent &&
+          (quarantined
+              ? e.snapshot.retry?.end == RetryEnd.cleanup
+              : e.snapshot.retry?.waiting != null),
+    );
+    expect(
+      send(StartDeviceCheck(10, destination, retry)).value,
+      isA<Accepted>(),
+    );
+    await settled;
+  }
+
+  test(
+    'backoff rejects direct competing starts and discovery without a lease',
+    () async {
+      expect(send(StartDeviceCheck(1, source, retry)).error, isNotNull);
+      await startRetry();
+      final lease = worker.gate.generation;
+      for (final request in [
+        StartDeviceCheck(11, destination, retry),
+        StartRecordedDiagnostic(11, destination, diagnosticRequest()),
+        const RefreshDevicePorts(2),
+        const ReserveBleScan(),
+      ]) {
+        expect(send(request).error, isNotNull);
+      }
+      expect(worker.gate.generation, lease);
+      expect(worker.snapshot.gate, DeviceGateState.free);
+      expect((worker.attempts.children, factories, storage.records), (1, 1, 0));
+      for (var i = 0; i < 2; i++) {
+        expect(send(const CancelDeviceCheck(7, 10)).value, isA<Accepted>());
+      }
+      expect(clock.hasActiveTimers, isFalse);
+      expect(worker.snapshot.retry!.end, RetryEnd.canceled);
+    },
+  );
+
+  test('a late matching release never revives a quarantined retry', () async {
+    await startRetry(quarantined: true);
+    final a = worker.attempts.latest!;
+    expect(retryableLookup(a), isFalse);
+    for (final lease in [a.lease - 1, a.lease]) {
+      worker.gate.settle(lease, released: true, lateEvidence: true);
+      expect(worker.snapshot.deviceCheck!.gateReleased, lease == a.lease);
+      expect(worker.snapshot.retry!.end, RetryEnd.cleanup);
+      expect(clock.hasActiveTimers, isFalse);
+    }
+  });
+
+  for (final cancel in [true, false]) {
+    test(
+      'selection confirmation cannot outlive ${cancel ? 'Cancel' : 'the budget'}',
+      () async {
+        await startRetry();
+        final pending = events.stream.firstWhere((e) => e is VerifyCheckRetry);
+        clock.current += const Duration(seconds: 1);
+        clock.fireDue();
+        final verify = await pending as VerifyCheckRetry;
+        void confirm(int generation, int child, int schedule) {
+          worker.receive(
+            ConfirmCheckRetry(generation, verify.id, child, schedule, true),
+          );
+        }
+
+        confirm(6, verify.child, verify.schedule);
+        confirm(7, verify.child - 1, verify.schedule);
+        confirm(7, verify.child, verify.schedule - 1);
+        expect(worker.attempts.children, 1);
+        if (cancel) send(const CancelDeviceCheck(7, 10));
+        clock.current += const Duration(seconds: 14);
+        clock.fireDue();
+        confirm(7, verify.child, verify.schedule);
+        expect(
+          worker.snapshot.retry!.end,
+          cancel ? RetryEnd.canceled : RetryEnd.budget,
+        );
+        expect(worker.attempts.children, 1);
+        expect(clock.hasActiveTimers, isFalse);
+      },
+    );
+  }
+
+  test('missing or contradictory facts cannot authorize a wake', () async {
+    await startRetry();
+    final a = worker.attempts.latest!;
+    expect(retryableLookup(a), isTrue);
+    final link = a.link;
+    for (final resource in [
+      LinkResource.lease,
+      LinkResource.socket,
+      LinkResource.socketReader,
+      LinkResource.connector,
+      LinkResource.frames,
+      LinkResource.transport,
+      LinkResource.session,
+      LinkResource.checkObserver,
+    ]) {
+      final old = link.resources.remove(resource)!;
+      expect(retryableLookup(a), isFalse);
+      link.resources[resource] = ReleaseState.failed;
+      expect(retryableLookup(a), isFalse);
+      link.resources[resource] = old;
+    }
+    link.dnsCalls = null;
+    expect(retryableLookup(a), isFalse);
+    link.dnsCalls = 1;
+    link.deliveries++;
+    expect(retryableLookup(a), isFalse);
+    clock.current += const Duration(seconds: 1);
+    clock.fireDue();
+    expect(worker.snapshot.retry!.active, isFalse);
+    expect((worker.attempts.children, factories), (1, 1));
+  });
+
+  for (final renew in [false, true]) {
+    test(
+      'a retry rechecks old replies and preserves the initial permit (renew = $renew)',
+      () async {
+        seed(1, source).link.reserve(1)
+          ..dispatch()
+          ..written();
+        provider = isolated;
+        await startRetry();
+        provider = renew
+            ? (r) => isolated(r, until: const Duration(minutes: 1))
+            : null;
+        clock.current = renew ? end : const Duration(seconds: 2);
+        clock.fireDue();
+        expect(worker.snapshot.retry!.end, RetryEnd.access);
+        expect(clock.hasActiveTimers, isFalse);
+        expect((worker.attempts.children, factories), (2, 1));
+      },
+    );
+  }
 
   test('R07d irreversible Stop rejects both kinds even after Resume', () {
     send(const StopRuntime());

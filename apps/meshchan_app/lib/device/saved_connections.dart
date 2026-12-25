@@ -90,7 +90,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
   }
 
   Future<void> _open(SavedConnection row) async {
-    if (!enabled || !model.canAccess || session.changing(row.id)) return;
+    if (!enabled || !model.canChooseTarget || session.changing(row.id)) return;
     final request = session.read(row.id);
     // Reveal the loading state now. A later reply must not scroll a user
     // away from a different action or editor.
@@ -225,7 +225,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
             children: [
               action(
                 'Open',
-                editable && model.canAccess ? () => _open(row) : null,
+                editable && model.canChooseTarget ? () => _open(row) : null,
               ),
               action('Edit', editable ? () => _begin(row: row) : null),
               action(

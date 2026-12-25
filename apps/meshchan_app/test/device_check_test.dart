@@ -1,14 +1,145 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/runtime/device_check.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshcore_link/meshcore_link.dart';
+import 'package:meshcore_link/src/transport/tcp_transport.dart';
 
 import '../tool/device_fixture.dart';
+import 'support/manual_deadline_clock.dart';
 
 Future<void> turn() => Future<void>.delayed(Duration.zero);
 void main() {
+  for (final (step, factories) in [('before', 0), ('during', 1)]) {
+    test('startup consumes the remaining budget $step construction', () async {
+      final clock = ManualDeadlineClock();
+      final cutoff = clock.now() + const Duration(seconds: 5);
+      final transport = DeviceFixtureTransport();
+      var calls = 0;
+      final check = FiniteDeviceCheck(
+        1,
+        TcpTarget(host: 'owned.invalid', port: 4321),
+        const DeviceCheckOptions(
+          initializationSeconds: 5,
+          startupMilliseconds: 500,
+        ),
+        initializationLimit: (
+          clock: clock,
+          cutoff: cutoff,
+          error: const CompanionDeadlineExpired(
+            CompanionDeadlineKind.initialization,
+          ),
+        ),
+        createTransport: (_) {
+          calls++;
+          clock.current = cutoff - const Duration(milliseconds: 500);
+          return transport;
+        },
+        publish: (_) {},
+      );
+      final run = check.run();
+      if (step == 'before') {
+        clock.current = cutoff - const Duration(milliseconds: 500);
+      }
+      await run;
+      expect(check.snapshot.failure?.kind, 'initializationTimeout');
+      expect(
+        (calls, transport.opens, transport.closes),
+        (factories, 0, factories),
+      );
+      expect(check.snapshot.released, isTrue);
+      expect(clock.hasActiveTimers, isFalse);
+    });
+  }
+
+  for (final outcome in ['lookup', 'cancel', 'timeout', 'permanent', 'dial']) {
+    test(
+      'only resolver failure during Open proves a temporary lookup ($outcome)',
+      () async {
+        final clock = ManualDeadlineClock();
+        final cutoff = clock.now() + const Duration(seconds: 5);
+        final started = Completer<void>();
+        final lookup = Completer<InternetAddress>();
+        final evidence = LinkEvidence();
+        var dials = 0;
+        final check = FiniteDeviceCheck(
+          1,
+          TcpTarget(host: 'owned.invalid', port: 4321),
+          const DeviceCheckOptions(),
+          evidence: evidence,
+          initializationLimit: (
+            clock: clock,
+            cutoff: cutoff,
+            error: const CompanionDeadlineExpired(
+              CompanionDeadlineKind.initialization,
+            ),
+          ),
+          createTransport: (target) => TcpTransport(
+            target as TcpTarget,
+            resolver: (_) {
+              started.complete();
+              return lookup.future;
+            },
+            connector: (_, _) {
+              dials++;
+              // Even the same exception from the connector is insufficient.
+              throw const TemporaryLookupFailure();
+            },
+          ),
+          publish: (_) {},
+        );
+        final run = check.run();
+        await started.future;
+        if (outcome == 'cancel') check.cancel();
+        if (outcome == 'timeout') {
+          clock.current = cutoff;
+          clock.fireDue();
+        }
+        if (outcome == 'cancel' || outcome == 'timeout') {
+          await turn();
+          expect(check.snapshot.released, isFalse);
+          expect(check.snapshot.settled, isFalse);
+          expect(
+            evidence.resources[LinkResource.connector],
+            ReleaseState.releasing,
+          );
+        }
+        if (outcome == 'dial') {
+          evidence.temporaryLookupFailure = true; // Conflicting observation.
+          lookup.complete(InternetAddress.loopbackIPv4);
+        } else {
+          lookup.completeError(
+            outcome == 'permanent'
+                ? const SocketException('TemporaryLookupFailure')
+                : const TemporaryLookupFailure(),
+          );
+        }
+        await run;
+        expect(
+          check.snapshot.failure?.temporaryLookupFailure,
+          outcome == 'lookup',
+        );
+        expect(check.snapshot.failure?.kind, switch (outcome) {
+          'cancel' => 'canceled',
+          'timeout' => 'initializationTimeout',
+          _ => 'transport',
+        });
+        expect(
+          (evidence.dnsCalls, evidence.dnsSettled, evidence.opens),
+          (1, 1, 1),
+        );
+        expect(
+          (dials, evidence.deliveries, evidence.submissions),
+          (outcome == 'dial' ? 1 : 0, 0, 0),
+        );
+        expect(check.snapshot.released, isTrue);
+        expect(clock.hasActiveTimers, isFalse);
+      },
+    );
+  }
+
   test('fresh real sessions publish info before actual close; only initialization pair', () async {
     for (final input in [
       UsbSerialTarget(portPath: ' exact\tpath '),

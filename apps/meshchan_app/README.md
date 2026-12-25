@@ -492,6 +492,38 @@ changes to the current choice, even a rename. **Delete** clears any matching
 choice and launch reference. An operation already underway keeps its original
 target through cleanup.
 
+## Stop and switch targets (2E.6)
+
+Editing a saved connection leaves an admitted operation on its original
+target. **Open** and **Use manual input** change your selection when the
+controls are available. Changing the selection during a retry wait ends
+permission for further retries. Browsing the switch dialog changes nothing.
+
+On **Device** or **Diagnostics**, choose **Stop and switch…** during a Check,
+Ping, finite Responder or BLE scan. Pick a saved connection or a manual
+connection type. Review the current operation and destination.
+
+- **Dismiss** or Escape leaves the operation running with its existing
+  permissions. To stop without choosing a destination, use **Cancel check**,
+  **Cancel** or **Stop scan**.
+- **Stop and switch** asks the original operation to stop. A command already
+  sent cannot be recalled. While cleanup finishes, **Change destination**
+  replaces the pending choice. **Cancel switch** drops that choice. The
+  stop request still stands and retries stay canceled. During USB enumeration,
+  **Switch after Refresh…** waits for Refresh to finish and discards its list.
+- After release, review the destination on **Device**. Confirm saved TCP
+  with **Use this configuration**. For USB or BLE, run **Refresh** or **Scan**
+  and choose a current row as described above. For manual TCP, check your
+  session inputs. Switching alone never changes the last-used reference.
+
+Only a separate **Check device** or **Start and record** requests access.
+The ordinary App may still block both actions if a previous reply could
+arrive, even after a successful Check or an address change. BLE also needs
+current command-path evidence. The original operation keeps its result,
+cleanup and any recorded History. Quit discards a pending switch.
+
+See the [switching and cleanup trials](../../docs/validation/phase-2e6-target-switch.md).
+
 ## Optional TCP Check retries (2E.5)
 
 On Device, **Retry temporary DNS failures for this check** starts unchecked.

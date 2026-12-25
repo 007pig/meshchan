@@ -110,6 +110,76 @@ void main() {
     expect(runtime.openPortCount, 0);
     expect(runtime.pendingCount, 0);
   });
+  for (final choice in LeaveChoice.values) {
+    test(
+      'E05 Quit during Check cleanup clears the destination: $choice',
+      () async {
+        final dir = Directory.systemTemp.createTempSync(
+          'meshchan-switch-quit-',
+        );
+        final port = ReceivePort();
+        final ready = port.first;
+        final runtime = RuntimeController(
+          resolveDirectory: () async => dir.path,
+          entry: deviceFixtureEntry(port.sendPort),
+        );
+        final quit = DraftQuitCoordinator(runtime);
+        await runtime.start();
+        final commands = ((await ready) as DeviceFixtureReady).commands;
+        port.close();
+        addTearDown(() async {
+          commands.send(DeviceFixtureControl.release);
+          await runtime.shutdown();
+          quit.disposeEditors();
+          dir.deleteSync(recursive: true);
+        });
+        Future<LeaveChoice> discard({required bool unknown}) async =>
+            LeaveChoice.discard;
+        await quit.editor.newDraft(discard);
+        quit.editor.body.text = 'Pending edit';
+        final device = quit.device;
+        device.selectMode(DeviceConnectionMode.tcp);
+        device.host.text = 'owned.invalid';
+        device.port.text = '5000';
+        await device.check();
+        await deviceState(runtime, (s) => s.deviceCheck?.info != null);
+        final observed = runtime.snapshot.deviceCheck!.resultObservedAt;
+        device.stopAndSwitch(
+          device.switchIdentity!,
+          manual: DeviceConnectionMode.usb,
+        );
+        expect(device.switchDestination, 'Manual USB');
+        quit.prompt = ({required unknown}) async => choice;
+        final closing = quit.requestQuit();
+        expect(device.switchDestination, isNull);
+        if (choice == LeaveChoice.continueEditing) {
+          expect(await closing, isFalse);
+          expect(quit.editor.body.text, 'Pending edit');
+          expect(device.mode, DeviceConnectionMode.tcp);
+          quit.prompt = discard;
+        }
+        final closed = choice == LeaveChoice.continueEditing
+            ? quit.requestQuit()
+            : closing;
+        await deviceState(runtime, (s) => s.stopReceived);
+        expect(runtime.snapshot.deviceCheck!.released, isFalse);
+        commands.send(DeviceFixtureControl.release);
+        expect(await closed, isTrue);
+        expect(runtime.snapshot.deviceCheck!.resultObservedAt, observed);
+        expect(device.switchDestination, isNull);
+        final store = await CoreStorage.open(dataDirectory: dir);
+        try {
+          expect(
+            (await store.drafts.list()).items.length,
+            choice == LeaveChoice.save ? 1 : 0,
+          );
+          expect((await store.history.query()).items, isEmpty);
+        } finally {
+          await store.close();
+        }
+      },
+    );
+  }
   for (final target in EditorTarget.values) {
     for (final choice in LeaveChoice.values) {
       test('occupied check + dirty $target + quit $choice', () async {

@@ -17,6 +17,7 @@ import '../runtime/protocol.dart';
 import '../widgets/selectable_label.dart';
 import 'model.dart';
 import 'saved_connections.dart';
+import 'switch_view.dart';
 
 class DeviceView extends StatefulWidget {
   const DeviceView({super.key, required this.model});
@@ -287,6 +288,7 @@ class _DeviceViewState extends State<DeviceView> {
                 ),
               ],
             ),
+            TargetSwitch(model: model),
             if (model.snapshot.retry case final retry?
                 when retry.id == attempt?.id)
               _RetryStatus(model: model, retry: retry, attempt: attempt!),

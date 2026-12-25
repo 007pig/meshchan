@@ -96,6 +96,34 @@ final class ConnectionSession {
   Future<LastUsedConnection> lastUsed() async =>
       (await _runtime.request(const ReadLastUsed()) as LastUsedValue).selection;
 
+  // A displaced confirmation may still be inside SQLite commit. Its receipt
+  // remains relevant even after its source no longer names the selection.
+  int _confirmations = 0;
+  bool get confirmationPending => _confirmations != 0;
+
+  /// Keep the current selection intact until the caller verifies that the
+  /// destination still belongs to this switch, including after an ABA change.
+  Future<void> stageSwitch(
+    LocalId id,
+    int revision,
+    bool Function() current,
+    void Function() installed,
+  ) async {
+    final token = _load;
+    final value = await _runtime.request(ReadConnection(id)) as ConnectionValue;
+    if (!current() ||
+        token != _load ||
+        changing(id) ||
+        value.record?.id != id ||
+        value.revision != revision) {
+      return;
+    }
+    _reset(ConnectionPhase.pending)?.ignore();
+    _install(value);
+    installed();
+    _notify();
+  }
+
   Future<void> read(LocalId id) => _open(ReadConnection(id));
   Future<void> restore() => _open(const RestoreConnection());
 
@@ -267,6 +295,7 @@ final class ConnectionSession {
       id: row!.id,
       request: _runtime._nextId + 1,
     );
+    ++_confirmations;
     _notify();
     try {
       final reply = await _runtime._request(
@@ -291,6 +320,7 @@ final class ConnectionSession {
       }
       rethrow;
     } finally {
+      --_confirmations;
       _notify();
     }
   }

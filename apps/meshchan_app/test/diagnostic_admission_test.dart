@@ -3,6 +3,10 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/device/model.dart';
+import 'package:meshchan_app/diagnostics/model.dart';
+import 'package:meshchan_app/profiles/preview.dart';
+import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
@@ -10,7 +14,9 @@ import 'package:meshcore_link/meshcore_link.dart';
 
 import '../../../packages/meshchan_core/test/history/support.dart'
     show Fixture, HistoryControl;
+import '../tool/ble_recorded_storage.dart' show seedRecordedPresets;
 import '../tool/device_fixture.dart';
+import '../tool/device_scenario.dart' show deviceState;
 import '../tool/diagnostic_fixture.dart';
 import 'recording_adapter_test.dart' show ControlledRecording, finishedResult;
 import 'support/connection_barrier.dart';
@@ -158,7 +164,159 @@ final class _AdmissionDispatcher {
   }
 }
 
+// Hold the durable commit's return to Core, before factory admission.
+class _RegistrationBarrier extends HistoryControl {
+  Future<void> Function()? hold;
+  @override
+  Future<void> commitTransaction(inner) async {
+    await super.commitTransaction(inner);
+    final barrier = hold;
+    hold = null;
+    await barrier?.call();
+  }
+}
+
+void Function(WorkerBootstrap) _registrationEntry(SendPort observer) => (boot) {
+  final commands = ReceivePort();
+  final control = _RegistrationBarrier();
+  final resume = Completer<void>();
+  late ControlledStorage store;
+  final worker = WorkerDispatcher(
+    boot,
+    send: boot.events.send,
+    finish: commands.close,
+    openStorage: (dir) async {
+      store = ControlledStorage(
+        await Fixture(dataDirectory: dir).open(control: control),
+      );
+      store.beforeRecord = () {
+        control.hold = () {
+          observer.send('committed');
+          return resume.future;
+        };
+      };
+      return store;
+    },
+    createDiagnosticTransport: (_) => throw StateError('Unexpected factory'),
+  );
+  commands.listen((message) {
+    if (message == 'resume') {
+      if (!resume.isCompleted) resume.complete();
+    } else if (message == 'counts') {
+      final attempt = worker.attempts.latest!;
+      observer.send((
+        requests: worker.attempts.requests,
+        children: worker.attempts.children,
+        records: store.records,
+        factories: attempt.factoryCalls,
+        opens: attempt.link.opens,
+        submissions: attempt.link.submissions,
+        datagrams: attempt.link.datagrams,
+      ));
+      observer.send(
+        attempt.recording!.saves
+            .where((s) => s.state == SaveOutcome.committed)
+            .map((s) => s.phase)
+            .toList(),
+      );
+    } else {
+      worker.receive(message);
+    }
+  });
+  observer.send(commands.sendPort);
+  boot.events.send(WorkerHello(boot.generation, commands.sendPort));
+  worker.start();
+};
+
 void main() {
+  for (final operation in [
+    DiagnosticOperation.ping,
+    DiagnosticOperation.respond,
+  ]) {
+    test(
+      'R07c switch after durable ${operation.name} registration skips the factory',
+      () async {
+        final fixture = Fixture();
+        addTearDown(fixture.close);
+        final presets = await seedRecordedPresets(fixture.directory);
+        final observer = ReceivePort();
+        final events = StreamIterator(observer);
+        final runtime = RuntimeController(
+          resolveDirectory: () async => fixture.directory.path,
+          entry: _registrationEntry(observer.sendPort),
+        );
+        final device = DeviceModel(runtime);
+        final diagnostics = DiagnosticsModel(runtime, device);
+        SendPort? commands;
+        late String run;
+        try {
+          await runtime.start();
+          expect(await events.moveNext(), isTrue);
+          commands = events.current as SendPort;
+          device.selectMode(DeviceConnectionMode.tcp);
+          device.host.text = 'owned.invalid';
+          device.port.text = '1234';
+          diagnostics.changeOperation(operation);
+          if (operation == DiagnosticOperation.ping) {
+            diagnostics.mode = ContentMode.hex;
+            diagnostics.content.text = '01';
+          }
+          await diagnostics.select(presets[operation]);
+          await diagnostics.startDiagnostic();
+          final original = diagnostics.frozenRequest;
+          expect(await events.moveNext(), isTrue);
+          expect(events.current, 'committed');
+          device.stopAndSwitch(
+            device.switchIdentity!,
+            manual: DeviceConnectionMode.usb,
+          );
+          await deviceState(
+            runtime,
+            (s) => s.operation?.cancelRequested == true,
+          );
+          expect(runtime.switchReleased, isFalse);
+          expect(device.mode, DeviceConnectionMode.tcp);
+          commands.send('resume');
+          await deviceState(runtime, (_) => runtime.switchReleased);
+          await runtime.request(const GetStatus());
+          expect(device.mode, DeviceConnectionMode.usb);
+          expect(diagnostics.frozenRequest, same(original));
+          final result = diagnostics.matchingAttempt!;
+          expect(result.logical, LogicalReason.canceled);
+          expect(result.resourcesReleased, isTrue);
+          run = result.runId!;
+          commands.send('counts');
+          expect(await events.moveNext(), isTrue);
+          expect(events.current, (
+            requests: 1,
+            children: 1,
+            records: 1,
+            factories: 0,
+            opens: 0,
+            submissions: 0,
+            datagrams: 0,
+          ));
+          expect(await events.moveNext(), isTrue);
+          expect(events.current, [
+            RecordingPhase.registration,
+            RecordingPhase.logical,
+            RecordingPhase.cleanup,
+            RecordingPhase.cleanup,
+          ]);
+        } finally {
+          commands?.send('resume');
+          diagnostics.dispose();
+          device.dispose();
+          expect((await runtime.shutdown()).canExit, isTrue);
+          await events.cancel();
+          observer.close();
+        }
+        final reader = await fixture.open();
+        expect(await fixture.ids(reader), [LocalId(run)]);
+        expect((await reader.history.read(LocalId(run))).operation, operation);
+      },
+    );
+  }
   for (final delete in [false, true]) {
     test(
       'Worker fences saved starts during and after ${delete ? "delete" : "edit"}',

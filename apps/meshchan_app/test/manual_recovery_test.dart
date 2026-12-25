@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_app/device/model.dart';
 import 'package:meshchan_app/profiles/parameter_form.dart';
 import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/controller.dart';
@@ -12,14 +14,21 @@ import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 import 'package:meshcore_link/src/transport/tcp_transport.dart';
 
+import '../../../packages/meshchan_core/test/history/support.dart'
+    show Fixture, HistoryControl;
 import '../../../packages/meshcore_link/test/support/tcp_ownership_fixture.dart';
 import '../tool/tcp_fixture.dart';
 import 'diagnostic_admission_test.dart' show ControlledStorage;
 import 'support/connection_ui.dart';
 
-void Function(WorkerBootstrap) _entry(bool lookup, SendPort events) => (boot) {
+void Function(WorkerBootstrap) _entry(
+  bool lookup,
+  SendPort events, {
+  required bool holdSave,
+}) => (boot) {
   final commands = ReceivePort();
   late ControlledStorage store;
+  final resume = Completer<void>();
   var lookups = 0;
   CompanionTransport create(ConnectionTarget target) => TcpTransport(
     target as TcpTarget,
@@ -31,14 +40,35 @@ void Function(WorkerBootstrap) _entry(bool lookup, SendPort events) => (boot) {
   );
   final worker = WorkerDispatcher(
     boot,
-    openStorage: (dir) async =>
-        store = ControlledStorage(await CoreStorage.open(dataDirectory: dir)),
+    openStorage: (dir) async {
+      if (!holdSave) {
+        return store = ControlledStorage(
+          await CoreStorage.open(dataDirectory: dir),
+        );
+      }
+      final control = HistoryControl();
+      store = ControlledStorage(
+        await Fixture(dataDirectory: dir).open(control: control),
+      );
+      store.beforeFactory = () {
+        // Registration is durable. Hold the first result transaction.
+        control.beforeCommit = () {
+          events.send('saving');
+          return resume.future;
+        };
+      };
+      return store;
+    },
     send: boot.events.send,
     finish: commands.close,
     createCheckTransport: create,
     createDiagnosticTransport: create,
   );
   commands.listen((message) {
+    if (message == 'resume') {
+      if (!resume.isCompleted) resume.complete();
+      return;
+    }
     // The marker follows every UI request on the same command port.
     if (message == 'counts') {
       final a = worker.attempts.latest!;
@@ -77,10 +107,16 @@ void Function(WorkerBootstrap) _entry(bool lookup, SendPort events) => (boot) {
 };
 
 void main() {
-  for (final lookup in [true, false]) {
+  for (final (lookup, holdSave) in [
+    (true, false),
+    (false, false),
+    (false, true),
+  ]) {
     testWidgets(
       lookup
           ? 'R02 Check again after a temporary lookup failure'
+          : holdSave
+          ? 'E04 switch waits for Ping save and preserves the timed-out send'
           : 'E04 unresolved Ping blocks Check and Start across pages',
       (tester) async {
         tester.view.physicalSize = const Size(1100, 850);
@@ -99,7 +135,7 @@ void main() {
           port.listen((dynamic e) => events.add(e as Object));
           final runtime = RuntimeController(
             resolveDirectory: () async => dir.path,
-            entry: _entry(lookup, port.sendPort),
+            entry: _entry(lookup, port.sendPort, holdSave: holdSave),
           );
           addTearDown(() async {
             await runtime.shutdown();
@@ -111,6 +147,7 @@ void main() {
         final listener = owner.endpoint;
         await ui.mount();
         final control = events.removeAt(0) as SendPort;
+        if (holdSave) addTearDown(() => control.send('resume'));
         final d = ui.quit.device;
         final m = ui.quit.diagnostics;
         Future<void> sample(int n) async {
@@ -192,6 +229,35 @@ void main() {
               if (!lookup) ...[0x0a, 0x3e],
             ]);
           });
+          if (holdSave) {
+            await ui.until(
+              () => events.isNotEmpty && m.matchingAttempt?.logical != null,
+            );
+            expect(events.removeAt(0), 'saving');
+            final before = m.matchingAttempt!;
+            expect(before.runId, isNotNull);
+            expect(before.done, isFalse);
+            expect(ui.runtime.switchReleased, isFalse);
+            await ui.click(find.text('Stop and switch…'));
+            await tester.pump(const Duration(milliseconds: 300));
+            await ui.click(find.text('Manual USB'));
+            await ui.click(find.text('Stop and switch'));
+            await tester.pump(const Duration(milliseconds: 300));
+            await ui.until(() => m.matchingAttempt?.cancelRequested == true);
+            expect(d.switchDestination, isNotNull);
+            expect(d.canAccess || m.canStart, isFalse);
+            control.send('resume');
+            await ui.until(
+              () =>
+                  d.switchDestination == null &&
+                  d.mode == DeviceConnectionMode.usb,
+            );
+            expect(m.matchingAttempt!.runId, before.runId);
+            expect(m.matchingAttempt!.observedAt, before.observedAt);
+            expect(m.matchingAttempt!.logical, before.logical);
+            expect(d.selectedTarget, isNull);
+            expect(ui.runtime.switchReleased, isTrue);
+          }
           await ui.until(
             () =>
                 ui.runtime.snapshot.gate == DeviceGateState.free &&

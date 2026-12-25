@@ -304,6 +304,68 @@ void main() {
     },
   );
 
+  test(
+    'E05 a switch waits for native scan release and retires the frozen rows',
+    () async {
+      final fixture = _RuntimeFixture();
+      await fixture.start();
+      final device = fixture.quit.device;
+      await device.scanBle();
+      final generation = await fixture.startAtChannel();
+      await fixture.advertise(generation);
+      final row = device.bleSnapshot!.candidates.single;
+      device.stopAndSwitch(
+        device.switchIdentity!,
+        manual: DeviceConnectionMode.tcp,
+      );
+      final stop = await fixture.stopAtChannel(generation);
+      expect(device.canAccess, isFalse);
+      device.stopAndSwitch(
+        device.switchIdentity!,
+        manual: DeviceConnectionMode.ble,
+      );
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+      stop.reply(_released);
+      await fixture.waitFree();
+      await deviceState(
+        fixture.runtime,
+        (_) => device.switchDestination == null,
+      );
+      expect(device.canScanBle, isTrue);
+      expect(device.hasCurrentBleList, isFalse);
+      expect(device.selectBle(row.id), isNull);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+    },
+  );
+
+  test('E05 stop before a delayed Scan grant prevents activation', () async {
+    final events = ReceivePort();
+    final messages = StreamIterator<Object?>(events);
+    addTearDown(() async {
+      await messages.cancel();
+      events.close();
+    });
+    final fixture = _RuntimeFixture(entry: _holdScanGrant(events.sendPort));
+    await fixture.start();
+    expect(await messages.moveNext(), isTrue);
+    final control = messages.current as SendPort;
+    final device = fixture.quit.device;
+    final scanning = device.scanBle();
+    expect(await messages.moveNext(), isTrue);
+    expect(messages.current, isA<BleScanGranted>());
+    device.stopAndSwitch(
+      device.switchIdentity!,
+      manual: DeviceConnectionMode.tcp,
+    );
+    await scanning;
+    expect(device.mode, DeviceConnectionMode.ble);
+    control.send(_FixtureControl.grant);
+    await fixture.waitFree();
+    await deviceState(fixture.runtime, (_) => device.switchDestination == null);
+    expect(device.mode, DeviceConnectionMode.tcp);
+    expect(fixture.backend.hasWaitingRequest, isFalse);
+  });
+
   test('Deleting the BLE candidate stops an active native scan', () async {
     final fixture = _RuntimeFixture();
     await fixture.start();
@@ -792,6 +854,78 @@ void main() {
         );
       });
     }
+  }
+
+  for (final lost in [false, true]) {
+    test(
+      'E05 retired scan switch stays retired after late release, Worker lost=$lost',
+      () async {
+        final clock = _ScanClock();
+        final events = ReceivePort();
+        final ready = events.first;
+        addTearDown(events.close);
+        final fixture = _RuntimeFixture(
+          clock: clock,
+          entry: _unreportedExit(events.sendPort),
+        );
+        await fixture.start();
+        final control = await ready as SendPort;
+        final device = fixture.quit.device;
+        device.host.text = 'retained.invalid';
+        await device.scanBle();
+        final generation = await fixture.startAtChannel();
+        device.stopAndSwitch(
+          device.switchIdentity!,
+          manual: DeviceConnectionMode.tcp,
+        );
+        final stop = await fixture.stopAtChannel(generation);
+        expect(device.switchDestination, 'Manual TCP');
+        if (lost) {
+          control.send(_FixtureControl.exitUnreported);
+          await deviceState(fixture.runtime, (s) => s.workerExited);
+          expect(fixture.runtime.snapshot.owner, OwnerFact.unknown);
+          expect(device.switchDestination, isNull);
+          stop.reply(_released);
+          await fixture.stopped(generation);
+          await deviceState(
+            fixture.runtime,
+            (_) =>
+                fixture.runtime.bleSnapshot!.phase == BleDiscoveryPhase.frozen,
+          );
+          expect((await fixture.runtime.shutdown()).canExit, isFalse);
+          fixture.verifiedUnreportedExit();
+        } else {
+          clock.now += BleDiscoveryOwner.releaseBudget;
+          stop.reply(_pendingRelease);
+          await fixture.stopped(generation, observerSettled: false);
+          await deviceState(
+            fixture.runtime,
+            (s) => s.gate == DeviceGateState.quarantined,
+          );
+          expect(device.canAccess, isFalse);
+          // Scan quarantine projects a fault while the Worker retains the
+          // lease. The shared restriction outlives the discarded switch.
+          expect(device.snapshot.phase, RuntimePhase.fault);
+          expect(device.snapshot.scanQuarantined, isTrue);
+          expect(device.restrictionMessage, contains('unconfirmed'));
+          expect(device.switchDestination, isNull);
+          expect(device.switchIdentity, isNull);
+          await fixture.stopped(generation + 1);
+          await fixture.runtime.request(const GetStatus());
+          expect(device.canAccess, isFalse);
+          expect(device.snapshot.scanQuarantined, isTrue);
+          await fixture.stopped(generation);
+          await fixture.waitFree();
+          expect(device.snapshot.scanQuarantined, isFalse);
+          expect(device.snapshot.phase, RuntimePhase.ready);
+        }
+        expect(device.mode, DeviceConnectionMode.ble);
+        expect(device.host.text, 'retained.invalid');
+        expect(device.switchDestination, isNull);
+        expect(fixture.runtime.deviceIntentCount, 0);
+        expect(fixture.backend.hasWaitingRequest, isFalse);
+      },
+    );
   }
 
   test('unreported worker exit independently initiates root scan cleanup', () async {

@@ -14,9 +14,13 @@ final class ListConnections extends ConnectionRequest {
 }
 
 final class ConnectionPage extends ReplyValue {
-  ConnectionPage(Iterable<SavedConnection> rows, this.nextCursor)
-    : items = List.unmodifiable(rows);
+  ConnectionPage(
+    Iterable<SavedConnection> rows,
+    this.nextCursor, [
+    this.revisions = const {},
+  ]) : items = List.unmodifiable(rows);
   final List<SavedConnection> items;
+  final Map<LocalId, int> revisions;
   final LocalId? nextCursor;
 }
 

@@ -8,6 +8,7 @@ import 'package:meshcore_link/meshcore_link.dart'
 
 import '../ble/ble_discovery.dart';
 import '../device/model.dart';
+import '../device/switch_view.dart';
 import '../profiles/choice.dart';
 import '../profiles/editor.dart';
 import '../profiles/parameter_form.dart';
@@ -160,6 +161,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 ),
               ],
             ),
+            TargetSwitch(model: m.device, composing: m.composing),
             if (!workerExited && m.starting && current == null)
               const Text('Start request submitted. Waiting for admission.')
             else if (m.actionFailure case final failure?)

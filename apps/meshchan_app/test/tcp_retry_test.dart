@@ -27,6 +27,10 @@ enum _Trial {
   cancelSecond,
   cancelSecondLookup,
   cancelAfterSuccess,
+  switchFirstWait,
+  switchSecondWait,
+  switchVerification,
+  switchAdmitted,
   r03a,
   manual,
   switchBack,
@@ -117,7 +121,9 @@ void Function(WorkerBootstrap) _entry(_Trial trial, SendPort events) => (boot) {
     final n = ++lookups;
     try {
       if (trial == _Trial.r03a ||
-          trial == _Trial.cancelSecondLookup && n == 2) {
+          (trial == _Trial.cancelSecondLookup ||
+                  trial == _Trial.switchAdmitted) &&
+              n == 2) {
         events.send('resolving');
         await held.future;
       }
@@ -134,6 +140,7 @@ void Function(WorkerBootstrap) _entry(_Trial trial, SendPort events) => (boot) {
         _Trial.firstSuccess || _Trial.refused => 0,
         _Trial.thirdSuccess ||
         _Trial.cancelSecond ||
+        _Trial.switchSecondWait ||
         _Trial.cancelSecondLookup => 2,
         _Trial.exhausted => 3,
         _ => 1,
@@ -194,8 +201,12 @@ void Function(WorkerBootstrap) _entry(_Trial trial, SendPort events) => (boot) {
     },
   );
   void Function()? queued;
+  ConfirmCheckRetry? confirmation;
   commands.listen((message) {
     switch (message) {
+      case ConfirmCheckRetry() when trial == _Trial.switchVerification:
+        confirmation = message;
+        events.send('verifying');
       case 'counts':
         final _Counts counts = (
           requests: worker.attempts.requests,
@@ -233,6 +244,7 @@ void Function(WorkerBootstrap) _entry(_Trial trial, SendPort events) => (boot) {
         queued = clock.scheduled[clock.active.single]!;
       case 'replay':
         queued!();
+        if (confirmation != null) worker.receive(confirmation);
       case 'early':
         clock.fireFirst();
       case 'release':
@@ -390,6 +402,13 @@ void main() {
         control.send(tick);
       }
 
+      void stopAndSwitch() {
+        expect(runtime.switchReleased, isFalse);
+        final identity = d.switchIdentity!;
+        d.stopAndSwitch(identity, manual: DeviceConnectionMode.usb);
+        expect(d.canAccess, isFalse);
+      }
+
       if (trial == _Trial.r03a) {
         expect(await next(), 'resolving');
         await ui.click(find.text('Cancel check'));
@@ -436,6 +455,12 @@ void main() {
         await waitForDelay(1);
         first = d.checkAttempt!.resultObservedAt!;
         switch (trial) {
+          case _Trial.switchFirstWait:
+            stopAndSwitch();
+          case _Trial.switchVerification:
+            await advanceDelay(1);
+            expect(await next(), 'verifying');
+            stopAndSwitch();
           case _Trial.e03:
             await ui.click(find.text('Cancel check'));
           case _Trial.pause:
@@ -516,10 +541,15 @@ void main() {
               control.send('replay');
             }
             await advanceDelay(1);
-            if (trial == _Trial.cancelSecondLookup) {
+            if (trial == _Trial.cancelSecondLookup ||
+                trial == _Trial.switchAdmitted) {
               expect(await next(), 'resolving');
               await ui.until(() => runtime.snapshot.retry?.child == 2);
-              await ui.click(find.text('Cancel check'));
+              if (trial == _Trial.switchAdmitted) {
+                stopAndSwitch();
+              } else {
+                await ui.click(find.text('Cancel check'));
+              }
               await ui.until(() => d.checkAttempt?.cancelApplied == true);
               final pending = await counts();
               expect(
@@ -532,9 +562,12 @@ void main() {
               _Trial.thirdSuccess,
               _Trial.exhausted,
               _Trial.cancelSecond,
+              _Trial.switchSecondWait,
             }.contains(trial)) {
               await waitForDelay(2);
-              if (trial == _Trial.cancelSecond) {
+              if (trial == _Trial.switchSecondWait) {
+                stopAndSwitch();
+              } else if (trial == _Trial.cancelSecond) {
                 await ui.click(find.text('Cancel check'));
               } else {
                 await advanceDelay(2);
@@ -578,11 +611,28 @@ void main() {
             runtime.snapshot.retry?.active != true,
       );
       final result = runtime.snapshot.retry;
+      if (const {
+        _Trial.switchFirstWait,
+        _Trial.switchSecondWait,
+        _Trial.switchAdmitted,
+        _Trial.switchVerification,
+      }.contains(trial)) {
+        await ui.until(
+          () =>
+              d.mode == DeviceConnectionMode.usb && d.switchDestination == null,
+        );
+        expect(runtime.switchReleased, isTrue);
+        expect(ui.session.phase, ConnectionPhase.manual);
+        expect(d.selectedTarget, isNull);
+        expect(d.retryTemporaryDns, isFalse);
+      }
       final children = switch (trial) {
         _Trial.thirdSuccess || _Trial.exhausted => 3,
         _Trial.e02 ||
         _Trial.manual ||
         _Trial.cancelSecond ||
+        _Trial.switchSecondWait ||
+        _Trial.switchAdmitted ||
         _Trial.cancelSecondLookup ||
         _Trial.cancelAfterSuccess ||
         _Trial.early ||
@@ -598,6 +648,10 @@ void main() {
         expect(result.end, switch (trial) {
           _Trial.exhausted => RetryEnd.exhausted,
           _Trial.stop ||
+          _Trial.switchFirstWait ||
+          _Trial.switchSecondWait ||
+          _Trial.switchVerification ||
+          _Trial.switchAdmitted ||
           _Trial.cancelSecondLookup ||
           _Trial.e03 ||
           _Trial.cancelSecond ||

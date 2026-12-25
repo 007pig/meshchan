@@ -57,7 +57,13 @@ extension _ConnectionWorker on WorkerDispatcher {
             size: PageSize(request.size),
             after: request.after,
           );
-          return ConnectionPage(page.items, page.nextCursor);
+          return ConnectionPage(
+            page.items,
+            page.nextCursor,
+            Map.unmodifiable({
+              for (final row in page.items) row.id: _revisions[row.id] ?? 0,
+            }),
+          );
         });
       case ReadLastUsed():
         enqueue(() async => LastUsedValue(await repository.lastUsed()));

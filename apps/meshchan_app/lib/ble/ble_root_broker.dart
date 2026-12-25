@@ -3,13 +3,16 @@ part of 'ble_discovery.dart';
 /// Owns the root ends of one worker generation. It forwards complete GATT
 /// frames and never holds a Companion Session or acquires Bluetooth itself.
 final class BleRootBroker {
-  BleRootBroker(this._binding) {
+  BleRootBroker(this._binding, {this.onIdle}) {
     _ordered.listen(_receiveOrdered);
     _control.listen(_receiveControl);
     unawaited(_settled.future.then<void>((_) {}, onError: (Object _) {}));
   }
 
   final BleDiscoveryBinding _binding;
+  final void Function()? onIdle;
+  // The ordered preflight lane can trail the Worker gate snapshot.
+  bool get idle => _active == null && _preflight == null;
   final _ordered = ReceivePort('BLE operations');
   final _control = ReceivePort('BLE control');
   final _settled = Completer<void>();
@@ -106,11 +109,15 @@ final class BleRootBroker {
             acceptedAt > _binding.now ||
             acceptedAt >= current.grant.cutoff) {
           _preflight = null;
+          onIdle?.call();
           return;
         }
         current.committed = true;
       case BleBridgeRetirePreflight(:final scope):
-        if (_preflight?.grant.scope == scope) _preflight = null;
+        if (_preflight?.grant.scope == scope) {
+          _preflight = null;
+          onIdle?.call();
+        }
       case final BleBridgeOpen open:
         _open(open);
       case final BleBridgeOperation operation:
@@ -242,6 +249,7 @@ final class BleRootBroker {
       _highestAttempt = message.attempt;
       _cancelTombstone = message;
       _preflight = null;
+      onIdle?.call();
       _replyTombstone(message);
     }
   }
@@ -264,6 +272,7 @@ final class BleRootBroker {
     if (!identical(_active, released)) return;
     _active = null;
     _lastReleased = released;
+    onIdle?.call();
     _maybeFinishRetirement();
   }
 

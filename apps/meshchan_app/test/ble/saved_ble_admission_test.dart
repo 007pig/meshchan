@@ -5,6 +5,8 @@ import 'dart:isolate';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/ble/ble_discovery.dart';
+import 'package:meshchan_app/device/model.dart';
+import 'package:meshchan_app/diagnostics/model.dart';
 import 'package:meshchan_app/runtime/ble_command_path.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
@@ -24,6 +26,133 @@ const _hint = 'LOCAL_HINT_ONLY';
 enum _Hold { prepareReply, workerCommit, rootCommitAndOpen, rootOpen }
 
 void main() {
+  for (final hold in _Hold.values) {
+    for (final saved in [true, false]) {
+      for (final record in [false, true]) {
+        test(
+          'Switch from BLE at ${hold.name}, saved=$saved, Responder=$record',
+          () async {
+            final directory = await _directory();
+            final profiles = await seedRecordedPresets(directory);
+            final backend = recordedBackend(directory, BleRecordedPeer([]));
+            final events = ReceivePort();
+            final messages = StreamIterator(events);
+            final runtime = RuntimeController(
+              resolveDirectory: () async => directory.path,
+              bleDiscovery: BleDiscoveryOwner(backend),
+              entry: _relay(events.sendPort, hold),
+            );
+            final device = DeviceModel(runtime);
+            final diagnostics = DiagnosticsModel(runtime, device);
+            SendPort? control;
+            LocalId? pointer;
+            String? run;
+            final admitted =
+                hold == _Hold.rootCommitAndOpen || hold == _Hold.rootOpen;
+            try {
+              await runtime.start();
+              expect(await messages.moveNext(), isTrue);
+              control = messages.current as SendPort;
+              if (saved) {
+                pointer = (await runtime.connections.save(
+                  BleConnectionContent(name: _name, hint: _hint),
+                )).id;
+                await runtime.connections.read(pointer);
+                await _select(runtime);
+              } else {
+                device.selectMode(DeviceConnectionMode.ble);
+                await _scan(runtime);
+                device.selectBle(runtime.bleSnapshot!.candidates.single.id);
+              }
+              final original = device.selectedTarget! as BleTarget;
+              final calls = backend.nativeCalls;
+              if (record) {
+                diagnostics.changeOperation(DiagnosticOperation.respond);
+                await diagnostics.select(profiles[DiagnosticOperation.respond]);
+                expect(diagnostics.canStart, isTrue);
+              } else {
+                expect(device.canCheck, isTrue);
+              }
+              final start = record
+                  ? diagnostics.startDiagnostic()
+                  : device.check();
+              expect(await messages.moveNext(), isTrue);
+              expect(messages.current, isA<Duration>());
+              if (admitted) await start;
+              expect(runtime.switchReleased, isFalse);
+              device.stopAndSwitch(
+                device.switchIdentity!,
+                manual: DeviceConnectionMode.tcp,
+              );
+              expect(device.canAccess, isFalse);
+              // Let scoped Cancel win over the delayed Commit or install
+              // the Close tombstone before the ordered Open reaches root.
+              await deviceState(runtime, (s) => s.gate == DeviceGateState.free);
+              if (hold == _Hold.prepareReply) {
+                await start;
+                await runtime.request(const GetStatus());
+                // The Worker has retired the reservation, but delivery of
+                // RetirePreflight on the separate ordered lane is still held.
+                expect(runtime.pendingCount, 0);
+                expect(runtime.switchReleased, isFalse);
+                expect(device.mode, DeviceConnectionMode.ble);
+                expect(device.switchDestination, isNotNull);
+              }
+              control.send(_Release.resume);
+              await start;
+              await runtime.request(const GetStatus());
+              await deviceState(runtime, (_) => runtime.switchReleased);
+              expect(device.mode, DeviceConnectionMode.tcp);
+              expect(device.switchDestination, isNull);
+              expect(runtime.resolveBleSelection(original), isNull);
+              expect(device.selectedTarget, isNull);
+              expect(runtime.deviceIntentCount, 1);
+              control.send(_Release.counts);
+              expect(await messages.moveNext(), isTrue);
+              expect(messages.current, (
+                opens: admitted ? 1 : 0,
+                attempt: admitted ? 1 : 0,
+                records: record && admitted ? 1 : 0,
+              ));
+              expect(backend.nativeCalls, calls);
+              expect(backend.attempts, isEmpty);
+              if (!admitted) {
+                expect(runtime.snapshot.operation, isNull);
+                expect(runtime.snapshot.deviceCheck, isNull);
+              } else if (record) {
+                final result = diagnostics.matchingAttempt!;
+                expect(result.resourcesReleased, isTrue);
+                expect(result.logical, LogicalReason.canceled);
+                expect(diagnostics.frozenTarget, original);
+                run = result.runId!;
+              } else {
+                expect(device.checkAttempt!.target, original);
+                expect(device.checkAttempt!.gateReleased, isTrue);
+                expect(device.checkAttempt!.cancelApplied, isTrue);
+              }
+            } finally {
+              control?.send(_Release.resume);
+              diagnostics.dispose();
+              device.dispose();
+              expect((await runtime.shutdown()).canExit, isTrue);
+              await messages.cancel();
+              events.close();
+              await backend.dispose();
+            }
+            final storage = await CoreStorage.open(dataDirectory: directory);
+            try {
+              expect((await storage.connections.lastUsed()).id, pointer);
+              final rows = (await storage.history.query()).items;
+              expect(rows.map((r) => r.runId.value), [?run]);
+            } finally {
+              await storage.close();
+            }
+          },
+        );
+      }
+    }
+  }
+
   test(
     'BLE-08 saved selection supplies no evidence after a scan or restart',
     () async {
@@ -485,6 +614,7 @@ typedef _Counts = ({int opens, int attempt, int records});
 
 void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
     (bootstrap) {
+      final holdReply = hold == _Hold.prepareReply;
       final commands = ReceivePort(), ordered = ReceivePort();
       final root = bootstrap.bleBridge!;
       final resume = Completer<void>();
@@ -494,6 +624,9 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
       int opens = 0, attempt = 0, records = 0;
       ordered
           .asyncMap((message) async {
+            if (message is BleBridgeRetirePreflight && holdReply) {
+              await resume.future;
+            }
             if (message is BleBridgeOpen) {
               opens++;
               attempt = message.attempt;
@@ -542,7 +675,7 @@ void Function(WorkerBootstrap) _relay(SendPort observer, _Hold hold) =>
           ),
         ),
         send: (event) {
-          if (hold == _Hold.prepareReply &&
+          if (holdReply &&
               !resume.isCompleted &&
               event is RequestReply &&
               event.value is BleStartPrepared) {

@@ -113,7 +113,237 @@ class _Fixture {
   }
 }
 
+Future<void> _switchDone(DeviceModel model) async {
+  final done = Completer<void>();
+  void observe() {
+    if (!done.isCompleted && model.switchDestination == null) done.complete();
+  }
+
+  model.addListener(observe);
+  observe();
+  try {
+    await done.future.timeout(const Duration(seconds: 10));
+  } finally {
+    model.removeListener(observe);
+  }
+}
+
 void main() {
+  for (final usb in [true, false]) {
+    test(
+      'E05 saved discovery destination requires a fresh list, USB=$usb',
+      () async {
+        final f = _Fixture();
+        await f.start();
+        await f.session.confirmTcp();
+        final row = await f.session.save(
+          usb
+              ? UsbConnectionContent(name: 'USB', portPath: _path)
+              : BleConnectionContent(name: 'BLE', hint: 'Test'),
+        );
+        final page = await f.device.switchPage();
+        f.control.send(_Action.holdOpen);
+        await f.device.check();
+        expect(await f.next(), f.session.target);
+        f.device.stopAndSwitch(
+          f.device.switchIdentity!,
+          saved: row,
+          revision: page.revisions[row.id],
+        );
+        f.control.send(_Action.proceed);
+        await _switchDone(f.device);
+        expect(f.session.candidate?.id, row.id);
+        expect(f.session.phase, ConnectionPhase.pending);
+        expect(f.device.hasCurrentBleList, isFalse);
+        expect(f.device.usbReady, isFalse);
+        expect(f.device.selectedTarget, isNull);
+        expect(f.device.canCheck, isFalse);
+        expect(f.diagnostics.canStart, isFalse);
+        await f.verify(f.b, counts: [0, 1, 1, 1]);
+      },
+    );
+  }
+  test(
+    'E05 a displaced confirmation must report before a manual switch completes',
+    () async {
+      final f = _Fixture();
+      await f.start();
+      f.control.send(_Action.holdReply);
+      final receipt = f.session.confirmTcp();
+      expect(await f.next(), 'held');
+      expect(await f.session.useManual(), WithdrawalOrder.committed);
+      f.device.useManual(DeviceConnectionMode.tcp);
+      f.device.host.text = 'manual.invalid';
+      f.device.port.text = '434';
+      f.control.send(_Action.holdOpen);
+      await f.device.check();
+      expect(await f.next(), f.device.selectedTarget);
+      f.device.stopAndSwitch(
+        f.device.switchIdentity!,
+        manual: DeviceConnectionMode.usb,
+      );
+      f.control.send(_Action.proceed);
+      await deviceState(f.runtime, (s) => s.deviceCheck?.gateReleased == true);
+      expect(f.device.mode, DeviceConnectionMode.tcp);
+      expect(f.device.switchDestination, 'Manual USB');
+      f.control.send(_Action.deliver);
+      await receipt;
+      await _switchDone(f.device);
+      expect(f.device.mode, DeviceConnectionMode.usb);
+      expect(f.device.selectedSource, isNull);
+      await f.verify(f.b, counts: [0, 1, 1, 1]);
+    },
+  );
+
+  test('E05 switching during USB Refresh waits for the reply and discards its rows', () async {
+    final f = _Fixture();
+    await f.start();
+    f.device.useManual(DeviceConnectionMode.usb);
+    f.control.send(_Action.holdPorts);
+    final reading = f.device.refresh();
+    expect(await f.next(), 'held');
+    f.device.stopAndSwitch(
+      f.device.switchIdentity!,
+      manual: DeviceConnectionMode.usb,
+    );
+    expect(f.device.canAccess, isFalse);
+    f.control.send(_Action.deliver);
+    await reading;
+    await _switchDone(f.device);
+    expect(f.device.ports, isEmpty);
+    expect(f.device.listed, isFalse);
+    expect(f.device.canCheck, isFalse);
+    await f.verify(f.a, counts: [1, 0]);
+  });
+  for (final outcome in [
+    'replace',
+    'failure',
+    'cancel',
+    'deleted',
+    'edited',
+    'read error',
+    'quit',
+  ]) {
+    test(
+      'E05 destination read survives only its own version: $outcome',
+      () async {
+        final f = _Fixture();
+        await f.start();
+        await f.session.confirmTcp();
+        final original = f.session.source;
+        final device = f.device;
+        f.control.send(_Action.holdOpen);
+        await device.check();
+        expect(await f.next(), f.session.target);
+        final page = await device.switchPage();
+        final b = page.items.singleWhere((row) => row.id == f.a);
+        void choose() => device.stopAndSwitch(
+          device.switchIdentity!,
+          saved: b,
+          revision: page.revisions[b.id],
+        );
+        final first = device.switchIdentity!;
+        choose();
+        final version = device.switchVersion;
+        device.stopAndSwitch(first, manual: DeviceConnectionMode.tcp);
+        expect(device.switchVersion, version);
+        expect(f.session.source, original);
+        expect(device.canChooseTarget, isFalse);
+        f.control.send(_Action.holdReply);
+        f.control.send(_Action.proceed);
+        expect(await f.next(), 'held');
+        expect(device.canCheck, isFalse);
+        expect(f.session.source, original);
+        switch (outcome) {
+          case 'replace' || 'failure':
+            device.stopAndSwitch(
+              device.switchIdentity!,
+              manual: DeviceConnectionMode.usb,
+            );
+            choose();
+            device.cancelSwitch(version);
+            await deviceState(
+              f.runtime,
+              (_) => device.switchDestination == null,
+            );
+            expect(f.session.candidate?.id, f.a);
+            expect(f.session.phase, ConnectionPhase.pending);
+            expect(device.selectedSource, isNull);
+          case 'cancel':
+            device.cancelSwitch(version);
+          case 'quit':
+            device.connectionEditor.quitting = true;
+            device.connectionEditor.quitting = false;
+          case 'deleted':
+            await f.session.delete(b.id);
+          case 'edited':
+            await f.session.save(
+              TcpConnectionContent(
+                name: 'Edited',
+                host: _tcp.host,
+                port: _tcp.port,
+              ),
+              id: b.id,
+            );
+            await f.session.save(_tcp, id: b.id);
+          case 'read error':
+            break;
+        }
+        final before = device.switchVersion;
+        f.control.send(
+          outcome == 'failure' || outcome == 'read error'
+              ? _Action.deliverReadFailure
+              : _Action.deliver,
+        );
+        await f.runtime.request(const GetStatus());
+        expect(device.switchDestination, isNull);
+        if (outcome != 'read error') expect(device.switchVersion, before);
+        if (outcome == 'replace' || outcome == 'failure') {
+          expect(f.session.candidate?.id, f.a);
+          expect(device.switchNotice, isNull);
+        } else {
+          expect(f.session.source, original);
+          expect(
+            device.switchNotice,
+            outcome == 'cancel' || outcome == 'quit'
+                ? isNull
+                : contains('Open it again'),
+          );
+        }
+        await f.verify(f.b, counts: [0, 1, 1, 1]);
+      },
+    );
+  }
+
+  test(
+    'E05 edit back to identical values invalidates an old list revision',
+    () async {
+      final f = _Fixture();
+      await f.start();
+      await f.session.confirmTcp();
+      f.control.send(_Action.holdOpen);
+      await f.device.check();
+      expect(await f.next(), f.session.target);
+      final page = await f.device.switchPage();
+      final b = page.items.singleWhere((row) => row.id == f.a);
+      await f.session.save(
+        UsbConnectionContent(name: 'Other', portPath: _path),
+        id: b.id,
+      );
+      await f.session.save(_tcp, id: b.id);
+      f.device.stopAndSwitch(
+        f.device.switchIdentity!,
+        saved: b,
+        revision: page.revisions[b.id],
+      );
+      f.control.send(_Action.proceed);
+      await _switchDone(f.device);
+      expect(f.device.switchNotice, contains('Open it again'));
+      expect(f.session.candidate?.id, f.b);
+      await f.verify(f.b, counts: [0, 1, 1, 1]);
+    },
+  );
+
   test('TCP edits respect saved candidates and composing text', () async {
     final f = _Fixture();
     await f.start();

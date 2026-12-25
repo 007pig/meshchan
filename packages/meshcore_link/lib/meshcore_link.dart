@@ -117,3 +117,4 @@ export 'src/transport/serial_transport.dart'
         UsbInitializationTransport,
         createUsbCompanionTransport;
 export 'src/link_evidence.dart' hide beginGuardedWrite;
+export 'src/transport/tcp_transport.dart' show TcpTransportFailure;

@@ -237,6 +237,7 @@ final class RuntimeSnapshot {
     this.maintenance,
     this.operation,
     this.deviceCheck,
+    this.retry,
     this.lastDeviceInfo,
     this.maintenanceAction,
   });
@@ -261,6 +262,7 @@ final class RuntimeSnapshot {
   final MaintenanceSnapshot? maintenance;
   final OperationSnapshot? operation;
   final DeviceCheckSnapshot? deviceCheck;
+  final CheckRetryStatus? retry;
   final DeviceInformation? lastDeviceInfo;
   final MaintenanceActionSnapshot? maintenanceAction;
 }
@@ -692,7 +694,10 @@ final class StartDeviceCheck extends DeviceStartRequest {
   @override
   BleBridgeStartKind get kind => BleBridgeStartKind.check;
   @override
-  bool get validInputs => _supportedDeviceTarget(target) && options.valid;
+  bool get validInputs =>
+      _supportedDeviceTarget(target) &&
+      options.valid &&
+      (!options.retryTemporaryDns || target is TcpTarget);
 }
 
 final class CancelDeviceCheck extends RuntimeRequest {
@@ -837,4 +842,27 @@ final class MaintenanceActionSnapshot {
   final bool done;
   final MaintenanceReportSnapshot? report;
   final RuntimeFault? error;
+}
+
+/// A one-use selection check. This never counts as a new Start.
+final class VerifyCheckRetry extends WorkerEvent {
+  const VerifyCheckRetry(super.generation, this.id, this.child, this.schedule);
+  final int id, child, schedule;
+}
+
+final class ConfirmCheckRetry {
+  const ConfirmCheckRetry(
+    this.generation,
+    this.id,
+    this.child,
+    this.schedule,
+    this.allowed,
+  );
+  final int generation, id, child, schedule;
+  final bool allowed;
+}
+
+final class RetireCheckRetry {
+  const RetireCheckRetry(this.generation, this.id);
+  final int generation, id;
 }

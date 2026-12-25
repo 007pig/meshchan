@@ -184,6 +184,7 @@ final class ConnectionSession {
     final token = _load;
     final previous = _phase;
     if (matching) {
+      _runtime.retireCheckRetry();
       _phase = ConnectionPhase.changing;
       _failure = null;
       if (previous != ConnectionPhase.confirmed) _drop();
@@ -255,6 +256,7 @@ final class ConnectionSession {
           !_writes.contains(row.id) &&
           phase != ConnectionPhase.unknown,
     );
+    _runtime.retireCheckRetry();
     _drop();
     _phase = ConnectionPhase.confirming;
     _failure = null;
@@ -328,6 +330,7 @@ final class ConnectionSession {
   }
 
   Future<WithdrawalOrder>? _reset(ConnectionPhase next) {
+    _runtime.retireCheckRetry();
     ++_load;
     _invalidateDiscovery();
     _changedDuringLoad.clear();

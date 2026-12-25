@@ -6,9 +6,11 @@ import '../ble/ble_bridge_protocol.dart';
 final class DeviceCheckOptions {
   const DeviceCheckOptions({
     this.requestSeconds = 5,
+    this.retryTemporaryDns = false,
     this.initializationSeconds = 15,
     this.startupMilliseconds = 0,
   });
+  final bool retryTemporaryDns;
   final int requestSeconds, initializationSeconds, startupMilliseconds;
   bool get valid =>
       requestSeconds >= 1 &&
@@ -167,4 +169,39 @@ final class DeviceCheckHandle {
 
   /// Admission only; initialization/cleanup are observed through snapshots.
   final Future<void> accepted;
+}
+
+enum RetryEnd {
+  success,
+  canceled,
+  revoked,
+  exhausted,
+  budget,
+  failed,
+  cleanup,
+  access,
+}
+
+typedef CheckRetryResult = ({
+  int child,
+  DateTime? observedAt,
+  DeviceFailure? failure,
+  bool released,
+  bool succeeded,
+});
+
+/// Display only. The Worker retains the live authorization and deadline.
+final class CheckRetryStatus {
+  CheckRetryStatus(
+    this.id,
+    this.child,
+    List<CheckRetryResult> results,
+    this.waiting,
+    this.end,
+  ) : results = List.unmodifiable(results);
+  final int id, child;
+  final List<CheckRetryResult> results;
+  final Duration? waiting;
+  final RetryEnd? end;
+  bool get active => end == null;
 }

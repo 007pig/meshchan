@@ -115,6 +115,11 @@ final class DraftQuitCoordinator {
       return false;
     }
     if (editor.deferDepartureForComposition()) return false;
+    // Saving a connection may need ordinary admission before BeginDraftDecision.
+    // Abandon further retries before the first prompt, even if Quit is canceled.
+    if (runtime case RuntimeController controller) {
+      controller.retireCheckRetry();
+    }
     // Composition/preflight veto has no export cancellation side effects.
     output.paused = true;
     history.setBlocked(true);

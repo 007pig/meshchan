@@ -191,6 +191,64 @@ void main() {
     },
   );
 
+  testWidgets('TCP retry consent follows one selection and one Check', (
+    tester,
+  ) async {
+    const label = 'Retry temporary DNS failures for this check';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    expect(find.text(label), findsNothing);
+    model.selectMode(DeviceConnectionMode.tcp);
+    model.host.text = 'local.invalid';
+    model.port.text = '80';
+    await tester.pumpAndSettle();
+    final control = find.text(label);
+    Future<void> enable() async {
+      expect(model.retryTemporaryDns, isFalse);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(control);
+      await tester.tap(control, kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(model.retryTemporaryDns, isTrue);
+    }
+
+    await enable();
+    model.host.selection = const TextSelection.collapsed(offset: 1);
+    model.request.text = '4';
+    expect(model.options!.retryTemporaryDns, isTrue);
+    model.host.text = 'other.invalid';
+    model.host.text = 'local.invalid';
+    await enable();
+    model.port.text = '080';
+    model.port.text = '80';
+    await enable();
+    model.selectMode(DeviceConnectionMode.usb);
+    model.selectMode(DeviceConnectionMode.tcp);
+    expect(model.options!.retryTemporaryDns, isFalse);
+    await tester.pumpAndSettle();
+    final startup = find.byType(TextField).last;
+    await tester.ensureVisible(startup);
+    await tester.tap(startup);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(model.options!.retryTemporaryDns, isTrue);
+    expect(runtime.starts, 0);
+    expect(runtime.enumerations, 0);
+    await model.check();
+    expect(runtime.capturedOptions!.retryTemporaryDns, isTrue);
+    expect(model.retryTemporaryDns, isFalse);
+    await model.check();
+    expect(runtime.capturedOptions!.retryTemporaryDns, isFalse);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   test(
     'TCP Check freezes inputs and starts independently of USB metadata',
     () async {
@@ -486,7 +544,13 @@ void main() {
         final editable = tester.widget<EditableText>(
           find.descendant(of: field, matching: find.byType(EditableText)),
         );
-        for (final button in ['Connection: TCP', 'Check device']) {
+        for (final button in [
+          'Connection: TCP',
+          'Retry temporary DNS failures for this check',
+          'Check device',
+        ]) {
+          await tester.ensureVisible(find.text(button));
+          await tester.pumpAndSettle();
           final pointer = await tester.startGesture(
             tester.getCenter(find.text(button)),
             kind: PointerDeviceKind.mouse,
@@ -503,10 +567,12 @@ void main() {
           );
         }
         tester.testTextInput.updateEditingValue(original);
+        await tester.ensureVisible(host);
         await tester.pump();
       }
       expect(runtime.starts, 0);
       expect(runtime.enumerations, 0);
+      await tester.ensureVisible(find.text('Check device'));
       await tester.tap(
         find.text('Check device'),
         kind: PointerDeviceKind.mouse,
@@ -624,6 +690,63 @@ void main() {
     );
     expect(find.text('Check result unknown.'), findsOneWidget);
   });
+  testWidgets('late cleanup confirmation leaves retries stopped', (
+    tester,
+  ) async {
+    model.selectMode(DeviceConnectionMode.tcp);
+    model.host.text = 'owned.invalid';
+    model.port.text = '434';
+    model.setRetryTemporaryDns(true);
+    await model.check();
+    final retry = CheckRetryStatus(1, 1, [], null, RetryEnd.cleanup);
+    void publish({required bool released, DeviceRestriction? hold}) {
+      runtime.snapshot = RuntimeSnapshot(
+        generation: 1,
+        sequence: runtime.snapshot.sequence + 1,
+        phase: RuntimePhase.ready,
+        gate: released ? DeviceGateState.free : DeviceGateState.quarantined,
+        retry: retry,
+        checkCleanup: hold,
+        deviceCheck: DeviceCheckSnapshot(
+          id: 1,
+          target: runtime.capturedTarget!,
+          options: runtime.capturedOptions!,
+          failure: const DeviceFailure(
+            'transport',
+            temporaryLookupFailure: true,
+          ),
+          resultObservedAt: DateTime.utc(2026),
+          sessionCleanup: DeviceCleanup.succeeded,
+          observerCleanup: DeviceCleanup.succeeded,
+          settled: true,
+          gateReleased: released,
+        ),
+      );
+      runtime.states.add(runtime.snapshot);
+    }
+
+    publish(released: false, hold: DeviceRestriction.quarantined);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    final unconfirmed = find.textContaining('Cleanup unconfirmed. No retry.');
+    expect(unconfirmed, findsOneWidget);
+    publish(released: true, hold: DeviceRestriction.busy);
+    await tester.pump();
+    expect(unconfirmed, findsOneWidget);
+    publish(released: true);
+    await tester.pump();
+    expect(unconfirmed, findsNothing);
+    expect(
+      find.textContaining('Cleanup confirmed later. No retry.'),
+      findsOneWidget,
+    );
+    expect(find.text('Local cleanup finished.'), findsOneWidget);
+    expect(runtime.starts, 1);
+  });
+
   testWidgets(
     'R02 rejects old actions after edits, cleanup and selection changes',
     (tester) async {
@@ -895,6 +1018,9 @@ void main() {
     final cancel = find.bySemanticsLabel('Cancel check');
     await tester.ensureVisible(startup);
     await tester.tap(startup);
+    // The TCP-only retry choice is the next enabled control.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
     expect(
@@ -915,6 +1041,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
     expect(runtime.starts, 1);
+    await tester.ensureVisible(startup);
     await tester.tap(startup);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();

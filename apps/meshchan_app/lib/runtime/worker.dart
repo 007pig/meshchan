@@ -20,6 +20,7 @@ part 'ble_start_admission.dart';
 part 'connection_worker.dart';
 part 'device_attempt.dart';
 part 'device_admission.dart';
+part 'check_retry.dart';
 
 /// Production entry deliberately captures no host resources or closures.
 void runtimeWorkerEntry(WorkerBootstrap bootstrap) {
@@ -128,6 +129,8 @@ final class WorkerDispatcher {
   bool _rootRetired = false;
   _RecordingAttempt? _attempt;
   int _lastAttemptId = 0;
+  _CheckRetry? _retry;
+  CheckRetryStatus? _retryStatus;
   FiniteDeviceCheck? _check;
   DeviceCheckSnapshot? _checkSnapshot;
   DeviceInformation? _lastDeviceInfo;
@@ -220,6 +223,7 @@ final class WorkerDispatcher {
     maintenanceAction: _maintenanceAction,
     operation: _operation,
     deviceCheck: _checkSnapshot,
+    retry: _retryStatus,
     lastDeviceInfo: _lastDeviceInfo,
   );
   void _emit() {
@@ -287,6 +291,17 @@ final class WorkerDispatcher {
       gate.state != DeviceGateState.quarantined;
 
   void receive(Object? message) {
+    if (message is ConfirmCheckRetry) {
+      _retry?.confirm(message);
+      return;
+    }
+    if (message is RetireCheckRetry) {
+      if (message.generation == bootstrap.generation &&
+          _retry?.start.id == message.id) {
+        _retry?.retire(RetryEnd.revoked);
+      }
+      return;
+    }
     if (message is ObserveRecovery) {
       _observeRecovery(message);
       return;
@@ -411,7 +426,12 @@ final class WorkerDispatcher {
           final cutoff = _requireAdmission(
             _assess(request, pathValid: path.allowed, cutoff: path.cutoff),
           );
-          _startDevice(request, gate.acquire(), envelope: id, cutoff: cutoff);
+          final lease = gate.acquire();
+          if (request is StartDeviceCheck &&
+              request.options.retryTemporaryDns) {
+            _retry = _CheckRetry(this, request, id, cutoff);
+          }
+          _startDevice(request, lease, envelope: id, cutoff: cutoff);
           _reply(id, value: const Accepted());
         } catch (e) {
           _reply(id, error: e);
@@ -458,7 +478,7 @@ final class WorkerDispatcher {
       case ReserveBleScan():
         _reserveScan(id);
       case RefreshDevicePorts():
-        if (!_canAdmit) {
+        if (!_canAdmit || _retry != null) {
           _reply(
             id,
             error: const RuntimeFault(host: CoordinationFault.stopped),
@@ -515,6 +535,7 @@ final class WorkerDispatcher {
           if (!status.settled && !status.cancelApplied) {
             _ble?.markCancellation(id);
           }
+          _retry?.retire(RetryEnd.canceled);
           _check!.cancel();
           _reply(id, value: const Accepted());
         }
@@ -534,6 +555,7 @@ final class WorkerDispatcher {
           _decision = request.decision;
           _decisionSaveUsed = false;
           _paused = true;
+          _retry?.retire(RetryEnd.revoked);
           _retirePreparation(CoordinationFault.stopped);
           _emit();
           _reply(id, value: request.decision);
@@ -730,6 +752,7 @@ final class WorkerDispatcher {
         }
       case PauseAdmission():
         _paused = true;
+        _retry?.retire(RetryEnd.revoked);
         _retirePreparation(CoordinationFault.stopped);
         _emit();
         _reply(id, value: const Accepted());
@@ -799,6 +822,7 @@ final class WorkerDispatcher {
     _retirePreparation(CoordinationFault.stopped);
     _attempt?.canceled = true;
     _adapter?.cancel();
+    _retry?.retire(RetryEnd.canceled);
     _check?.cancel(reason: checkCancellation);
     if (_scan case final scan?) {
       send(
@@ -843,6 +867,9 @@ final class WorkerDispatcher {
   }
 
   void _validateIntent(DeviceStartRequest start, {required bool ble}) {
+    if (_retry != null) {
+      throw const RuntimeFault(host: CoordinationFault.deviceBusy);
+    }
     if (!_currentSource(start.target, start.source)) {
       throw const RuntimeFault(host: CoordinationFault.staleRequest);
     }
@@ -884,6 +911,8 @@ final class WorkerDispatcher {
           );
         },
       );
+      facts._cutoff = cutoff;
+      _retry?.beforeFactory(cutoff);
       facts._factoryCalls++;
       final transport = wired(target);
       bool active() =>
@@ -899,8 +928,15 @@ final class WorkerDispatcher {
           bleClock,
           cutoff,
           active,
+          _retry,
         ),
-        _ => _WiredEvidenceTransport(transport, bleClock, cutoff, active),
+        _ => _WiredEvidenceTransport(
+          transport,
+          bleClock,
+          cutoff,
+          active,
+          _retry,
+        ),
       };
     }
     final grant = prepared.grant!;
@@ -969,6 +1005,7 @@ final class WorkerDispatcher {
       request,
       lease: lease,
       envelope: envelope,
+      child: _retry?.child ?? 1,
       grant: prepared?.grant,
     );
     facts._cutoff = cutoff ?? prepared?.evidenceUntil;
@@ -1005,6 +1042,8 @@ final class WorkerDispatcher {
           },
         );
       case StartDeviceCheck():
+        final parent = _retry;
+        _retryStatus = parent?.status;
         _lastCheckId = request.id;
         late final FiniteDeviceCheck check;
         check = _check = FiniteDeviceCheck(
@@ -1012,6 +1051,7 @@ final class WorkerDispatcher {
           request.target,
           request.options,
           evidence: facts.link,
+          initializationLimit: parent?.limit,
           cancelObserver: cancelCheckObserver,
           createTransport: (target) => _operationTransport(
             target,
@@ -1036,7 +1076,12 @@ final class WorkerDispatcher {
           completion,
           () => _runCheck(check, lease, prepared),
           () {
-            if (identical(_check, check)) _deviceWork = null;
+            if (!identical(_check, check)) return;
+            if (parent == null) {
+              _deviceWork = null;
+            } else {
+              parent.settled(facts);
+            }
           },
         );
     }
@@ -1048,16 +1093,22 @@ final class WorkerDispatcher {
     Future<void> Function() run,
     void Function() clear,
   ) {
-    _deviceWork = completion.future;
+    final parent = _retry;
+    _deviceWork = parent?.done.future ?? completion.future;
     _emit();
     unawaited(
       run().then<void>(
         (_) {
-          if (gate.generation == lease) clear();
+          if (gate.generation == lease) {
+            clear();
+          } else if (parent != null && identical(parent, _retry)) {
+            parent.finish(RetryEnd.cleanup);
+          }
           completion.complete();
         },
         onError: (Object _, StackTrace _) {
           _settleDeviceLease(lease, released: false);
+          parent?.finish(RetryEnd.cleanup);
           _phase = RuntimePhase.fault;
           _error = const RuntimeFault(
             host: CoordinationFault.observationFailed,
@@ -1117,7 +1168,7 @@ final class WorkerDispatcher {
   }
 
   void _reserveScan(int id) {
-    if (!_canAdmit) {
+    if (!_canAdmit || _retry != null) {
       _reply(id, error: const RuntimeFault(host: CoordinationFault.stopped));
       return;
     }
@@ -1360,7 +1411,7 @@ final class WorkerDispatcher {
     _BlePreparation? prepared,
     void Function()? beforeRecording,
   }) {
-    if (lease == null && !_canAdmit) {
+    if (lease == null && (!_canAdmit || _retry != null)) {
       throw const RuntimeFault(host: CoordinationFault.stopped);
     }
     final operationLease = lease ?? gate.acquire();
@@ -1614,7 +1665,15 @@ final class _RecordingAttempt {
 /// Checks the frozen permission across Open, startup and every handoff.
 /// USB checks again before issuing its own compatibility queries.
 base class _WiredEvidenceTransport<T extends CompanionTransport>
-    implements LayeredCompanionTransport, EvidenceTransport {
+    implements
+        LayeredCompanionTransport,
+        EvidenceTransport,
+        GuardedCompanionTransport {
+  void Function()? _guard;
+  @override
+  void guardAccess(void Function() guard) =>
+      _guard = GuardedCompanionTransport.compose(_guard, guard);
+
   LinkEvidence? _evidence;
 
   @override
@@ -1629,7 +1688,9 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
     this._clock,
     this._cutoff,
     this._active,
+    this._parent,
   );
+  final _CheckRetry? _parent;
 
   final T _transport;
   final CompanionDeadlineClock _clock;
@@ -1638,6 +1699,7 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
 
   @override
   late final List<CompanionAccessDeadline> innerAccessDeadlines =
+      _parent?.preserveLimits(_transport) ??
       ExpiringCompanionTransport.deadlinesOf(_transport)
           .toList(growable: false);
 
@@ -1708,6 +1770,7 @@ base class _WiredEvidenceTransport<T extends CompanionTransport>
   }
 
   void _requireEvidence({bool afterOpen = false}) {
+    _guard?.call();
     final cutoff = _cutoff;
     final valid =
         _active() &&
@@ -1731,6 +1794,7 @@ final class _WiredEvidenceDeadlineTransport
     super.clock,
     super.cutoff,
     super.active,
+    super.parent,
   );
 
   int? _dispatchedCommand;

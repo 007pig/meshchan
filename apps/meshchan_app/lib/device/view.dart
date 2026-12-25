@@ -50,6 +50,7 @@ class _DeviceViewState extends State<DeviceView> {
               : model.snapshot.deviceCheck);
       final owner = model;
       final identity = model.checkIdentity;
+      final selection = model.selectionIdentity;
       final info = model.snapshot.lastDeviceInfo;
       final unknown = model.snapshot.phase == RuntimePhase.fault;
       final released = !unknown && (attempt == null || attempt.released);
@@ -71,7 +72,7 @@ class _DeviceViewState extends State<DeviceView> {
             const (value: DeviceConnectionMode.ble, label: 'BLE'),
         ],
         allowOpen: model.allowAction,
-        enabled: model.canAccess,
+        enabled: model.canChooseTarget,
         onSelected: model.selectMode,
       );
       final session = model.connections;
@@ -113,7 +114,7 @@ class _DeviceViewState extends State<DeviceView> {
                   if (session.phase != ConnectionPhase.manual)
                     _deviceButton(
                       'Use manual input',
-                      model.canAccess && model.allowAction()
+                      model.canChooseTarget && model.allowAction()
                           ? () => model.useManual(model.mode)
                           : null,
                       key: const ValueKey('use-manual'),
@@ -239,6 +240,33 @@ class _DeviceViewState extends State<DeviceView> {
             ])
               _field(field.$1, field.$2),
             if (model.inputError case final error?) Text(error),
+            if (tcp)
+              CheckboxListTile(
+                key: const ValueKey('retry-temporary-dns'),
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text(
+                  'Retry temporary DNS failures for this check',
+                ),
+                subtitle: const Text(
+                  'Up to two retries after 1 and 2 seconds, within the same initialization timeout. '
+                  'The system connector cannot confirm temporary DNS failures, so it will not retry.',
+                ),
+                value: model.retryTemporaryDns,
+                onChanged:
+                    model.canAccess &&
+                        model.allowAction() &&
+                        target is TcpTarget
+                    ? (value) {
+                        if (mounted && identical(owner, model)) {
+                          model.setRetryTemporaryDns(
+                            value!,
+                            expected: selection,
+                          );
+                        }
+                      }
+                    : null,
+              ),
             Wrap(
               spacing: 12,
               children: [
@@ -259,6 +287,9 @@ class _DeviceViewState extends State<DeviceView> {
                 ),
               ],
             ),
+            if (model.snapshot.retry case final retry?
+                when retry.id == attempt?.id)
+              _RetryStatus(model: model, retry: retry, attempt: attempt!),
             if (model.restrictionMessage case final message?)
               Semantics(liveRegion: true, child: Text(message)),
             if (target == null && !loading && !ble && !tcp)
@@ -614,6 +645,11 @@ String _wiredResult(DeviceCheckSnapshot attempt, {required bool workerExited}) {
       : 'Waiting for the Check result…';
 }
 
+bool _wiredCleanupConfirmed(
+  DeviceCheckSnapshot attempt,
+  RuntimeSnapshot snapshot,
+) => attempt.gateReleased && attempt.released && snapshot.checkCleanup == null;
+
 String _wiredCleanup(DeviceCheckSnapshot attempt, RuntimeSnapshot snapshot) {
   if (snapshot.checkCleanup == DeviceRestriction.quarantined ||
       attempt.sessionCleanup == DeviceCleanup.failed ||
@@ -621,14 +657,69 @@ String _wiredCleanup(DeviceCheckSnapshot attempt, RuntimeSnapshot snapshot) {
       !attempt.gateReleased && snapshot.phase == RuntimePhase.fault) {
     return 'Local cleanup is unconfirmed.';
   }
-  if (attempt.gateReleased &&
-      attempt.released &&
-      snapshot.checkCleanup == null) {
+  if (_wiredCleanupConfirmed(attempt, snapshot)) {
     return 'Local cleanup finished.';
   }
   return attempt.resultObservedAt == null
       ? 'Local cleanup has not finished.'
       : 'Check finished. Waiting for cleanup.';
+}
+
+class _RetryStatus extends StatelessWidget {
+  const _RetryStatus({
+    required this.model,
+    required this.retry,
+    required this.attempt,
+  });
+  final DeviceModel model;
+  final CheckRetryStatus retry;
+  final DeviceCheckSnapshot attempt;
+
+  String get status {
+    final label = 'Attempt ${retry.child} of 3';
+    if (retry.active && model.snapshot.phase == RuntimePhase.fault) {
+      return '$label. Retry status unknown. Device access is blocked.';
+    }
+    if (retry.active && model.cancelRequested == retry.id) {
+      return '$label. Canceling the check…';
+    }
+    if (retry.waiting case final delay? when retry.active) {
+      final wait = delay.inSeconds == 1 ? '1 second' : '2 seconds';
+      return '$label failed during host lookup. Retrying in $wait.';
+    }
+    return switch (retry.end) {
+      RetryEnd.success => '$label succeeded.',
+      RetryEnd.canceled => '$label. Check canceled.',
+      RetryEnd.revoked => '$label. Retry permission withdrawn.',
+      RetryEnd.exhausted => '$label failed. No retries left.',
+      RetryEnd.budget => '$label. Not enough initialization time remaining.',
+      RetryEnd.failed =>
+        '$label failed. This failure cannot be retried automatically.',
+      RetryEnd.cleanup when _wiredCleanupConfirmed(attempt, model.snapshot) =>
+        '$label. Cleanup confirmed later. No retry.',
+      RetryEnd.cleanup => '$label. Cleanup unconfirmed. No retry.',
+      RetryEnd.access =>
+        '$label. Device access could not be verified. No retry.',
+      null when attempt.resultObservedAt == null => '$label in progress…',
+      null when !attempt.gateReleased => '$label. Waiting for cleanup…',
+      null => '$label. Checking retry eligibility…',
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Semantics(liveRegion: true, child: Text(status)),
+      for (final previous in retry.results)
+        if (previous.child < retry.child)
+          Text(
+            'Attempt ${previous.child} of 3 failed during host lookup'
+            '${previous.observedAt == null ? '' : ' at ${_localTime(previous.observedAt!)}'}. '
+            '${previous.released ? 'Local cleanup finished.' : 'Cleanup unconfirmed.'}',
+          ),
+    ],
+  );
 }
 
 class _CheckRequest extends StatelessWidget {

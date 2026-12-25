@@ -492,6 +492,30 @@ changes to the current choice, even a rename. **Delete** clears any matching
 choice and launch reference. An operation already underway keeps its original
 target through cleanup.
 
+## Optional TCP Check retries (2E.5)
+
+On Device, **Retry temporary DNS failures for this check** starts unchecked.
+Checking the box makes no connection. **Check device** or **Check again**
+uses the choice once. Changing the target clears it. Saved connections,
+preferences and History never store this choice.
+
+The ordinary system connector resolves and connects in one call. It cannot
+confirm a temporary lookup failure before dialing, so even with the box
+checked it makes only one attempt. A connector with an explicit resolver
+can qualify only when that resolver reports a temporary failure before
+dialing, no command was submitted and cleanup is complete.
+
+The Worker waits one second after the first qualifying failure and two
+seconds after the second. All three attempts share the initialization
+timeout (15 seconds by default), including cleanup, waits and startup
+delays. Device keeps earlier failures and their times. **Cancel check**
+also works during a wait. Local cleanup may continue after cancellation.
+Changing the selection or starting a Quit decision withdraws further
+retries. Continuing to edit does not restart them. USB, BLE, diagnostics
+and the CLI keep their existing behavior.
+
+See the [controlled trials and ordinary App checks](../../docs/validation/phase-2e5-tcp-retry.md).
+
 ## Manual recovery (2E.4)
 
 Device keeps the last successful observation and its time. A later failure
@@ -500,7 +524,7 @@ connection. Check the current selection before acting on an older result.
 
 - **TCP** keeps your spelling, port and Check options. After a temporary
   lookup failure with no command sent and all resources released, choose
-  **Check again** for one fresh Check. Nothing reconnects while you wait.
+  **Check again** for one fresh Check. The default is one attempt.
   If a saved choice changed, confirm it with **Use this configuration** or
   return to **Use manual input**.
 - **USB** requires a current path. If the list expired or the port

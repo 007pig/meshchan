@@ -440,7 +440,8 @@ void main() {
             );
             await tester.ensureVisible(manualField);
             await tester.enterText(manualField, value);
-            await tester.pump();
+            // Let the focused field finish scrolling before revealing Open.
+            await tester.pumpAndSettle();
           }
         }
         expect(device.selectedTarget, TcpTarget(host: host, port: 1));

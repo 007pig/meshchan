@@ -181,6 +181,7 @@ final class MeshCoreSession {
     this.requestTimeout = const Duration(seconds: 5),
     Duration? sendTimeout,
     this.initializationTimeout = const Duration(seconds: 15),
+    this.initializationLimit,
     this.startupDelay = Duration.zero,
     this.maxQueuedCommands = 8,
   }) : sendTimeout = sendTimeout ?? requestTimeout,
@@ -213,7 +214,8 @@ final class MeshCoreSession {
         final DeadlineCompanionTransport transport => transport,
         _ => null,
       };
-  late final CompanionDeadlineClock? _clock = _deadlineTransport?.deadlineClock;
+  late final CompanionDeadlineClock? _clock =
+      _deadlineTransport?.deadlineClock ?? initializationLimit?.clock;
   final Uint8List _appStart;
   final Uint8List _deviceQuery;
   final Duration requestTimeout;
@@ -223,6 +225,10 @@ final class MeshCoreSession {
   /// request budget. Input and duplicate OKs never renew either timer.
   final Duration sendTimeout;
   final Duration initializationTimeout;
+
+  /// Optional absolute upper bound from an enclosing operation. A plain
+  /// transport can use this clock without implementing deadline handoff.
+  final CompanionAccessDeadline? initializationLimit;
   final Duration startupDelay;
 
   /// Waiting commands only, excluding the one active or reserved command.
@@ -238,6 +244,7 @@ final class MeshCoreSession {
   Completer<MeshCoreSessionInfo>? _connecting;
   Future<void>? _closing;
   CompanionDeadline? _initializationDeadline;
+  _AccessWatch? _outerInitializationWatch;
   Timer? _initializationTimer;
   final _accessWatches = <_AccessWatch>[];
   Timer? _startupTimer;
@@ -404,8 +411,27 @@ final class MeshCoreSession {
     _setState(MeshCoreSessionState.opening);
     try {
       if (_clock case final clock?) {
+        final now = clock.now();
+        var cutoff = _cutoffAfter(now, initializationTimeout);
+        if (initializationLimit case final limit?) {
+          if (identical(limit.clock, clock)) {
+            if (limit.cutoff < cutoff) cutoff = limit.cutoff;
+          } else {
+            // Transfer only the remaining duration. Keep watching the
+            // original clock as the two clocks can advance independently.
+            final remaining = limit.cutoff - limit.clock.now();
+            if (remaining > Duration.zero &&
+                remaining < initializationTimeout) {
+              cutoff = _cutoffAfter(now, remaining);
+            }
+            _accessWatches.add(_outerInitializationWatch = _AccessWatch(limit));
+          }
+          if (_transport case final GuardedCompanionTransport guarded) {
+            guarded.guardAccess(_guardHandoff);
+          }
+        }
         _initializationDeadline = CompanionDeadline(
-          _cutoffAfter(clock.now(), initializationTimeout),
+          cutoff,
           CompanionDeadlineKind.initialization,
         );
       }
@@ -421,9 +447,9 @@ final class MeshCoreSession {
           ExpiringCompanionTransport.deadlinesOf(_transport)
               .map(_AccessWatch.new),
         );
-        checkAccessDeadline();
-        if (!_active) return connecting.future;
       }
+      checkAccessDeadline();
+      if (!_active) return connecting.future;
       if (_initializationDeadline case final deadline?) {
         if (_state == MeshCoreSessionState.opening) {
           _armInitializationDeadline(deadline);
@@ -431,7 +457,9 @@ final class MeshCoreSession {
             () => _expire(deadline)
                 ? Future.value()
                 : _openIfAllowed(
-                    () => _deadlineTransport!.openBefore(deadline),
+                    () =>
+                        _deadlineTransport?.openBefore(deadline) ??
+                        _transport.open(),
                   ),
           );
         }
@@ -447,9 +475,30 @@ final class MeshCoreSession {
     return connecting.future;
   }
 
+  // Synchronous native boundaries can run before a due timer, including
+  // after DNS, at socket delivery and on a partial write continuation.
+  void _guardHandoff() {
+    if (!_active) throw StateError('Session ended.');
+    if (_activeDeadline case final deadline?) {
+      if (_clock!.now() >= deadline.cutoff) {
+        throw CompanionDeadlineExpired(deadline.kind);
+      }
+    }
+    for (final watch in _accessWatches) {
+      final limit = watch.deadline;
+      if (limit.clock.now() >= limit.cutoff) throw limit.error;
+    }
+  }
+
   Future<void> _openIfAllowed(Future<void> Function() open) {
     checkAccessDeadline();
     if (_state != MeshCoreSessionState.opening) return Future.value();
+    if (initializationLimit case final limit?) {
+      if (limit.cutoff - limit.clock.now() <= startupDelay) {
+        _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
+        return Future.value();
+      }
+    }
     if (evidence?.deferredDispatch == false) evidence?.opens++;
     return open();
   }
@@ -512,14 +561,26 @@ final class MeshCoreSession {
     if (startupDelay == Duration.zero) {
       _send(_deviceQuery, _RequestKind.deviceQuery);
     } else {
+      final parent = initializationLimit;
+      final due = parent == null ? null : parent.clock.now() + startupDelay;
+      if (parent != null && due! >= parent.cutoff) {
+        _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
+        return;
+      }
       void startAfterDelay() {
-        if (_state == MeshCoreSessionState.initializing) {
-          _send(_deviceQuery, _RequestKind.deviceQuery);
+        if (_state != MeshCoreSessionState.initializing) return;
+        if (parent != null) {
+          final remaining = due! - parent.clock.now();
+          if (remaining > Duration.zero) {
+            _startupTimer = parent.clock.schedule(remaining, startAfterDelay);
+            return;
+          }
         }
+        _send(_deviceQuery, _RequestKind.deviceQuery);
       }
 
       _startupTimer =
-          _clock?.schedule(startupDelay, startAfterDelay) ??
+          (parent?.clock ?? _clock)?.schedule(startupDelay, startAfterDelay) ??
           Timer(timerDelay(startupDelay), startAfterDelay);
     }
   }
@@ -573,9 +634,9 @@ final class MeshCoreSession {
         }
         command?.dispatched = true;
         if (command != null) _reception?._readDispatched(command);
-        if (deadline != null) {
+        if (deadline != null && _deadlineTransport != null) {
           pending.handedOff = true;
-          return _deadlineTransport!.sendFrameBefore(
+          return _deadlineTransport.sendFrameBefore(
             content,
             deadline: deadline,
             commandId: pending.id,
@@ -651,9 +712,16 @@ final class MeshCoreSession {
 
   void _transportError(Object? error, StackTrace stack) {
     if (error is! CompanionDeadlineExpired && _expire(_activeDeadline)) return;
+    if (_outerInitializationWatch case final watch?) {
+      if (watch.deadline.clock.now() >= watch.deadline.cutoff) {
+        _fail(_failure(MeshCoreSessionFailureKind.initializationTimeout));
+        return;
+      }
+    }
     final kind = switch (error) {
-      CompanionDeadlineExpired(:final kind) when _deadlineTransport != null =>
-        _timeoutKind(kind),
+      CompanionDeadlineExpired(:final kind) when _clock != null => _timeoutKind(
+        kind,
+      ),
       null || CompanionTransportDisconnected() =>
         MeshCoreSessionFailureKind.disconnected,
       _ => MeshCoreSessionFailureKind.transport,
@@ -776,6 +844,11 @@ final class MeshCoreSession {
           response as SelfInfoResponse,
         );
         _initializationTimer?.cancel();
+        if (_outerInitializationWatch case final watch?) {
+          watch.timer?.cancel();
+          _accessWatches.remove(watch);
+          _outerInitializationWatch = null;
+        }
         _setState(MeshCoreSessionState.ready);
         _connecting!.complete(_info!);
       }

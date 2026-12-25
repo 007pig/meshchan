@@ -75,7 +75,8 @@ final class SerialTransport
 
   void Function()? _guard;
   @override
-  void guardAccess(void Function() guard) => _guard = guard;
+  void guardAccess(void Function() guard) =>
+      _guard = GuardedCompanionTransport.compose(_guard, guard);
 
   LinkEvidence? _evidence;
 

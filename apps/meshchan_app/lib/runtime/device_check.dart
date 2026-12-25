@@ -16,22 +16,27 @@ final class FiniteDeviceCheck {
     required this.createTransport,
     required this.publish,
     this.evidence,
+    this.initializationLimit,
     MeshCoreSession Function(CompanionTransport, DeviceCheckOptions)?
     createSession,
     Future<void> Function(StreamSubscription<MeshCoreSessionEvent>)?
     cancelObserver,
-  }) : createSession = createSession ?? ((t, o) => _session(t, o, evidence)),
+  }) : createSession =
+           createSession ??
+           ((t, o) => _session(t, o, evidence, initializationLimit)),
        cancelObserver = cancelObserver ?? _cancelObserver;
   static MeshCoreSession _session(
     CompanionTransport transport,
     DeviceCheckOptions o,
     LinkEvidence? evidence,
+    CompanionAccessDeadline? initializationLimit,
   ) => MeshCoreSession(
     transport: transport,
     evidence: evidence,
     appName: 'Meshchan',
     requestTimeout: Duration(seconds: o.requestSeconds),
     initializationTimeout: Duration(seconds: o.initializationSeconds),
+    initializationLimit: initializationLimit,
     startupDelay: Duration(milliseconds: o.startupMilliseconds),
   );
   static Future<void> _cancelObserver(
@@ -39,6 +44,7 @@ final class FiniteDeviceCheck {
   ) => subscription.cancel();
   final int id;
   final LinkEvidence? evidence;
+  final CompanionAccessDeadline? initializationLimit;
   final ConnectionTarget target;
   final DeviceCheckOptions options;
   final CompanionTransportFactory createTransport;
@@ -102,15 +108,23 @@ final class FiniteDeviceCheck {
   }
 
   DeviceFailure _describe(Object error) => switch (error) {
+    CompanionDeadlineExpired(kind: CompanionDeadlineKind.initialization) =>
+      const DeviceFailure('initializationTimeout'),
+    MeshCoreSessionFailure(
+      kind: MeshCoreSessionFailureKind.transport,
+      stage: MeshCoreSessionState.opening,
+      cause: final TcpTransportFailure cause,
+    )
+        when evidence?.temporaryLookupFailure == true &&
+            cause.isTemporaryLookupFor(evidence!) =>
+      DeviceFailure.from(error, temporaryLookupFailure: true),
     RuntimeFault(host: CoordinationFault.commandPathUnverified) =>
       const DeviceFailure('commandPathUnverified'),
     _ => DeviceFailure.from(error, ble: target is BleTarget),
   };
 
   void _observeFailure(Object error) {
-    _failure ??= evidence?.temporaryLookupFailure == true
-        ? DeviceFailure.from(error, temporaryLookupFailure: true)
-        : _describe(error);
+    _failure ??= _describe(error);
     _resultObservedAt ??= DateTime.now().toUtc();
   }
 
@@ -133,6 +147,13 @@ final class FiniteDeviceCheck {
   Future<void>? _runResult;
   Future<void> run() => _runResult ??= _run();
 
+  void _requireTime() {
+    if (initializationLimit case final limit?) {
+      final startup = Duration(milliseconds: options.startupMilliseconds);
+      if (limit.cutoff - limit.clock.now() <= startup) throw limit.error;
+    }
+  }
+
   Future<void> _run() async {
     CompanionTransport? unowned;
     StreamSubscription<MeshCoreSessionEvent>? observer;
@@ -140,8 +161,10 @@ final class FiniteDeviceCheck {
       // A processable stop/cancel checkpoint precedes construction/open.
       await Future<void>.delayed(Duration.zero);
       if (_cancellation != null) return;
+      _requireTime();
       unowned = createTransport(target);
       _cleanup = DeviceCleanup.pending;
+      _requireTime();
       final session = _sessionValue = createSession(unowned, options);
       unowned = null; // Session exclusively owns transport, including close.
       observer = session.events.listen(

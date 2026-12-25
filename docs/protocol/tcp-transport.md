@@ -23,6 +23,14 @@ on a controlled network with deployment-provided access controls. The product
 contract includes neither a TLS or authentication handshake nor REST/JWT,
 WebSocket, discovery, transport fallback, or automatic resend.
 
+Each TCP transport accepts one Open. The [App's optional TCP Check
+policy](../../apps/meshchan_app/README.md#optional-tcp-check-retries-2e5)
+can create a fresh Session and transport after a confirmed temporary
+resolver failure before dialing and complete local release. The system
+connector still receives the original host and port and owns address
+selection. Its generic errors cannot qualify. No transport retries a
+connection or replays a command.
+
 ## Source baseline
 
 The merged 2A baseline supplies the typed target, synchronous factory, and

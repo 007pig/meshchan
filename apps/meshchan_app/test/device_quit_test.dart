@@ -10,15 +10,106 @@ import 'package:meshchan_app/drafts/editor.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
-    show TcpTarget, UsbSerialTarget;
+    show CompanionTransportKind, TcpTarget, UsbSerialTarget;
+import 'package:meshcore_link/src/transport/tcp_transport.dart';
 
 import '../tool/device_fixture.dart';
 import '../tool/device_scenario.dart';
 import '../tool/profile_fixture.dart';
+import 'support/manual_deadline_clock.dart';
+
+void _retryEntry(WorkerBootstrap boot) {
+  final commands = ReceivePort();
+  final worker = WorkerDispatcher(
+    boot,
+    send: boot.events.send,
+    finish: commands.close,
+    bleClock: ManualDeadlineClock(),
+    createCheckTransport: (target) => TcpTransport(
+      target as TcpTarget,
+      resolver: (_) async => throw const TemporaryLookupFailure(),
+    ),
+  );
+  commands.listen(worker.receive);
+  boot.events.send(WorkerHello(boot.generation, commands.sendPort));
+  worker.start();
+}
 
 void main() {
+  test('Quit retires retries before a connection prompt and Continue cannot restore them', () async {
+    final dir = Directory.systemTemp.createTempSync('meshchan-retry-quit-');
+    final runtime = RuntimeController(
+      resolveDirectory: () async => dir.path,
+      entry: _retryEntry,
+    );
+    final quit = DraftQuitCoordinator(runtime);
+    addTearDown(() async {
+      await runtime.shutdown();
+      quit.disposeEditors();
+      dir.deleteSync(recursive: true);
+    });
+    await runtime.start();
+    final device = quit.device;
+    device.selectMode(DeviceConnectionMode.tcp);
+    device.host.text = 'owned.invalid';
+    device.port.text = '434';
+    Future<DeviceCheckKey> start() async {
+      device.setRetryTemporaryDns(true);
+      await device.check();
+      final key = device.handle!.key;
+      await deviceState(
+        runtime,
+        (s) => s.retry?.id == key.id && s.retry?.waiting != null,
+      );
+      return key;
+    }
+
+    final first = await start();
+    await runtime.cancelDeviceCheck(first);
+    await runtime.cancelDeviceCheck(first);
+    expect(runtime.snapshot.retry?.end, RetryEnd.canceled);
+    final second = await start();
+    expect(second.id, isNot(first.id));
+    await rejects(runtime.cancelDeviceCheck(first));
+    final stale = (generation: second.generation - 1, id: second.id);
+    await rejects(runtime.cancelDeviceCheck(stale));
+    await rejects(
+      runtime.request(CancelDeviceCheck(stale.generation, stale.id)),
+    );
+    runtime.retireCheckRetry(key: first);
+    runtime.retireCheckRetry(key: stale);
+    expect(runtime.snapshot.retry?.active, isTrue);
+    expect(runtime.deviceMutationOpen, isFalse);
+    await rejects(runtime.refreshDevicePorts(1));
+    final editor = device.connectionEditor;
+    editor.begin(CompanionTransportKind.tcp);
+    editor.name.text = 'New';
+    final prompted = Completer<void>();
+    final decision = Completer<LeaveChoice>();
+    quit.prompt = ({required unknown}) {
+      prompted.complete();
+      return decision.future;
+    };
+    final closing = quit.requestQuit();
+    expect(identical(closing, quit.requestQuit()), isTrue);
+    await prompted.future;
+    await deviceState(runtime, (s) => s.retry?.end == RetryEnd.revoked);
+    expect(runtime.snapshot.admissionPaused, isFalse);
+    decision.complete(LeaveChoice.continueEditing);
+    expect(await closing, isFalse);
+    expect(runtime.snapshot.retry?.end, RetryEnd.revoked);
+    expect(runtime.snapshot.retry?.child, 1);
+    expect(device.retryTemporaryDns, isFalse);
+    expect(device.canCheckAgain, isTrue);
+    await start();
+    quit.prompt = ({required unknown}) async => LeaveChoice.discard;
+    expect(await quit.requestQuit(), isTrue);
+    expect(runtime.openPortCount, 0);
+    expect(runtime.pendingCount, 0);
+  });
   for (final target in EditorTarget.values) {
     for (final choice in LeaveChoice.values) {
       test('occupied check + dirty $target + quit $choice', () async {

@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 
 import 'drafts/editor.dart';
 import 'device/view.dart';
+import 'device/switch_view.dart';
 import 'history/diagnostics_panel.dart';
 import 'profiles/view.dart';
 import 'drafts/view.dart';
@@ -80,6 +81,7 @@ class _NavigationState extends State<_Navigation> {
   late final DesktopCommands commands;
   ProfilesNavigation? auxiliary;
   Listenable? commandSources;
+  DialogRoute<void>? _switchDialog;
   bool get current =>
       mounted &&
       ModalRoute.of(context)?.isCurrent == true &&
@@ -204,7 +206,8 @@ class _NavigationState extends State<_Navigation> {
     commands.saveEnabled = () => canSave;
     commands.cancelDialogEnabled = () =>
         quit != null &&
-        (quit!.editor.deciding ||
+        (_switchDialog?.isCurrent == true ||
+            quit!.editor.deciding ||
             quit!.editor.confirming ||
             quit!.profiles.deciding ||
             quit!.profiles.confirming ||
@@ -320,7 +323,7 @@ class _NavigationState extends State<_Navigation> {
             child: FittedBox(fit: BoxFit.scaleDown, child: Text(label)),
           )
         : Text(label);
-    return Shortcuts(
+    final page = Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.keyS, meta: true): _SaveIntent(),
         SingleActivator(LogicalKeyboardKey.comma, meta: true):
@@ -465,6 +468,19 @@ class _NavigationState extends State<_Navigation> {
           ),
         ),
       ),
+    );
+    return NotificationListener<SwitchDialogOpened>(
+      onNotification: (event) {
+        _switchDialog = event.route;
+        commands.refresh();
+        event.route.popped.then((_) {
+          if (!mounted || _switchDialog != event.route) return;
+          _switchDialog = null;
+          commands.refresh();
+        });
+        return true;
+      },
+      child: page,
     );
   }
 }

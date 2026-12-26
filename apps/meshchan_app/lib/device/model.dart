@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:meshchan_core/meshchan_core.dart'
     show
+        LocalId,
         SavedConnection,
         UsbConnectionContent,
         TcpConnectionContent,
@@ -19,6 +20,8 @@ import '../ble/ble_discovery.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 import 'connection_editor.dart';
+
+part 'target_switch.dart';
 
 enum DeviceConnectionMode { usb, tcp, ble }
 
@@ -37,10 +40,12 @@ final class DeviceModel extends ChangeNotifier {
     _bleStates = _controller?.bleChanges?.listen((_) => _notify());
   }
   final AppRuntime runtime;
+  final _switch = _TargetSwitch();
   late final connectionEditor = ConnectionEditor(runtime);
   bool _disposed = false;
   void _notify() {
     if (_disposed) return;
+    _updateSwitch();
     final selection = selectionIdentity;
     if (_retrySelection != selection) _retrySelection = null;
     if (handle case final current? when _requestedSelection != selection) {
@@ -235,6 +240,7 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   bool get canAccess =>
+      _switch.next == null &&
       !connectionEditor.quitting &&
       snapshot.retry?.active != true &&
       (_controller?.deviceMutationOpen ?? runtime.ordinaryAdmissionOpen) &&
@@ -245,7 +251,8 @@ final class DeviceModel extends ChangeNotifier {
   // During backoff a new selection can revoke consent without taking a lease.
   bool get canChooseTarget =>
       canAccess ||
-      (snapshot.retry?.waiting != null &&
+      (_switch.next == null &&
+          snapshot.retry?.waiting != null &&
           snapshot.retry!.active &&
           snapshot.gate == DeviceGateState.free &&
           runtime.ordinaryAdmissionOpen &&
@@ -280,6 +287,8 @@ final class DeviceModel extends ChangeNotifier {
       (connections?.discoveryGeneration, _bleChoice, bleSnapshot?.scanNumber);
 
   bool get hasCurrentBleList =>
+      (_switch.retiredScan == null ||
+          _switch.retiredScan != bleSnapshot?.scanNumber) &&
       bleSnapshot?.phase == BleDiscoveryPhase.frozen &&
       (connections?.phase == ConnectionPhase.manual ||
           connections?.currentScan == true);
@@ -582,6 +591,7 @@ final class DeviceModel extends ChangeNotifier {
     actionFailure = null;
     final generation = controller.connections.discoveryGeneration;
     try {
+      _trackDiscovery(_Discovery.scan);
       await controller.startBleScan();
     } catch (error) {
       if (generation != controller.connections.discoveryGeneration) return;
@@ -630,6 +640,7 @@ final class DeviceModel extends ChangeNotifier {
     selected = null;
     final generation = ++listGeneration;
     refreshing = true;
+    _trackDiscovery(_Discovery.refresh);
     _refreshFailure = null;
     // Keep old metadata for display, but only a current successful Refresh
     // can authorize it again, including after a switch back to manual USB.
@@ -712,6 +723,7 @@ final class DeviceModel extends ChangeNotifier {
         checkOptions,
         source: source,
       );
+      _trackOperation(next, 'Check', target, cancel);
       _observeRuntimeState(snapshot);
       await next.accepted;
     } catch (e) {
@@ -743,6 +755,7 @@ final class DeviceModel extends ChangeNotifier {
     if (handle case final current?) {
       _controller?.retireCheckRetry(key: current.key);
     }
+    _switch.clear();
     _disposed = true;
     connectionEditor.dispose();
     unawaited(_states.cancel());

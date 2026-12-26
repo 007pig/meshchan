@@ -168,6 +168,58 @@ class _Actions {
 }
 
 void main() {
+  testWidgets('Switch review keeps duplicate rows distinct across pages', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.select();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 3; i++) {
+        await f.session.save(_endpoint);
+      }
+      await f.editor.refresh();
+    });
+    final firstPage = f.session.page!;
+    await tester.runAsync(() => f.editor.refresh(next: true));
+    final row = f.session.page!.items.last;
+    await tester.runAsync(() => f.editor.refresh(previous: true));
+    f.send(ConnectionAction.holdOpen);
+    await f.ui.click(find.text('Check device'));
+    await f.receive(f.session.target!);
+    await f.ui.click(find.text('Stop and switch…'));
+    Finder button(LocalId id) => find.byKey(ValueKey('switch-${id.value}'));
+    await f.ui.until(
+      () => button(firstPage.items.first.id).evaluate().isNotEmpty,
+    );
+    await tester.pumpAndSettle();
+    for (final (index, item) in firstPage.items.indexed) {
+      expect(
+        tester.getSemantics(button(item.id)).label,
+        contains('Item ${index + 1} on page 1'),
+      );
+    }
+    await f.ui.click(find.text('Next').hitTestable());
+    await f.ui.until(() => button(row.id).evaluate().isNotEmpty);
+    final summary =
+        '${_endpoint.name} · TCP · ${_endpoint.host} · Port ${_endpoint.port}\nItem 2 on page 2';
+    expect(tester.getSemantics(button(row.id)).label, summary);
+    await f.ui.click(button(row.id));
+    expect(find.text('Next: $summary'), findsOneWidget);
+    await f.ui.click(find.text('Stop and switch'));
+    await tester.pumpAndSettle();
+    expect(find.text('Next: $summary'), findsOneWidget);
+    expect(f.editor.pageNumber, 1);
+    await f.ui.click(find.text('Diagnostics').first);
+    await f.ui.until(() => find.text('Start and record').evaluate().isNotEmpty);
+    expect(find.text('Next: $summary'), findsOneWidget);
+    f.send(ConnectionAction.proceed);
+    await f.ui.until(() => f.session.phase == ConnectionPhase.pending);
+    expect(f.session.candidate?.id, row.id);
+    expect((await tester.runAsync(f.session.lastUsed))!.id, f.a);
+    await f.ui.close();
+  });
+
   test('Unconfirmed cleanup takes precedence over admission rejection', () {
     const fault = RuntimeFault(
       host: CoordinationFault.stopped,

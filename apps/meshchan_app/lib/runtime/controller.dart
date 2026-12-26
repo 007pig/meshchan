@@ -102,7 +102,9 @@ final class RuntimeController implements AppRuntime {
   }) : generation = ++_nextGeneration {
     _ble = bleDiscovery?.bind(generation);
     final binding = _ble;
-    _bleBroker = binding == null ? null : BleRootBroker(binding);
+    _bleBroker = binding == null
+        ? null
+        : BleRootBroker(binding, onIdle: _notifySession);
     if (binding != null) {
       _subscriptions.add(
         binding.changes.listen((_) => connections._checkBle()),
@@ -161,6 +163,7 @@ final class RuntimeController implements AppRuntime {
   bool _diagnosticStarting = false;
   bool _checkStarting = false;
   bool _deviceRequestPending = false;
+  int? _cancelingPrepare;
   // Root-isolate consent only. The Worker owns scheduling and admission.
   StartDeviceCheck? _retryConsent;
 
@@ -250,6 +253,21 @@ final class RuntimeController implements AppRuntime {
       !_diagnosticStarting &&
       _bleRequest == null &&
       (_ble?.canMutate ?? true);
+
+  /// Only local settlement permits replacing a selection. Reply ownership
+  /// remains a separate Worker decision for the next explicit Check or Start.
+  bool get switchReleased {
+    final check = snapshot.deviceCheck;
+    return deviceMutationOpen &&
+        _cancelingPrepare == null &&
+        (_bleBroker?.idle ?? true) &&
+        !snapshot.restrictions.contains(DeviceRestriction.busy) &&
+        !snapshot.restrictions.contains(DeviceRestriction.quarantined) &&
+        snapshot.checkCleanup == null &&
+        snapshot.diagnosticCleanup == null &&
+        (check == null || check.released && check.gateReleased) &&
+        (snapshot.operation?.resourcesReleased ?? true);
+  }
 
   BleDiscoverySnapshot? get bleSnapshot {
     final value = _ble?.snapshot;
@@ -1132,11 +1150,11 @@ final class RuntimeController implements AppRuntime {
     if (handle.generation != generation) {
       throw const RuntimeFault(host: CoordinationFault.staleRequest);
     }
-    if (_cancelPreparingStart(BleBridgeStartKind.diagnostic, handle.id) &&
-        _commands == null) {
-      return;
-    }
-    await request(CancelRecordedDiagnostic(handle.generation, handle.id));
+    await _cancelDeviceWork(
+      BleBridgeStartKind.diagnostic,
+      handle.id,
+      CancelRecordedDiagnostic(handle.generation, handle.id),
+    );
   }
 
   @override
@@ -1189,21 +1207,38 @@ final class RuntimeController implements AppRuntime {
     if (key.generation != generation) {
       throw const RuntimeFault(host: CoordinationFault.staleRequest);
     }
-    final id = key.id;
-    if (_cancelPreparingStart(BleBridgeStartKind.check, id) &&
-        _commands == null) {
-      return;
-    }
-    await request(CancelDeviceCheck(key.generation, id));
+    await _cancelDeviceWork(
+      BleBridgeStartKind.check,
+      key.id,
+      CancelDeviceCheck(key.generation, key.id),
+    );
   }
 
-  bool _cancelPreparingStart(BleBridgeStartKind kind, int id) {
+  // Retiring a local BLE Prepare completes its Future before the Worker
+  // necessarily sees it. Keep the ordering barrier through the scoped reply.
+  Future<void> _cancelDeviceWork(
+    BleBridgeStartKind kind,
+    int id,
+    RuntimeRequest cancel,
+  ) async {
     final prepare = _preparingStart;
-    if (prepare?.start.kind == kind && prepare?.start.id == id) {
-      _retirePreparingStart(CoordinationFault.startCanceled);
-      return true;
+    if (prepare == null ||
+        prepare.start.kind != kind ||
+        prepare.start.id != id) {
+      await request(cancel);
+      return;
     }
-    return false;
+    _retirePreparingStart(CoordinationFault.startCanceled);
+    if (_commands == null) return;
+    _cancelingPrepare = prepare.requestId;
+    try {
+      await request(cancel);
+    } finally {
+      if (_cancelingPrepare == prepare.requestId) {
+        _cancelingPrepare = null;
+        _notifySession();
+      }
+    }
   }
 
   @override

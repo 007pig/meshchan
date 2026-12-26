@@ -4,7 +4,9 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:meshchan_app/diagnostics/outcomes.dart';
+import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/device_check.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/worker.dart';
@@ -17,6 +19,8 @@ import '../tool/device_fixture.dart';
 import '../tool/diagnostic_fixture.dart';
 import '../tool/tcp_fixture.dart';
 import 'diagnostic_admission_test.dart' show ControlledStorage;
+import 'support/connection_ui.dart';
+import 'support/manual_deadline_clock.dart';
 
 enum _Trial {
   check,
@@ -149,6 +153,7 @@ final class _HeldSocket implements TcpSocket {
 }
 
 void main() {
+  _switchTests();
   test('Check waits for both socket close and observer cancellation', () async {
     final listener = await OwnedTcpLoopback.bind();
     addTearDown(listener.close);
@@ -862,6 +867,561 @@ void _proofTests() {
       } finally {
         await reader.close();
       }
+    });
+  }
+}
+
+enum _Switch { independent, blocked, quit, lookup, query, undo, expired }
+
+void Function(WorkerBootstrap) _switchWorker(
+  SendPort events,
+  _Switch trial,
+  int portC,
+) => (boot) {
+  final commands = ReceivePort();
+  late ControlledStorage store;
+  late WorkerDispatcher worker;
+  final clock = ManualDeadlineClock();
+  final resolving = Completer<void>(), observer = Completer<void>();
+  final sockets = <_HeldSocket>[];
+  final attempts = <DeviceAttempt>[];
+  var dns = 0, dials = 0, cancels = 0, confirms = 0, discoveries = 0;
+  var aborting = false;
+  CompanionTransport create(ConnectionTarget target) {
+    attempts.add(worker.attempts.latest!);
+    return TcpTransport(
+      target as TcpTarget,
+      resolver: (_) async {
+        dns++;
+        if (trial == _Switch.lookup) {
+          events.send('resolving');
+          await resolving.future;
+        }
+        return InternetAddress.loopbackIPv4;
+      },
+      connector: (host, port) async {
+        dials++;
+        final task = await RawSocket.startConnect(host, port);
+        return TcpConnectionTask(
+          socket: task.socket.then((raw) {
+            final socket = _HeldSocket(raw);
+            sockets.add(socket);
+            if (sockets.length == 1 && !aborting) {
+              socket.closing.future.then((_) => events.send('closing'));
+            } else {
+              socket.allowClose.complete();
+            }
+            return socket;
+          }),
+          cancel: task.cancel,
+        );
+      },
+    );
+  }
+
+  worker = WorkerDispatcher(
+    boot,
+    send: boot.events.send,
+    finish: commands.close,
+    openStorage: (dir) async =>
+        store = ControlledStorage(await CoreStorage.open(dataDirectory: dir)),
+    createCheckTransport: create,
+    createDiagnosticTransport: create,
+    bleClock: clock,
+    cancelCheckObserver: (subscription) async {
+      if (attempts.length == 1) {
+        events.send('observer');
+        await observer.future;
+      }
+      await subscription.cancel();
+    },
+    // Both handlers are owned by this test. Each serves only its own socket
+    // on a separate listener and shares no commands, queue or replies.
+    wiredEvidence: trial != _Switch.independent
+        ? null
+        : (request) {
+            final first = attempts.first;
+            if (request.source != first.request.target ||
+                request.revision != first.lease ||
+                (request.target as TcpTarget).port != portC) {
+              return null;
+            }
+            return WiredProof(
+              runtime: boot.generation,
+              source: first.request.target,
+              target: request.target,
+              revision: first.lease,
+              observedAt: request.now,
+              validUntil: request.now + tcpWatchdog,
+              isolated: true,
+            );
+          },
+  );
+  commands.listen((message) {
+    switch (message) {
+      case 'resolve':
+        resolving.complete();
+      case 'close':
+        sockets.first.allowClose.complete();
+      case 'observe':
+        observer.complete();
+      case 'advance':
+        clock.current += const Duration(minutes: 1);
+        clock.fireDue();
+      case 'late release':
+        final old = attempts.first.lease;
+        worker.gate.settle(old, released: true, lateEvidence: true);
+        worker.gate.settle(old, released: false);
+        events.send((worker.gate.generation, worker.gate.state));
+      case 'abort':
+        aborting = true;
+        if (!resolving.isCompleted) resolving.complete();
+        for (final socket in sockets) {
+          if (!socket.allowClose.isCompleted) socket.allowClose.complete();
+        }
+        if (!observer.isCompleted) observer.complete();
+      case 'counts':
+        events.send({
+          'requests': worker.attempts.requests,
+          'children': worker.attempts.children,
+          'factories': attempts.length,
+          'dns': dns,
+          'dials': dials,
+          'registrations': store.records,
+          'cancels': cancels,
+          'confirms': confirms,
+          'discoveries': discoveries,
+          'closes': [
+            for (final socket in sockets) (socket.closes, socket.completed),
+          ],
+          'links': [
+            for (final attempt in attempts)
+              (
+                attempt.key.id,
+                attempt.lease,
+                attempt.request.source?.id,
+                attempt.link.opens,
+                attempt.link.deliveries,
+                attempt.link.submissions,
+                attempt.link.datagrams,
+                attempt.link.resources[LinkResource.lease],
+              ),
+          ],
+        });
+      default:
+        if (message is RequestEnvelope) {
+          if (message.request is CancelDeviceCheck) cancels++;
+          if (message.request is ConfirmConnection) confirms++;
+          if (message.request is RefreshDevicePorts ||
+              message.request is ReserveBleScan) {
+            discoveries++;
+          }
+        }
+        worker.receive(message);
+    }
+  });
+  events.send(commands.sendPort);
+  boot.events.send(WorkerHello(boot.generation, commands.sendPort));
+  worker.start();
+};
+
+void _switchTests() {
+  for (final trial in _Switch.values) {
+    testWidgets('E05 saved Check switch ${trial.name}', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('meshchan-switch-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final peers = <OwnedTcpLoopback>[];
+      final ids = <LocalId>[];
+      final events = <Object>[];
+      late ConnectionUi ui;
+      late SendPort control;
+      await tester.runAsync(() async {
+        final seed = await CoreStorage.open(dataDirectory: dir);
+        try {
+          for (final name in ['A', 'B', 'C']) {
+            final peer = await OwnedTcpLoopback.bind();
+            peers.add(peer);
+            addTearDown(peer.close);
+            ids.add(
+              (await seed.connections.save(
+                TcpConnectionContent(
+                  name: name,
+                  host: 'owned.invalid',
+                  port: peer.target.port,
+                ),
+              )).id,
+            );
+          }
+        } finally {
+          await seed.close();
+        }
+        final port = ReceivePort();
+        port.listen((dynamic e) => events.add(e as Object));
+        final runtime = RuntimeController(
+          resolveDirectory: () async => dir.path,
+          entry: _switchWorker(port.sendPort, trial, peers.last.target.port),
+        );
+        await runtime.start();
+        control = events.removeAt(0) as SendPort;
+        addTearDown(() async {
+          control.send('abort');
+          await runtime.shutdown();
+          port.close();
+        });
+        ui = ConnectionUi(tester, runtime);
+      });
+      Future<Object> next() async {
+        await ui.until(() => events.isNotEmpty);
+        return events.removeAt(0);
+      }
+
+      await ui.mount();
+      await ui.tap('open', ids.first);
+      await ui.until(() => ui.session.phase == ConnectionPhase.pending);
+      final confirm = find.byKey(const ValueKey('confirm-tcp'));
+      await ui.click(confirm);
+      await ui.until(() => ui.session.phase == ConnectionPhase.confirmed);
+      final runtime = ui.runtime;
+      final device = ui.quit.device;
+      final lookup = trial == _Switch.lookup;
+      final query = trial == _Switch.query;
+      final success = !lookup && !query;
+      final a = ids.first, b = ids[1], c = ids.last;
+      final original = ui.session.target!;
+      final opcodes = [if (!lookup) 0x16, if (success) 1];
+      Future<void> verifyStore(LocalId pointer) async {
+        await tester.runAsync(() async {
+          final reader = await CoreStorage.open(dataDirectory: dir);
+          try {
+            expect((await reader.connections.restore())?.id, pointer);
+            expect((await reader.history.query()).items, isEmpty);
+          } finally {
+            await reader.close();
+          }
+        });
+      }
+
+      Future<void> sample({
+        required int cancels,
+        bool socketDone = false,
+        bool released = false,
+        bool confirmed = false,
+        bool checked = false,
+        int refused = 0,
+      }) async {
+        final n = checked ? 2 : 1;
+        final connected = lookup ? 0 : n;
+        // The marker is ordered after all previous UI requests on this port.
+        control.send('counts');
+        expect(await next(), {
+          'requests': n + refused,
+          'children': n,
+          'factories': n,
+          'dns': n,
+          'dials': connected,
+          'registrations': 0,
+          'cancels': cancels,
+          'confirms': confirmed ? 2 : 1,
+          'discoveries': 0,
+          'closes': [if (!lookup) (1, socketDone ? 1 : 0), if (checked) (1, 1)],
+          'links': [
+            (
+              1,
+              1,
+              a,
+              1,
+              lookup ? 0 : 1,
+              opcodes.length,
+              0,
+              released ? ReleaseState.released : ReleaseState.acquired,
+            ),
+            if (checked) (2, 2, c, 1, 1, 2, 0, ReleaseState.released),
+          ],
+        });
+        expect(runtime.deviceIntentCount, n);
+        expect(peers.map((peer) => peer.peers.length), [
+          lookup ? 0 : 1,
+          0,
+          checked ? 1 : 0,
+        ]);
+        expect(
+          (await tester.runAsync(ui.session.lastUsed))!.id,
+          confirmed ? c : a,
+        );
+      }
+
+      final stop = find.text('Stop and switch…');
+      final change = find.text('Change destination');
+      Future<void> preview(LocalId id, {bool first = false}) async {
+        await ui.click(first ? stop : change);
+        final destination = find.byKey(ValueKey('switch-${id.value}'));
+        await ui.until(() => destination.evaluate().isNotEmpty);
+        // Advance only the fake dialog animation. Socket and observer gates
+        // remain under explicit command-port control.
+        await tester.pump(const Duration(milliseconds: 350));
+        await ui.click(destination);
+      }
+
+      Future<void> choose(LocalId id, {bool first = false}) async {
+        await preview(id, first: first);
+        await ui.click(
+          find.text(first ? 'Stop and switch' : 'Update destination'),
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+        await ui.until(() => change.evaluate().isNotEmpty);
+        expect(
+          find.textContaining(id == b ? 'Next: B' : 'Next: C'),
+          findsOneWidget,
+        );
+        expect(ui.session.candidate?.id, a);
+        expect(
+          device.canCheck || device.canDiscover || ui.quit.diagnostics.canStart,
+          isFalse,
+        );
+      }
+
+      await ui.click(find.text('Check device'));
+      late AppTcpPeer peerA;
+      if (lookup) {
+        expect(await next(), 'resolving');
+      } else {
+        await tester.runAsync(() async {
+          peerA = AppTcpPeer(await peers.first.accept().timeout(tcpWatchdog));
+          if (query) {
+            await peerA.expectQuery();
+          } else {
+            await peerA.initialize();
+          }
+        });
+        if (success) expect(await next(), 'closing');
+      }
+      await ui.until(
+        () =>
+            runtime.snapshot.deviceCheck != null &&
+            (!success || runtime.snapshot.deviceCheck!.info != null),
+      );
+      final before = runtime.snapshot.deviceCheck!;
+      final observed = before.resultObservedAt;
+      if (success) {
+        expect(observed, isNotNull);
+        expect(before.info!.target, original);
+        await sample(cancels: 0);
+      }
+      expect(stop, findsOneWidget);
+      VoidCallback? stale;
+      if (trial == _Switch.expired || trial == _Switch.independent) {
+        await preview(b, first: true);
+        stale = tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, 'Stop and switch'),
+            )
+            .onPressed!;
+        if (trial == _Switch.expired) {
+          control.send('close');
+          expect(await next(), 'observer');
+          await tester.runAsync(() => peerA.expectEof(opcodes));
+          control.send('observe');
+          await ui.until(() => runtime.snapshot.deviceCheck!.gateReleased);
+          await ui.until(() => find.text('Stop and switch').evaluate().isEmpty);
+          stale();
+          await tester.pump();
+        }
+        if (trial == _Switch.independent) {
+          expect(await ui.commands.invoke('cancelDialog'), isTrue);
+          await tester.pump();
+        } else {
+          await ui.click(find.text('Dismiss'));
+        }
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(ui.session.source?.id, a);
+        if (trial == _Switch.expired) {
+          await sample(cancels: 0, socketDone: true, released: true);
+          expect(runtime.snapshot.deviceCheck!.resultObservedAt, observed);
+          await ui.close();
+          await verifyStore(a);
+          return;
+        }
+        await sample(cancels: 0);
+      }
+      await choose(b, first: true);
+      if (query) expect(await next(), 'closing');
+      await ui.until(() => runtime.snapshot.deviceCheck!.cancelApplied);
+      await sample(cancels: 1);
+      if (trial == _Switch.independent) {
+        await ui.click(find.text('Diagnostics').first);
+        await ui.until(
+          () => find.text('Start and record').evaluate().isNotEmpty,
+        );
+        expect(find.textContaining('Next: B'), findsOneWidget);
+      }
+      await choose(c);
+      if (trial == _Switch.independent) {
+        await ui.click(find.text('Device').first);
+        await ui.until(() => find.text('Check device').evaluate().isNotEmpty);
+        expect(find.textContaining('Next: C'), findsOneWidget);
+      }
+      await sample(cancels: 1);
+      final undo = trial == _Switch.undo;
+      if (undo) await ui.click(find.text('Cancel switch'));
+      control.send(lookup ? 'resolve' : 'close');
+      expect(await next(), 'observer');
+      if (!lookup) await tester.runAsync(() => peerA.expectEof(opcodes));
+      expect(runtime.snapshot.deviceCheck!.gateReleased, isFalse);
+      expect(ui.session.candidate?.id, isNot(c));
+      expect(
+        device.canCheck || device.canDiscover || ui.quit.diagnostics.canStart,
+        isFalse,
+      );
+      await sample(cancels: 1, socketDone: true);
+      if (!undo) {
+        await choose(b);
+        await choose(c);
+      }
+      control.send('observe');
+      await ui.until(
+        () =>
+            runtime.snapshot.deviceCheck!.gateReleased &&
+            (undo || ui.session.candidate?.id == c),
+      );
+      await ui.click(find.text('Diagnostics').first);
+      await ui.until(() => find.text('Start and record').evaluate().isNotEmpty);
+      control.send('advance');
+      await ui.click(find.text('Device').first);
+      await ui.until(
+        () =>
+            runtime.pendingCount == 0 &&
+            find.text('Check device').evaluate().isNotEmpty,
+      );
+      final after = runtime.snapshot.deviceCheck!;
+      expect(after.released, isTrue);
+      expect((after.id, after.target), (before.id, original));
+      if (success) {
+        expect(after.resultObservedAt, observed);
+        expect(after.info!.observedAt, before.info!.observedAt);
+        expect(after.info!.target, original);
+      } else {
+        expect(after.info, isNull);
+      }
+      await sample(cancels: 1, socketDone: true, released: true);
+      if (undo) {
+        expect(ui.session.candidate?.id, isNot(anyOf(b, c)));
+      } else {
+        expect(ui.session.phase, ConnectionPhase.pending);
+        expect(ui.session.candidate!.id, c);
+        expect(ui.session.source, isNull);
+        expect(device.selectedTarget, isNull);
+        expect(device.canCheckAgain, isFalse);
+      }
+      final apply = !undo && trial != _Switch.quit;
+      if (apply) {
+        await ui.click(confirm);
+        await ui.until(() => ui.session.phase == ConnectionPhase.confirmed);
+        await sample(
+          cancels: 1,
+          socketDone: true,
+          released: true,
+          confirmed: true,
+        );
+        if (trial == _Switch.independent) {
+          await ui.until(() => device.canCheck);
+          await ui.click(find.text('Check device'));
+          await tester.runAsync(() async {
+            final peer = AppTcpPeer(
+              await peers.last.accept().timeout(tcpWatchdog),
+            );
+            await peer.expectQuery();
+            stale!();
+            control.send('late release');
+            await expectLater(
+              runtime.cancelDeviceCheck((
+                generation: runtime.generation,
+                id: before.id,
+              )),
+              throwsA(
+                isA<RuntimeFault>().having(
+                  (e) => e.host,
+                  'host',
+                  CoordinationFault.staleRequest,
+                ),
+              ),
+            );
+            final current = runtime.snapshot.deviceCheck!;
+            expect(current.id, isNot(before.id));
+            expect(current.cancelApplied || current.settled, isFalse);
+            expect(current.resultObservedAt, isNull);
+            await peer.reply(fixtureDeviceInfo());
+            expect((await peer.peer.nextFrame().timeout(tcpWatchdog)).first, 1);
+            await peer.reply(fixtureSelfInfo());
+            await peer.expectEof([0x16, 1]);
+          });
+          expect(await next(), (2, DeviceGateState.occupied));
+          await ui.until(() => runtime.snapshot.deviceCheck!.gateReleased);
+          expect(runtime.snapshot.deviceCheck!.info!.target, ui.session.target);
+          await sample(
+            cancels: 2,
+            socketDone: true,
+            released: true,
+            confirmed: true,
+            checked: true,
+          );
+        } else if (!lookup) {
+          expect(device.restrictions, contains(DeviceRestriction.ownership));
+          expect(device.canCheck || ui.quit.diagnostics.canStart, isFalse);
+          final target = ui.session.target!;
+          final source = ui.session.source!;
+          await tester.runAsync(() async {
+            for (final request in [
+              StartDeviceCheck(
+                80,
+                target,
+                const DeviceCheckOptions(),
+                source: source,
+              ),
+              StartRecordedDiagnostic(
+                81,
+                target,
+                _parameters(_Trial.send),
+                source: source,
+              ),
+            ]) {
+              await expectLater(
+                runtime.request(request),
+                throwsA(
+                  isA<RuntimeFault>().having(
+                    (e) => e.host,
+                    'host',
+                    CoordinationFault.commandPathUnverified,
+                  ),
+                ),
+              );
+            }
+          });
+          await sample(
+            cancels: 1,
+            socketDone: true,
+            released: true,
+            confirmed: true,
+            refused: 2,
+          );
+        }
+      }
+      await ui.close();
+      if (trial == _Switch.quit) {
+        late RuntimeController fresh;
+        await tester.runAsync(() async {
+          fresh = RuntimeController(resolveDirectory: () async => dir.path);
+          addTearDown(fresh.shutdown);
+          await fresh.start();
+        });
+        final reopened = ConnectionUi(tester, fresh);
+        await reopened.mount();
+        expect(fresh.connections.candidate?.id, a);
+        expect(fresh.connections.phase, ConnectionPhase.pending);
+        expect(fresh.deviceIntentCount, 0);
+        expect(change, findsNothing);
+        await reopened.close();
+      }
+      await verifyStore(apply ? c : a);
     });
   }
 }

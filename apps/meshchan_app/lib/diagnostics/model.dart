@@ -180,6 +180,14 @@ final class DiagnosticsModel extends ParameterPreview {
       );
       frozenTarget = target;
       frozenRequest = request;
+      device.trackDiagnostic(
+        current,
+        operation == DiagnosticOperation.ping ? 'Ping' : 'Responder',
+        target,
+        cancelDiagnostic,
+        () => starting,
+        () => composing,
+      );
       notify();
       await current.accepted;
     } catch (e) {
@@ -195,6 +203,7 @@ final class DiagnosticsModel extends ParameterPreview {
       }
     } finally {
       starting = false;
+      device.diagnosticResolved(handle);
       notify();
     }
   }

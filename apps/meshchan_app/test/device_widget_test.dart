@@ -584,6 +584,36 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
+  testWidgets('E05 browsing destinations leaves Check authorization intact', (
+    tester,
+  ) async {
+    model.selectMode(DeviceConnectionMode.tcp);
+    model.host.text = 'device.example';
+    model.port.text = '434';
+    runtime.ack = Completer<void>();
+    final check = model.check();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: DeviceView(model: model)),
+      ),
+    );
+    final entry = find.text('Stop and switch…');
+    expect(entry, findsOneWidget);
+    await tester.ensureVisible(entry);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Manual USB'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Manual USB'), findsNothing);
+    expect(runtime.cancels, isEmpty);
+    expect(runtime.starts, 1);
+    expect(runtime.enumerations, 0);
+    expect(model.mode, DeviceConnectionMode.tcp);
+    runtime.ack!.complete();
+    await check;
+  });
   testWidgets('pending Check still accepts Cancel after the view is rebuilt', (
     tester,
   ) async {

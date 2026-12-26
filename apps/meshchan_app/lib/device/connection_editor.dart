@@ -8,6 +8,18 @@ import '../drafts/editor.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 
+// The management list and switch picker must identify the same row alike.
+const savedConnectionPageSize = 3;
+
+String connectionPosition(int item, int page) => 'Item $item on page $page';
+
+String connectionDetail(ConnectionContent content) => switch (content) {
+  UsbConnectionContent() => 'USB · ${content.portPath}',
+  TcpConnectionContent() => 'TCP · ${content.host} · Port ${content.port}',
+  BleConnectionContent() =>
+    'BLE · ${content.hint?.isNotEmpty == true ? content.hint : "No hint"}',
+};
+
 /// Local form and list navigation only. The session owns all committed rows
 /// and selection authority, even while a write or a departure is pending.
 final class ConnectionEditor extends ChangeNotifier {
@@ -209,7 +221,10 @@ final class ConnectionEditor extends ChangeNotifier {
     _notify();
     try {
       while (true) {
-        final page = await _session.list(size: 3, after: _cursors.lastOrNull);
+        final page = await _session.list(
+          size: savedConnectionPageSize,
+          after: _cursors.lastOrNull,
+        );
         if (_disposed || token != _read || !identical(page, _session.page)) {
           return;
         }

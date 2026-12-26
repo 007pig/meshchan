@@ -8,6 +8,7 @@ import 'package:meshchan_app/diagnostics/model.dart';
 import 'package:meshchan_app/diagnostics/view.dart';
 import 'package:meshchan_app/diagnostics/outcomes.dart';
 import 'package:meshchan_app/device/model.dart';
+import 'package:meshchan_app/device/view.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/history/diagnostics_panel.dart';
 import 'package:meshchan_app/profiles/editor.dart';
@@ -277,6 +278,65 @@ void main() {
   final usb = UsbSerialTarget(portPath: ' exact ');
   final tcpA = TcpTarget(host: 'A.EXAMPLE.', port: 8001);
   final tcpB = TcpTarget(host: 'B.EXAMPLE.', port: 8002);
+  for (final operation in [
+    DiagnosticOperation.ping,
+    DiagnosticOperation.respond,
+  ]) {
+    testWidgets(
+      'Switching during ${operation.name} keeps one cancellation across pages',
+      (tester) async {
+        final profiles = ProfilesEditor(r, invalidatePreview: m.storageChanged);
+        addTearDown(profiles.dispose);
+        selectTarget(tcpA);
+        m.changeOperation(operation);
+        m.form.explicit.add(ParameterField.requestTimeoutSeconds);
+        m.form.inputs[ParameterField.requestTimeoutSeconds]!.text = '3';
+        // Keep the delayed acknowledgment on the widget test's clock.
+        r.accepted = Completer<void>();
+        final starting = m.startDiagnostic();
+        final request = m.frozenRequest;
+        final diagnostics = DiagnosticsView(
+          model: m,
+          profiles: profiles,
+          chooseDevice: () {},
+        );
+        Future<void> show(Widget body) =>
+            tester.pumpWidget(MaterialApp(home: Scaffold(body: body)));
+        Future<void> click(String label) async {
+          final control = find.text(label);
+          expect(control, findsOneWidget);
+          await tester.ensureVisible(control);
+          await tester.tap(control, kind: PointerDeviceKind.mouse);
+          await tester.pumpAndSettle();
+        }
+
+        await show(diagnostics);
+        await click('Stop and switch…');
+        await click('Manual USB');
+        expect(r.cancels, isEmpty);
+        await click('Stop and switch');
+        expect(r.cancels, [1]);
+        await show(DeviceView(model: d));
+        await click('Change destination');
+        await click('Manual TCP');
+        await click('Update destination');
+        await show(diagnostics);
+        expect(find.textContaining('Manual TCP'), findsOneWidget);
+        await click('Cancel switch');
+        expect(find.text('Change destination'), findsNothing);
+        expect(m.frozenRequest, same(request));
+        expect(m.frozenTarget, tcpA);
+        expect(m.form.inputs[ParameterField.requestTimeoutSeconds]!.text, '3');
+        expect(r.cancels, [1]);
+        expect(r.diagnosticStarts, 1);
+        expect(r.enumerations, 0);
+        expect(r.starts, 0);
+        r.accepted.complete();
+        await starting;
+        await tester.pumpAndSettle();
+      },
+    );
+  }
   testWidgets('Worker exit ends waiting without losing the PING result', (
     tester,
   ) async {

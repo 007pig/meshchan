@@ -376,11 +376,13 @@ class _Selection extends StatelessWidget {
     if (session.phase == ConnectionPhase.loading) {
       return const Text('Loading saved connection…');
     }
-    if (session.phase == ConnectionPhase.unknown ||
-        model.snapshot.phase == RuntimePhase.fault) {
+    if (session.phase == ConnectionPhase.unknown) {
       return const Text(
-        'The outcome is unknown. After resource release, reopen Meshchan and review saved connections.',
+        'The outcome is unknown. Saved connections need verification.',
       );
+    }
+    if (model.snapshot.phase == RuntimePhase.fault) {
+      return const Text('Connection selection is unavailable.');
     }
     if (row == null) {
       if (session.failure != null) {

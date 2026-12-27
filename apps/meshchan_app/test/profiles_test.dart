@@ -345,6 +345,30 @@ void main() {
       expect(p.result, null);
     },
   );
+  test('A fault during Quit preserves profile and diagnostic edits', () async {
+    final runtime = ProfileRuntime();
+    final quit = DraftQuitCoordinator(runtime)..auxiliaryActive = true;
+    addTearDown(quit.disposeEditors);
+    await quit.profiles.newProfile(discard);
+    fill(quit.profiles, DiagnosticOperation.send);
+    final fields = quit.profiles.signature;
+    quit.diagnostics.content.text = 'local';
+    quit.prompt = ({required unknown}) async {
+      runtime.snapshot = const RuntimeSnapshot(
+        generation: 1,
+        phase: RuntimePhase.fault,
+        admissionPaused: true,
+        workerExited: true,
+      );
+      return LeaveChoice.save;
+    };
+    expect(await quit.requestQuit(), isFalse);
+    expect(runtime.begins, 1);
+    expect(runtime.writes, isEmpty);
+    expect(quit.profiles.signature == fields, isTrue);
+    expect(quit.profiles.dirty, isTrue);
+    expect(quit.diagnostics.content.text == 'local', isTrue);
+  });
   test('pending to unknown asks a second explicit discard decision', () async {
     final r = ProfileRuntime(), done = Completer<ConnectionProfile>();
     r.onSave = (_, _) => done.future;

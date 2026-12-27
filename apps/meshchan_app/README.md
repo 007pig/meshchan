@@ -105,6 +105,51 @@ the owner remains none, client ports close, and normal quit is permitted. A work
 that was successfully created and later crashes still requires release proof.
 The whole directory remains exclusive, including CLI reads while the GUI owns it.
 
+### Worker loss and retirement (2E.7)
+
+Keep a copy of unsaved text when the runtime reports a fault. A missing
+Save response leaves the submitted version unresolved even if you have
+since edited the document. The last visible query and device results may
+be stale. The status area reports missing confirmations and pending writes.
+Do not delete the lock file. This version offers no replacement action.
+
+The application retains one [controller](lib/runtime/controller.dart)
+across navigation. A terminal fault fences ordinary work, retires retry
+consent and BLE preparation, and settles callers once. A host observation
+failure initiates stop and native retirement. A request deadline leaves the
+first formal shutdown available with its own deadline. A pending spawn
+requires a definitive result even if the caller has already timed out.
+An unexpected exit without a sent Shutdown leaves ownership unknown.
+No other directory is opened.
+
+Read [RuntimeRetirement](lib/runtime/retirement.dart) from
+`controller.retirement` after the last notification or port closure.
+
+- `canReplace` covers local settlement for one generation. Check
+  `blockers` for pending creation, Worker exit, storage, device, Bluetooth
+  and client cleanup. A free gate still requires clear Check and diagnostic
+  cleanup holds. A closed status event alone cannot establish release.
+  Normal Quit also requires the editor decision and output drain.
+- `pendingWrites` lists identities for later verification, including
+  recording registration and the two saves. Intermediate cleanup saves
+  leave the final save pending. A maintenance action stays pending after
+  acceptance until its matching terminal observation. Use the write kind
+  with the operation ID because different actions can share an ID.
+  Even when `writersSettled` is true, a missing reply or an observation
+  failure may hide a commit. Never replay these requests.
+- Carry `commands` into `inheritedCommands` for any future generation.
+  The [command handoff](lib/runtime/command_handoff.dart) conservatively
+  restricts all potentially shared command and reply paths after a wired
+  start or BLE Commit was sent. Even a rejected or successful start can
+  leave that cross-generation restriction. Renaming, rescanning, waiting
+  and closing storage provide no remote proof. Same-generation Check,
+  manual recovery and target switch rules continue to apply.
+
+Only a future explicit recovery flow may request replacement, acquire the
+same directory exclusively and compare durable state with preserved edits.
+Nothing in this handoff starts work. See the
+[retirement validation record](../../docs/validation/phase-2e7-worker-retirement.md).
+
 ## Isolated verification modes
 
 Normal, 1D.2 probe, 1D.3 runtime verification and native XCTest host modes are

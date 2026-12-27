@@ -595,6 +595,44 @@ void main() {
       await f.finish(f.b);
     });
   }
+  testWidgets('Host fault preserves an unacknowledged last-used change', (
+    tester,
+  ) async {
+    final f = _Actions(tester);
+    await f.start();
+    await f.open(f.b);
+    f.send(ConnectionAction.holdReply);
+    await f.apply();
+    await f.receive('held');
+    expect(f.session.confirmationPending, isTrue);
+    f.send(ConnectionAction.usbCounts);
+    await f.receive((
+      enumerations: 0,
+      confirmations: 1,
+      commits: 1,
+      records: 0,
+    ));
+    f.runtime.reportHostFailure();
+    f.runtime.shutdown().ignore();
+    f.send(ConnectionAction.deliver);
+    await f.ui.until(() => f.runtime.retirement.canReplace);
+    f.blocked();
+    final change = f.runtime.retirement.pendingWrites.single;
+    expect(change.kind, WriteKind.lastUsed);
+    expect(change.objectId, f.b.value);
+    expect(f.runtime.retirement.writersSettled, isTrue);
+    expect(f.runtime.retirement.commands.restricted, isFalse);
+    await f.ui.unmount();
+    await tester.runAsync(() async {
+      final reader = await CoreStorage.open(dataDirectory: f.dir);
+      try {
+        expect((await reader.connections.lastUsed()).id, f.b);
+        expect((await reader.history.query()).items, isEmpty);
+      } finally {
+        await reader.close();
+      }
+    });
+  });
   testWidgets('A lost delete reply requires acknowledgment before departure', (
     tester,
   ) async {
@@ -609,6 +647,8 @@ void main() {
     await f.ui.until(() => f.editor.unknown);
     expect(f.editor.editing, isFalse);
     expect(f.editor.pending, isFalse);
+    expect(f.runtime.retirement.pendingWrites, hasLength(1));
+    expect(f.runtime.retirement.canReplace, isFalse);
 
     await f.ui.click(find.text('Diagnostics').first);
     await tester.pumpAndSettle();
@@ -650,10 +690,15 @@ void main() {
     expect(f.editor.canSave, isFalse);
     expect(f.editor.notice, contains('unknown'));
     badMarkerCheck(f.editor.notice);
+    expect(f.runtime.retirement.pendingWrites, hasLength(1));
+    expect(f.runtime.retirement.canReplace, isFalse);
     await f.ui.unmount();
     await tester.runAsync(() async {
       final result = await f.runtime.shutdown();
       expect(result.canExit, isTrue);
+      expect(f.runtime.retirement.canReplace, isTrue);
+      expect(f.runtime.retirement.writersSettled, isTrue);
+      expect(f.runtime.retirement.pendingWrites, hasLength(1));
       final db = await CoreStorage.open(dataDirectory: f.dir);
       try {
         expect((await db.connections.restore())?.content.name, 'Renamed');

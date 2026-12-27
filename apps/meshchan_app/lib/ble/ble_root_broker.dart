@@ -4,8 +4,8 @@ part of 'ble_discovery.dart';
 /// frames and never holds a Companion Session or acquires Bluetooth itself.
 final class BleRootBroker {
   BleRootBroker(this._binding, {this.onIdle}) {
-    _ordered.listen(_receiveOrdered);
-    _control.listen(_receiveControl);
+    _ordered.listen(_receiveOrdered, onDone: _orderedDone.complete);
+    _control.listen(_receiveControl, onDone: _controlDone.complete);
     unawaited(_settled.future.then<void>((_) {}, onError: (Object _) {}));
   }
 
@@ -15,6 +15,8 @@ final class BleRootBroker {
   bool get idle => _active == null && _preflight == null;
   final _ordered = ReceivePort('BLE operations');
   final _control = ReceivePort('BLE control');
+  final _orderedDone = Completer<void>();
+  final _controlDone = Completer<void>();
   final _settled = Completer<void>();
   late final _endpoint = BleBridgeEndpoint(
     runtime: _binding.runtimeGeneration,
@@ -43,6 +45,9 @@ final class BleRootBroker {
   /// Waits for attempt, scan, and observer release, and endpoint retirement.
   Future<void> get settled => _settled.future;
 
+  int get openPortCount =>
+      (_orderedDone.isCompleted ? 0 : 1) + (_controlDone.isCompleted ? 0 : 1);
+
   /// The worker may have committed before its notification reaches this
   /// port. Only the matching preflight may carry the mapping across a
   /// selection change. Open still needs its ordered Commit and a live scan.
@@ -66,6 +71,8 @@ final class BleRootBroker {
     _binding.stop();
     if (peerLost && !_forceClose) {
       _forceClose = true;
+      _binding._resetMapping();
+      _binding._publish();
       if (!_workerGone) _notifyRetired();
       _active?.peerLost();
     }
@@ -75,15 +82,18 @@ final class BleRootBroker {
 
   /// Call only after observing actual worker isolate exit. A closed port,
   /// failed request, or unavailable worker reply is not exit evidence.
-  void workerExited() {
+  void workerExited() => _retireEndpoint();
+
+  /// An affirmative spawn rejection proves no worker can use the endpoint.
+  void workerSpawnRejected() => _retireEndpoint();
+
+  void _retireEndpoint() {
+    if (_workerGone) return;
     _workerGone = true;
     unawaited(
       retire(peerLost: true).then<void>((_) {}, onError: (Object _) {}),
     );
   }
-
-  /// An affirmative spawn rejection proves no worker can use the endpoint.
-  void workerSpawnRejected() => workerExited();
 
   void _notifyRetired() =>
       _workerControl?.send(BleBridgePeerRetired(runtime: _endpoint.runtime));
@@ -271,7 +281,7 @@ final class BleRootBroker {
   void _attemptReleased(_RootAttempt released) {
     if (!identical(_active, released)) return;
     _active = null;
-    _lastReleased = released;
+    if (!_workerGone) _lastReleased = released;
     onIdle?.call();
     _maybeFinishRetirement();
   }
@@ -286,24 +296,32 @@ final class BleRootBroker {
     if (!_retiring || _disposing) return;
     if (_active?.release == BleBridgeReleaseFact.failed) {
       _attemptReleaseFailed();
-      return;
     }
-    if (_active != null || (_endpointHandedOut && !_workerGone)) {
-      return;
-    }
+    if (_endpointHandedOut && !_workerGone) return;
     _disposing = true;
-    _binding.retire();
-    unawaited(_finishRetirement());
-  }
-
-  Future<void> _finishRetirement() async {
-    await _binding.settled;
+    // With no peer, only the binding can supply late native evidence.
+    // Its settlement still requires the worker connection hold to clear.
     _ordered.close();
     _control.close();
     _lastReleased = null;
     _cancelTombstone = null;
     _workerControl = null;
-    _settled.complete();
+    _binding.retire();
+    unawaited(_finishRetirement());
+  }
+
+  Future<void> _finishRetirement() async {
+    try {
+      await Future.wait([
+        _binding.settled,
+        _orderedDone.future,
+        _controlDone.future,
+      ]);
+    } catch (_) {
+      _attemptReleaseFailed();
+      return;
+    }
+    if (!_settled.isCompleted) _settled.complete();
   }
 }
 

@@ -72,6 +72,11 @@ extension _Admission on WorkerDispatcher {
     DeviceRestriction? invalid,
   }) {
     final holds = <DeviceRestriction>{?invalid};
+    // Local proofs cover this Worker's own ledger only. No destination,
+    // request ID or fresh gate can discharge an earlier generation's hold.
+    if (bootstrap.inheritedCommands?.restricted == true) {
+      holds.add(DeviceRestriction.ownership);
+    }
     if (_stop || _closing || _permanentStop || (owner == null && _paused)) {
       holds.add(DeviceRestriction.stopped);
     }

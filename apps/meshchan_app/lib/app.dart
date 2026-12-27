@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:meshcore_link/meshcore_link.dart' show BleTarget;
 
 import 'widgets/selectable_label.dart';
 
@@ -192,6 +191,9 @@ class _NavigationState extends State<_Navigation> {
       ({required bool unknown}) => showDraftLeaveDialog(
         context,
         unknown: unknown,
+        saveUnavailable:
+            state?.phase == RuntimePhase.fault &&
+            state?.scanQuarantined != true,
         subject: quit?.device.connectionEditor.deciding == true
             ? 'connection'
             : quit?.auxiliaryActive == true
@@ -403,13 +405,16 @@ class _NavigationState extends State<_Navigation> {
                                     .textTheme
                                     .headlineMedium,
                               ),
-                              Text(_status(state)),
+                              Semantics(
+                                liveRegion: state?.phase == RuntimePhase.fault,
+                                child: Text(_status(state, widget.runtime)),
+                              ),
                               if (state != null)
                                 Text('Owner: ${state!.owner.name}'),
                               if (state?.deviceCheck case final check?)
                                 Text(
                                   'Device check ${check.id}: '
-                                  '${state!.phase == RuntimePhase.fault && check.target is BleTarget ? 'last observed ' : ''}'
+                                  '${state!.phase == RuntimePhase.fault ? 'last observed ' : ''}'
                                   '${check.state.name} · session cleanup ${check.sessionCleanup.name} · host cleanup ${check.observerCleanup.name}',
                                 ),
                               if (state?.error case final error?)
@@ -493,16 +498,42 @@ class _SettingsIntent extends Intent {
   const _SettingsIntent();
 }
 
-String _status(RuntimeSnapshot? state) => switch (state?.phase) {
-  RuntimePhase.starting || null => 'Starting',
-  RuntimePhase.opening => 'Opening storage…',
-  RuntimePhase.ready => 'Storage ready',
-  RuntimePhase.busy => 'Directory in use',
-  RuntimePhase.stopping => 'Stopping',
-  RuntimePhase.closing => 'Closing',
-  RuntimePhase.closed => 'Closed',
-  RuntimePhase.fault => 'Runtime fault — resource release may be unknown',
-};
+String _status(RuntimeSnapshot? state, AppRuntime? runtime) =>
+    switch (state?.phase) {
+      RuntimePhase.starting || null => 'Starting',
+      RuntimePhase.opening => 'Opening storage…',
+      RuntimePhase.ready => 'Storage ready',
+      RuntimePhase.busy => 'Directory in use',
+      RuntimePhase.stopping => 'Stopping',
+      RuntimePhase.closing => 'Closing',
+      RuntimePhase.closed => 'Closed',
+      RuntimePhase.fault when state?.scanQuarantined == true =>
+        'Bluetooth scan cleanup is unconfirmed. Wait for release.',
+      RuntimePhase.fault when runtime is RuntimeController => _faultStatus(
+        runtime,
+      ),
+      RuntimePhase.fault => 'Runtime fault — resource release may be unknown',
+    };
+
+String _faultStatus(RuntimeController runtime) {
+  final facts = runtime.retirement;
+  final progress = switch (facts) {
+    _ when facts.canReplace => 'Local resources released.',
+    _ when facts.spawnPending => 'Worker startup is unresolved.',
+    _ when facts.workerWasSpawned && !facts.workerExited =>
+      'Worker exit is unconfirmed.',
+    _ when !facts.writersSettled => 'Storage release is unconfirmed.',
+    _ when !facts.nativeReleased => 'Device cleanup is unconfirmed.',
+    _ => 'Waiting for local cleanup.',
+  };
+  return [
+    'Runtime fault. $progress',
+    if (facts.pendingWrites.isNotEmpty) 'Pending writes need verification.',
+    if (facts.commands.restricted)
+      'Earlier commands may still affect device access.',
+    'Keep a copy of unsaved text.',
+  ].join(' ');
+}
 
 class _ProbeView extends StatefulWidget {
   const _ProbeView({required this.request, required this.probe});

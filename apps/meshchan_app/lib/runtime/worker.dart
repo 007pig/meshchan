@@ -1051,6 +1051,7 @@ final class WorkerDispatcher {
           request.target,
           request.options,
           evidence: facts.link,
+          lease: lease,
           initializationLimit: parent?.limit,
           cancelObserver: cancelCheckObserver,
           createTransport: (target) => _operationTransport(
@@ -1638,7 +1639,10 @@ final class WorkerDispatcher {
       _captureMaintenance();
     }
     final released = _owner == OwnerFact.released || _owner == OwnerFact.none;
-    _releaseReported = released && gate.state == DeviceGateState.free;
+    _releaseReported =
+        released &&
+        gate.state == DeviceGateState.free &&
+        attempts.latest?._localHold == null;
     if (_releaseReported) _ble?.dispose();
     _phase = _releaseReported ? RuntimePhase.closed : RuntimePhase.fault;
     _emit();

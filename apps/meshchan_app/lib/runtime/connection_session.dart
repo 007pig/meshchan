@@ -4,7 +4,9 @@ extension ConnectionWriteFailure on RuntimeFault {
   // For saved connection mutations, stopped is an admission rejection.
   // Once enqueued, a write drains even if admission closes before its reply.
   bool get connectionWriteOutcomeUnknown =>
-      cleanupUnconfirmed || (core == null && host != CoordinationFault.stopped);
+      dispatched != false &&
+      (cleanupUnconfirmed ||
+          (core == null && host != CoordinationFault.stopped));
 }
 
 enum ConnectionPhase {
@@ -165,6 +167,25 @@ final class ConnectionSession {
       if (token == _load) _changedDuringLoad.clear();
       _notify();
     }
+  }
+
+  // Fence already delivered replies whose continuations have not run yet.
+  // Keep the last list and candidate for reference, without live authority.
+  void _retire() {
+    ++_list;
+    ++_load;
+    _invalidateDiscovery();
+    _changedDuringLoad.clear();
+    final unresolved = _runtime._writes.values.any(
+      (write) =>
+          (write.kind == WriteKind.connection ||
+              write.kind == WriteKind.lastUsed) &&
+          write.objectId == _candidate?.id.value,
+    );
+    _phase = unresolved || _phase == ConnectionPhase.unknown
+        ? ConnectionPhase.unknown
+        : ConnectionPhase.invalidated;
+    _drop();
   }
 
   void _invalidateDiscovery() {

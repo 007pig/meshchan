@@ -400,6 +400,10 @@ void main() {
           await sample(1);
         }
         await ui.close();
+        final retired = ui.runtime.retirement;
+        expect(retired.canReplace, isTrue);
+        expect(retired.commands.wired, isTrue);
+        expect(retired.commands.restricted, isTrue);
         await tester.runAsync(() async {
           final store = await CoreStorage.open(dataDirectory: dir);
           try {

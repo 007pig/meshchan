@@ -17,6 +17,7 @@ import 'protocol.dart';
 import 'worker.dart';
 
 part 'connection_session.dart';
+part 'retirement.dart';
 
 final class ShutdownOutcome {
   const ShutdownOutcome(
@@ -96,11 +97,13 @@ final class RuntimeController implements AppRuntime {
     this.prepareForResources,
     this.fixtureWrites = false,
     this.entry = runtimeWorkerEntry,
+    this.inheritedCommands,
+    this.spawn,
     this.deadline = const Duration(seconds: 30),
     BleDiscoveryOwner? bleDiscovery,
     this.bleClock = const ProcessCompanionDeadlineClock(),
   }) : generation = ++_nextGeneration {
-    _ble = bleDiscovery?.bind(generation);
+    _ble = bleDiscovery?.bind(generation, onObservationLost: reportHostFailure);
     final binding = _ble;
     _bleBroker = binding == null
         ? null
@@ -113,6 +116,25 @@ final class RuntimeController implements AppRuntime {
   }
   @override
   late final connections = ConnectionSession._(this);
+  final CommandHandoff? inheritedCommands;
+  late CommandHandoff _commandsAtRisk = CommandHandoff(
+    generation,
+    inherited: inheritedCommands,
+  );
+  CommandHandoff get commandHandoff => _commandsAtRisk;
+  // Alternate launch boundary for controlled tests. A rejected Future must
+  // guarantee that no child was created, just like Isolate.spawn.
+  final Future<Isolate> Function(WorkerBootstrap, SendPort, SendPort)? spawn;
+  final _writes = <(int, WriteKind), WriteReview>{};
+  CoordinationFault? _firstFault;
+  bool _everHeld = false, _startupObserved = false;
+  int _lastSequence = -1;
+  OwnerFact _knownOwner = OwnerFact.unknown;
+  bool _portsRetired = false,
+      _releaseFailed = false,
+      _bridgeFailed = false,
+      _storageFailed = false;
+  RuntimeRetirement get retirement => RuntimeRetirement._(this);
   static int _nextGeneration = 0;
   final int generation;
   final Future<String> Function() resolveDirectory;
@@ -128,13 +150,14 @@ final class RuntimeController implements AppRuntime {
   final _pending = <int, _Pending>{};
   final _queued = <RequestEnvelope>[];
   final _subscriptions = <StreamSubscription<Object?>>[];
+  final _workerListeners = <StreamSubscription<Object?>>[];
   final _ports = <ReceivePort>[];
-  final _boot = Completer<void>();
-  final _exit = Completer<void>();
+  late final _boot = Completer<void>();
+  late final _exit = Completer<void>();
   Completer<bool>? _shutdownRelease;
   Future<void>? _starting;
   Future<ShutdownOutcome>? _shutdown;
-  Future<void>? _disposing;
+  Future<void>? _disposing, _disconnecting;
   bool _shutdownSettled = false, _shutdownVerified = false;
   SendPort? _commands;
   late RuntimeSnapshot _snapshot = RuntimeSnapshot(generation: generation);
@@ -166,6 +189,16 @@ final class RuntimeController implements AppRuntime {
   int? _cancelingPrepare;
   // Root-isolate consent only. The Worker owns scheduling and admission.
   StartDeviceCheck? _retryConsent;
+  // Confirmation can precede a fault while the new child's first snapshot
+  // is still in flight. Keep cleanup identity separate from display status.
+  (int, int)? _confirmedRetry;
+  int? _lateRetryChild;
+  // Unlike UI selection, this changes only when a Check can reach the Worker.
+  StartDeviceCheck? _dispatchedCheck;
+  int? _committedCheckLease;
+  int? _dispatchedDiagnosticId;
+  BleBridgeScope? _committedDiagnostic;
+  int _acceptedCheckId = 0, _acceptedDiagnosticId = 0;
 
   void retireCheckRetry({DeviceCheckKey? key}) {
     final start = _retryConsent;
@@ -196,6 +229,7 @@ final class RuntimeController implements AppRuntime {
             ? connections.phase == ConnectionPhase.manual
             : connections.source == start.source &&
                   connections.target == start.target);
+    if (allowed) _confirmedRetry = (event.id, event.child);
     _commands?.send(
       ConfirmCheckRetry(
         generation,
@@ -461,10 +495,20 @@ final class RuntimeController implements AppRuntime {
           .then(
             (_) {
               _bleBridgeSettled = true;
+              _notifySession();
               _completeShutdownObservation();
               _reconcileShutdown();
             },
             onError: (Object _, StackTrace _) {
+              _bridgeFailed = true;
+              // Reconciliation can close the snapshot stream immediately
+              // when the observer is the last outstanding resource.
+              if (binding.observerReleaseFailed && !_terminalFault) {
+                _fail(CoordinationFault.releaseUnconfirmed);
+                return;
+              }
+              _reconcileShutdown();
+              _notifySession();
               _completeShutdownObservation(unconfirmed: true);
             },
           ),
@@ -533,9 +577,14 @@ final class RuntimeController implements AppRuntime {
     if (binding?.resourcesReleased == false) {
       release(BleScanReleaseFact.unconfirmed);
       unawaited(
-        binding!.settled.then((_) {
-          if (binding.resourcesReleased) release(BleScanReleaseFact.released);
-        }),
+        binding!.settled.then(
+          (_) {
+            if (binding.resourcesReleased) release(BleScanReleaseFact.released);
+          },
+          onError: (Object _) {
+            /* The lease stays unconfirmed. */
+          },
+        ),
       );
     } else {
       release(BleScanReleaseFact.unused);
@@ -543,22 +592,36 @@ final class RuntimeController implements AppRuntime {
   }
 
   void reportHostFailure() {
-    _retireBle(peerLost: true);
     _fail(CoordinationFault.observationFailed);
   }
 
   @override
-  Future<void> start() => _starting ??= _start();
+  Future<void> start() => _starting ??= _launch();
+
+  Future<void> _launch() async {
+    if (_disposed || _terminalFault) return;
+    unawaited(_start());
+    await _boot.future;
+    if (_released && !_workerMayOwnResources) await _disconnectWorker();
+  }
 
   Future<void> _start() async {
     // Listeners exist before directory resolution/spawn, including fast errors.
     final events = ReceivePort(), errors = ReceivePort(), exits = ReceivePort();
     _ports.addAll([events, errors, exits]);
-    _subscriptions.addAll([
+    _workerListeners.addAll([
       events.listen(_event),
       errors.listen((_) => _fail(CoordinationFault.workerFailed)),
       exits.listen((_) {
         _workerExited = true;
+        // A live holding observation expires on exit even if an earlier fault
+        // already froze the business result. Keep _everHeld for late receipts.
+        if (!_released) _knownOwner = OwnerFact.unknown;
+        // Only the event channel can still supply an in-flight receipt.
+        errors.close();
+        exits.close();
+        _ports.remove(errors);
+        _ports.remove(exits);
         if (!_exit.isCompleted) _exit.complete();
         _bleBroker?.workerExited();
         _retireBle(peerLost: !_released);
@@ -568,7 +631,7 @@ final class RuntimeController implements AppRuntime {
         // A prior timeout may already have made _fail a no-op. onExit is still
         // a new worker fact, independently of whether release is known yet.
         if (!_snapshot.workerExited) {
-          _project(_snapshot, exited: true);
+          _project(_snapshot);
         }
         _completeShutdownObservation();
         _reconcileShutdown();
@@ -585,7 +648,7 @@ final class RuntimeController implements AppRuntime {
           ? await resolveDirectory().timeout(deadline)
           : null;
       // Exit during directory resolution needs no worker or storage at all.
-      if (_stopIntent) {
+      if (_stopIntent && !_terminalFault) {
         _released = true;
         _workerExited = false; // No worker existed; this is not an onExit fact.
         if (!_exit.isCompleted) _exit.complete();
@@ -603,20 +666,23 @@ final class RuntimeController implements AppRuntime {
       } else if (!_terminalFault) {
         _spawnPending = true;
         try {
-          await Isolate.spawn(
-            entry,
-            WorkerBootstrap(
-              generation,
-              directory!,
-              events.sendPort,
-              fixtureWrites: fixtureWrites,
-              bleBridge: _bleBroker?.endpoint,
-            ),
-            onError: errors.sendPort,
-            onExit: exits.sendPort,
-            errorsAreFatal: true,
-            debugName: 'meshchan-runtime-$generation',
+          final bootstrap = WorkerBootstrap(
+            generation,
+            directory!,
+            events.sendPort,
+            fixtureWrites: fixtureWrites,
+            bleBridge: _bleBroker?.endpoint,
+            inheritedCommands: inheritedCommands,
           );
+          await (spawn?.call(bootstrap, errors.sendPort, exits.sendPort) ??
+              Isolate.spawn(
+                entry,
+                bootstrap,
+                onError: errors.sendPort,
+                onExit: exits.sendPort,
+                errorsAreFatal: true,
+                debugName: 'meshchan-runtime-$generation',
+              ));
           _workerSpawned = true;
         } catch (_) {
           // Rejected creation cannot have opened storage. This is distinct from
@@ -624,10 +690,12 @@ final class RuntimeController implements AppRuntime {
           _spawnPending = false;
           _bleBroker?.workerSpawnRejected();
           _fail(CoordinationFault.spawnFailed, creationRejected: true);
-          await _disposePorts();
           return;
         } finally {
           _spawnPending = false;
+          _notifySession();
+          _completeShutdownObservation();
+          _reconcileShutdown();
         }
       }
       await _boot.future;
@@ -646,8 +714,9 @@ final class RuntimeController implements AppRuntime {
       case VerifyCheckRetry():
         _verifyCheckRetry(event);
       case RecoveryObservation():
-        _acceptRecovery(event);
+        if (!_terminalFault && !_stopIntent) _acceptRecovery(event);
       case WorkerHello():
+        if (_workerExited || _released) return;
         if (_commands != null) {
           _fail(CoordinationFault.workerFailed);
           return;
@@ -660,10 +729,44 @@ final class RuntimeController implements AppRuntime {
         }
         _queued.clear();
         _sendShutdownIfPossible();
+        _sendFaultStopIfPossible();
+        if (_startupObserved && !_boot.isCompleted) _boot.complete();
       case SnapshotEvent():
-        _project(event.snapshot, retainFault: _terminalFault);
-        if (event.snapshot.phase != RuntimePhase.opening &&
-            !_boot.isCompleted) {
+        final value = event.snapshot;
+        if (value.generation != generation ||
+            _released ||
+            value.sequence <= _lastSequence ||
+            value.owner == OwnerFact.released ||
+            value.phase == RuntimePhase.closed) {
+          return;
+        }
+        _lastSequence = value.sequence;
+        if (value.owner == OwnerFact.held) _everHeld = true;
+        if (value.storage == StorageState.closeUnconfirmed ||
+            value.owner == OwnerFact.unknown &&
+                value.error?.cleanupUnconfirmed == true) {
+          _storageFailed = true;
+        }
+        // Exit can overtake the event port. Retain the device identities
+        // and cleanup holds needed to validate a later release receipt.
+        if (_workerExited) {
+          _mergeSettlement(value);
+          if (_storageFailed) _reconcileShutdown();
+          return;
+        }
+        if (value.owner == OwnerFact.held) _knownOwner = OwnerFact.held;
+        if (value.owner == OwnerFact.unknown) _knownOwner = OwnerFact.unknown;
+        if (!_terminalFault) {
+          _observeRegistration(value.operation);
+          _observeMaintenance(value.maintenanceAction);
+          _project(value);
+        } else {
+          _mergeSettlement(value);
+        }
+        _startupObserved =
+            value.phase != RuntimePhase.opening &&
+            value.phase != RuntimePhase.starting;
+        if (_startupObserved && _commands != null && !_boot.isCompleted) {
           _boot.complete();
         }
       case RequestReply():
@@ -672,6 +775,14 @@ final class RuntimeController implements AppRuntime {
           return; // Duplicate/late reply cannot complete twice.
         }
         pending.timer.cancel();
+        if (event.error?._writeOutcomeUnknown != true &&
+            (event.error != null || event.value != null)) {
+          _writes.removeWhere(
+            (key, write) =>
+                key.$1 == event.id &&
+                (write.operation == null || event.error != null),
+          );
+        }
         if (event.error case final error?) {
           // A definitive rejection lets us undo the provisional host freeze.
           // A timeout or an unknown reply leaves decision ownership unresolved.
@@ -684,6 +795,16 @@ final class RuntimeController implements AppRuntime {
           }
           pending.completer.completeError(error);
         } else if (event.value != null) {
+          if (event.value is Accepted && pending.sent) {
+            switch (pending.start) {
+              case (BleBridgeStartKind.check, final id):
+                _acceptedCheckId = id;
+              case (BleBridgeStartKind.diagnostic, final id):
+                _acceptedDiagnosticId = id;
+              case null:
+                break;
+            }
+          }
           pending.completer.complete(event.value!);
         } else {
           pending.completer.completeError(
@@ -702,29 +823,309 @@ final class RuntimeController implements AppRuntime {
           stopBleScan();
         }
       case ReleaseReport():
-        if (event.requestId != _shutdownId || _released) return;
-        // A release is an authoritative resource fact even after a lost reply.
-        // It does not retroactively turn unknown requests into committed saves.
-        _released = event.resourcesReleased;
-        if (event.resourcesReleased) {
-          _retireBle(peerLost: false);
-          _project(event.snapshot, force: true, exited: _workerExited);
-          _commands?.send(ReleaseAcknowledged(generation));
-        } else if (!_terminalFault) {
-          _project(event.snapshot);
+        final receipt = event.snapshot;
+        if (!_shutdownSent ||
+            event.requestId != _shutdownId ||
+            _released ||
+            receipt.generation != generation) {
+          return;
         }
-        _completeShutdownObservation(unconfirmed: !event.resourcesReleased);
+        if (!event.resourcesReleased) {
+          _releaseFailed = true;
+          if (receipt.storage == StorageState.closeUnconfirmed) {
+            _storageFailed = true;
+          }
+          // A quarantined gate can prevent database close. Exit invalidates
+          // current ownership, but cannot undo evidence of acquisition.
+          final wasHeld =
+              receipt.owner == OwnerFact.held &&
+              receipt.storage == StorageState.open &&
+              receipt.phase == RuntimePhase.fault &&
+              receipt.gate != DeviceGateState.free;
+          if (wasHeld) _everHeld = true;
+          _fail(CoordinationFault.releaseUnconfirmed);
+          if (wasHeld && !_workerExited) {
+            _knownOwner = OwnerFact.held;
+            _project(_snapshot, retainFault: true, ownerHeld: true);
+          }
+          _completeShutdownObservation(unconfirmed: true);
+          // Exit may have recorded the first fault before this report
+          // established that storage release can no longer be confirmed.
+          _reconcileShutdown();
+          return;
+        }
+        if (!_validRelease(receipt)) return;
+        _released = true;
+        _knownOwner = receipt.owner;
+        _retireBle(peerLost: false);
+        _commands?.send(ReleaseAcknowledged(generation));
+        _mergeSettlement(receipt, fromRelease: true);
+        _completeShutdownObservation();
         _reconcileShutdown();
     }
   }
 
+  // Checks and diagnostics have separate ID sequences but acquire leases
+  // from one Worker gate. Both last observations survive the next start.
+  bool _advancesDeviceLease(int? lease) =>
+      lease != null &&
+      lease > (_snapshot.deviceCheck?.lease ?? 0) &&
+      lease > (_snapshot.operation?.generation ?? 0);
+
+  bool _matchesDispatchedCheck(
+    DeviceCheckSnapshot check,
+    RuntimeSnapshot value,
+  ) {
+    final dispatched = _dispatchedCheck;
+    final firstObservation = check.id != _snapshot.deviceCheck?.id;
+    // A retry requires confirmation against an already observed child.
+    // This also applies when the release report is our first observation.
+    if (firstObservation && !_advancesDeviceLease(check.lease)) return false;
+    return dispatched != null &&
+        check.id == dispatched.id &&
+        check.target == dispatched.target &&
+        (dispatched.options.retryTemporaryDns
+            ? value.retry?.id == dispatched.id &&
+                  (!firstObservation || value.retry?.child == 1)
+            : value.retry == null) &&
+        (_committedCheckLease == null || _committedCheckLease == check.lease);
+  }
+
+  bool _matchesDiagnosticLease(OperationSnapshot op) {
+    if ((op.attemptId ?? 0) > (_snapshot.operation?.attemptId ?? 0) &&
+        !_advancesDeviceLease(op.generation)) {
+      return false;
+    }
+    final scope = _committedDiagnostic;
+    return scope == null ||
+        scope.start != op.attemptId ||
+        scope.lease == op.generation;
+  }
+
+  bool _matchesCheckSettlement(
+    DeviceCheckSnapshot prior,
+    DeviceCheckSnapshot check,
+    RuntimeSnapshot value,
+  ) {
+    if (prior.id != check.id ||
+        prior.target != check.target ||
+        _snapshot.retry?.id != value.retry?.id) {
+      return false;
+    }
+    final child = _lateRetryChild ?? _snapshot.retry?.child;
+    final incoming = value.retry?.child;
+    if (incoming == child) return prior.lease == check.lease;
+    // Permission alone does not prove that the Worker admitted another
+    // child. Require the next authorized child and a fresh gate lease.
+    return child != null &&
+        incoming == child + 1 &&
+        _confirmedRetry == (check.id, incoming) &&
+        prior.gateReleased &&
+        prior.released &&
+        _snapshot.checkCleanup == null &&
+        _advancesDeviceLease(check.lease);
+  }
+
+  // A later sequence may settle cleanup but cannot change a displayed result.
+  // Match the parent, destination and child before accepting Check cleanup.
+  void _mergeSettlement(RuntimeSnapshot value, {bool fromRelease = false}) {
+    final prior = _snapshot.deviceCheck, check = value.deviceCheck;
+    final old = _snapshot.operation, op = value.operation;
+    DeviceCheckSnapshot? lateCheck;
+    OperationSnapshot? lateOperation;
+    if (check != null &&
+        _matchesDispatchedCheck(check, value) &&
+        (prior == null || prior.id != check.id)) {
+      // A Commit reply and its first snapshot can both be delayed. No
+      // earlier business result exists for this dispatched Check.
+      lateCheck = check;
+    } else if (prior != null &&
+        check != null &&
+        _matchesCheckSettlement(prior, check, value) &&
+        (!prior.gateReleased ||
+            _snapshot.checkCleanup != null ||
+            prior.lease != check.lease) &&
+        (fromRelease ||
+            _snapshot.retry?.child != value.retry?.child ||
+            prior.resultObservedAt == null ||
+            prior.resultObservedAt == check.resultObservedAt)) {
+      if (prior.lease != check.lease) _lateRetryChild = value.retry?.child;
+      lateCheck = DeviceCheckSnapshot(
+        id: prior.id,
+        lease: check.lease,
+        target: prior.target,
+        options: prior.options,
+        state: prior.state,
+        cancellation: prior.cancellation ?? check.cancellation,
+        sessionCleanup: check.sessionCleanup,
+        observerCleanup: check.observerCleanup,
+        failure:
+            prior.failure ??
+            (_lateRetryChild == null &&
+                    prior.resultObservedAt == null &&
+                    prior.info == null
+                ? check.failure
+                : null),
+        info: prior.info,
+        resultObservedAt: prior.resultObservedAt,
+        cleanupFailure: check.cleanupFailure,
+        observerFailure: check.observerFailure,
+        bleRelease: check.bleRelease,
+        gateReleased: check.gateReleased,
+        submissions: check.submissions,
+        settled: check.settled,
+      );
+    }
+    final attempt = op?.attemptId;
+    if (op != null && attempt != null && _matchesDiagnosticLease(op)) {
+      // The Worker retains the previous operation until the next start.
+      if (old == null ||
+          (old.resourcesReleased && attempt > (old.attemptId ?? 0))) {
+        if (_writes.values.any(
+          (w) => w.kind._recording && w.operation == attempt,
+        )) {
+          lateOperation = op;
+        }
+      } else if (old.attemptId == attempt &&
+          old.generation == op.generation &&
+          (old.runId == null || old.runId == op.runId) &&
+          (!old.resourcesReleased ||
+              _snapshot.diagnosticCleanup != null ||
+              (_snapshot.gate != DeviceGateState.free &&
+                  prior?.gateReleased != false))) {
+        // The final save, observer cancellation and gate release can arrive
+        // in separate snapshots. Only the first requires a pending write.
+        lateOperation = old.withSettlement(op);
+      }
+    }
+    // Only a matching attempt and lease can identify the pending writes.
+    _observeRegistration(lateOperation, identityOnly: true);
+    if (fromRelease || lateOperation != null || lateCheck != null) {
+      _project(
+        _snapshot,
+        release: fromRelease ? value : null,
+        retainFault: _terminalFault,
+        lateOperation: lateOperation,
+        lateCheck: lateCheck,
+        settlement: value,
+      );
+    }
+  }
+
+  bool _validRelease(RuntimeSnapshot receipt) {
+    final check = receipt.deviceCheck;
+    final operation = receipt.operation;
+    final previous = _snapshot.operation;
+    final previousCheck = _snapshot.deviceCheck;
+    // Accepted starts have increasing IDs. Until their first snapshot,
+    // only the receipt can establish which operation finished cleanup.
+    if ((_acceptedCheckId > (previousCheck?.id ?? 0) &&
+            check?.id != _acceptedCheckId) ||
+        (_acceptedDiagnosticId > (previous?.attemptId ?? 0) &&
+            operation?.attemptId != _acceptedDiagnosticId)) {
+      return false;
+    }
+    // A rejection can leave the prior result or no result. Before the
+    // acceptance reply, only the dispatched start can introduce a new ID.
+    if (check != null &&
+        (check.id != previousCheck?.id || check.id == _dispatchedCheck?.id) &&
+        !_matchesDispatchedCheck(check, receipt)) {
+      return false;
+    }
+    if (operation != null &&
+        (operation.attemptId == null ||
+            (operation.attemptId != previous?.attemptId &&
+                operation.attemptId != _dispatchedDiagnosticId) ||
+            !_matchesDiagnosticLease(operation))) {
+      return false;
+    }
+    // Local resources can outlive the session and gate. A clear receipt
+    // must still identify the attempt whose cleanup was outstanding.
+    if (previous != null &&
+        (!previous.resourcesReleased || _snapshot.diagnosticCleanup != null) &&
+        (operation == null ||
+            previous.attemptId != operation.attemptId ||
+            previous.generation != operation.generation ||
+            previous.runId != null && previous.runId != operation.runId)) {
+      return false;
+    }
+    if (previous != null &&
+        operation != null &&
+        previous.attemptId == operation.attemptId &&
+        (previous.generation != operation.generation ||
+            previous.runId != null &&
+                operation.runId != null &&
+                previous.runId != operation.runId)) {
+      return false;
+    }
+    // Confirmation can race shutdown before the next child's first snapshot.
+    // Require evidence of which child actually finished the parent Check.
+    final retry = _snapshot.retry;
+    final retryPending =
+        retry != null &&
+        retry.active &&
+        _confirmedRetry == (retry.id, retry.child + 1);
+    if (previousCheck != null &&
+        (!previousCheck.gateReleased ||
+            _snapshot.checkCleanup != null ||
+            _lateRetryChild != null ||
+            retryPending ||
+            (retry != null && previousCheck.id == check?.id)) &&
+        (check == null ||
+            !_matchesCheckSettlement(previousCheck, check, receipt))) {
+      return false;
+    }
+    // Session and observer cleanup cannot override a bridge quarantine.
+    if (check?.bleRelease == BleBridgeReleaseFact.failed ||
+        check?.bleRelease == BleBridgeReleaseFact.unknown) {
+      return false;
+    }
+    return !_storageFailed &&
+        receipt.phase == RuntimePhase.closed &&
+        receipt.gate == DeviceGateState.free &&
+        receipt.checkCleanup == null &&
+        receipt.diagnosticCleanup == null &&
+        !receipt.scanQuarantined &&
+        receipt.retry?.active != true &&
+        (check == null || check.released && check.gateReleased) &&
+        (operation == null || operation.resourcesReleased) &&
+        (receipt.owner == OwnerFact.released &&
+                receipt.storage == StorageState.closed ||
+            receipt.owner == OwnerFact.none &&
+                receipt.storage == null &&
+                !_everHeld);
+  }
+
   void _project(
     RuntimeSnapshot value, {
-    bool force = false,
-    bool? exited,
+    RuntimeSnapshot? release,
+    OperationSnapshot? lateOperation,
+    DeviceCheckSnapshot? lateCheck,
+    RuntimeSnapshot? settlement,
+    bool ownerHeld = false,
     bool retainFault = false,
   }) {
-    if (!force && value.sequence < _snapshot.sequence) return;
+    if (value.sequence < _snapshot.sequence) return;
+    final owner = ownerHeld ? OwnerFact.held : release?.owner ?? value.owner;
+    final firstLateCheck =
+        lateCheck != null && lateCheck.id != value.deviceCheck?.id;
+    var gate = release?.gate ?? value.gate;
+    if (settlement != null) {
+      if (settlement.gate == DeviceGateState.free &&
+          (lateCheck?.gateReleased == true && lateCheck?.released == true ||
+              lateOperation?.resourcesReleased == true)) {
+        gate = DeviceGateState.free;
+      } else if (settlement.gate != DeviceGateState.free &&
+          (firstLateCheck ||
+              lateCheck != null &&
+                  lateCheck.lease != value.deviceCheck?.lease ||
+              lateOperation != null &&
+                  lateOperation.attemptId != value.operation?.attemptId)) {
+        // The first observation of a dispatched device request can arrive after
+        // the fault, when the frozen snapshot still shows the previous gate.
+        gate = settlement.gate;
+      }
+    }
     if (value.retry case final retry?
         when !retry.active && retry.id == _retryConsent?.id) {
       _retryConsent = null;
@@ -732,46 +1133,77 @@ final class RuntimeController implements AppRuntime {
     _snapshot = RuntimeSnapshot(
       generation: generation,
       sequence: value.sequence,
-      phase: retainFault ? RuntimePhase.fault : value.phase,
-      owner: retainFault ? _snapshot.owner : value.owner,
-      storage: value.storage,
-      gate: value.gate,
+      phase: retainFault ? RuntimePhase.fault : release?.phase ?? value.phase,
+      owner: _workerExited && !_released ? OwnerFact.unknown : owner,
+      storage: ownerHeld
+          ? StorageState.open
+          : release?.storage ?? value.storage,
+      gate: gate,
       restrictions: value.restrictions,
       reviewAvailable: value.reviewAvailable,
       wiredDestinationHold: value.wiredDestinationHold,
-      checkCleanup: value.checkCleanup,
-      diagnosticCleanup: value.diagnosticCleanup,
+      checkCleanup:
+          (release ?? (lateCheck == null ? value : settlement!)).checkCleanup,
+      diagnosticCleanup:
+          (release ?? (lateOperation == null ? value : settlement!))
+              .diagnosticCleanup,
       scanQuarantined: !retainFault && value.scanQuarantined,
       stopReceived: value.stopReceived,
       stopApplied: value.stopApplied,
-      admissionPaused: retainFault || value.admissionPaused,
-      workerExited: exited ?? _workerExited,
+      admissionPaused: release != null || retainFault || value.admissionPaused,
+      workerExited: _workerExited,
       error: _terminalFault ? _snapshot.error : value.error,
       maintenance: value.maintenance,
-      operation: value.operation,
-      deviceCheck: value.deviceCheck,
-      retry: value.retry,
+      operation: lateOperation ?? value.operation,
+      deviceCheck: lateCheck ?? value.deviceCheck,
+      // Bind the first late Check to its child without changing a previously
+      // displayed retry result or restoring the root's retry consent.
+      retry: firstLateCheck ? settlement!.retry : value.retry,
       lastDeviceInfo: value.lastDeviceInfo,
       maintenanceAction: value.maintenanceAction,
     );
     _changes.add(_snapshot);
   }
 
+  // The first fault and first handshake can arrive in either order. The
+  // second of them sends Stop unless shutdown already owns cancellation.
+  void _sendFaultStopIfPossible() {
+    // A bound peer receives BleBridgePeerRetired, including on late attach.
+    // Racing that fault notice with ordinary Stop would change its cause.
+    if (_terminalFault &&
+        _bleBroker == null &&
+        _shutdown == null &&
+        !_workerExited &&
+        !_released) {
+      _commands?.send(
+        RequestEnvelope(generation, ++_nextId, const StopRuntime()),
+      );
+    }
+  }
+
   void _fail(CoordinationFault fault, {bool creationRejected = false}) {
     if (_disposed || (_terminalFault && !creationRejected)) return;
     assert(!creationRejected || !_workerMayOwnResources);
     _terminalFault = true;
+    _firstFault ??= fault;
+    _expiry?.cancel();
+    _review = null;
+    _reviewKey = null;
+    _knownOwner = OwnerFact.unknown;
+    connections._retire();
+    _retireBle(peerLost: true);
+    if (_bleRequest?.lease == null) _bleRequest = null;
+    _sendFaultStopIfPossible();
     retireCheckRetry();
     stopBleScan();
     _retirePreparingStart(fault);
     if (!_workerMayOwnResources) {
-      _retireBle(peerLost: true);
       _released = true;
       if (!_exit.isCompleted) _exit.complete();
     }
     final binding = _ble;
     final error = RuntimeFault(
-      host: fault,
+      host: _firstFault,
       // Quit separately waits for listener retirement. BLE fault reporting
       // uses outstanding native ownership and observed release failures.
       cleanupUnconfirmed:
@@ -805,12 +1237,12 @@ final class RuntimeController implements AppRuntime {
       lastDeviceInfo: _snapshot.lastDeviceInfo,
       maintenanceAction: _snapshot.maintenanceAction,
     );
-    _changes.add(_snapshot);
     for (final pending in _pending.values) {
       pending.failWithoutReply(error);
     }
     _pending.clear();
     _queued.clear();
+    _notifySession();
     if (!_boot.isCompleted) _boot.complete();
     _completeShutdownObservation(unconfirmed: true);
     _reconcileShutdown();
@@ -831,7 +1263,9 @@ final class RuntimeController implements AppRuntime {
   }
 
   Future<ReplyValue> _request(RuntimeRequest request) {
-    if (request is PrepareBleStart || request is CommitBleStart) {
+    if (request is ShutdownRuntime ||
+        request is PrepareBleStart ||
+        request is CommitBleStart) {
       return Future.error(
         const RuntimeFault(host: CoordinationFault.invalidState),
       );
@@ -970,6 +1404,14 @@ final class RuntimeController implements AppRuntime {
         const RuntimeFault(host: CoordinationFault.staleRequest),
       );
     }
+    // The Worker retains the last admitted Check in its release report.
+    // A stale request must not replace the identity used to validate it.
+    if (request is StartDeviceCheck &&
+        request.id <= (_snapshot.deviceCheck?.id ?? 0)) {
+      return Future.error(
+        const RuntimeFault(host: CoordinationFault.invalidState),
+      );
+    }
     if (deviceRequest) {
       if (request is StartDeviceCheck && request.options.retryTemporaryDns) {
         _retryConsent = request;
@@ -1013,6 +1455,14 @@ final class RuntimeController implements AppRuntime {
       completion,
       timer,
       beginDecision: request is BeginDraftDecision ? request.decision : null,
+      start: switch (request) {
+        DeviceStartRequest() => (request.kind, request.id),
+        CommitBleStart(:final prepared) => (
+          prepared.scope.kind,
+          prepared.scope.start,
+        ),
+        _ => null,
+      },
       startDispatch: tracksStartDispatch ? _StartDispatch.queued : null,
     );
     final message = RequestEnvelope(generation, id, request);
@@ -1025,6 +1475,20 @@ final class RuntimeController implements AppRuntime {
   }
 
   void _dispatchRequest(SendPort commands, RequestEnvelope envelope) {
+    if (envelope.request case final StartDeviceCheck check) {
+      _dispatchedCheck = check;
+      _committedCheckLease = null;
+    } else if (envelope.request case StartRecordedDiagnostic(:final id)) {
+      _dispatchedDiagnosticId = id;
+      _committedDiagnostic = null;
+    } else if (envelope.request case CommitBleStart(:final prepared)
+        when prepared.scope.kind == BleBridgeStartKind.diagnostic) {
+      _dispatchedDiagnosticId = prepared.scope.start;
+      _committedDiagnostic = prepared.scope;
+    }
+    _commandsAtRisk = _commandsAtRisk.beforeDispatch(envelope);
+    _trackWrite(envelope);
+    _pending[envelope.id]?.sent = true;
     commands.send(envelope);
     // A wired diagnostic can have started as soon as its envelope is sent.
     if (_pending[envelope.id] case final pending?
@@ -1079,6 +1543,10 @@ final class RuntimeController implements AppRuntime {
       if (identical(_preparingStart, prepare)) _preparingStart = null;
     }
     // Commit can start the operation and uses its own acknowledgment timer.
+    if (start is StartDeviceCheck) {
+      _dispatchedCheck = start;
+      _committedCheckLease = prepared.scope.lease;
+    }
     return _sendRequest(CommitBleStart(prepared));
   }
 
@@ -1311,6 +1779,10 @@ final class RuntimeController implements AppRuntime {
 
   void _beginStop() {
     _stopIntent = true;
+    _expiry?.cancel();
+    // StopRuntime owns cancellation. A separate revocation could win the
+    // race and replace the explicit cancellation reason.
+    _retryConsent = null;
     // Fence queued Opens synchronously. An already-active connection still
     // waits for the worker's attempt-scoped cancellation and Close.
     _retireBle(peerLost: false);
@@ -1416,7 +1888,11 @@ final class RuntimeController implements AppRuntime {
   }
 
   ShutdownOutcome get _shutdownFacts => ShutdownOutcome(
-    _released && (_ble == null || _bleBridgeSettled && _ble.resourcesReleased),
+    !_spawnPending &&
+        _released &&
+        _bridgeFact.clear &&
+        _nativeFact.clear &&
+        _observerFact.clear,
     _workerExited,
     workerWasSpawned: _workerSpawned,
   );
@@ -1444,6 +1920,18 @@ final class RuntimeController implements AppRuntime {
   }
 
   void _reconcileShutdown() {
+    // Without a shutdown envelope or after a storage close failure,
+    // no later receipt can establish release.
+    // Wait for root retirement before detaching its observer.
+    if (!_spawnPending &&
+        (_workerExited &&
+                (!_shutdownSent ||
+                    _storageFailed ||
+                    _released && _bridgeFailed) ||
+            _released && !_workerSpawned)) {
+      unawaited(_disconnectWorker());
+      if (_bridgeFact.clear || _bridgeFailed) unawaited(_disposePorts());
+    }
     if (!_shutdownSettled || _shutdownVerified || !_shutdownFacts.canExit) {
       return;
     }
@@ -1466,7 +1954,7 @@ final class RuntimeController implements AppRuntime {
     // An earlier startup/business fault must not settle this later, first close
     // exchange. Ordinary admission stays faulted; shutdown still needs proof.
     final release = _shutdownRelease ??= Completer<bool>();
-    if (_released || _workerExited || !_workerSpawned) {
+    if (_released || _workerExited || !_workerMayOwnResources) {
       _retireBle(peerLost: _workerExited && !_released);
       _completeShutdownObservation(unconfirmed: !_released);
     } else {
@@ -1499,6 +1987,25 @@ final class RuntimeController implements AppRuntime {
     return result;
   }
 
+  Future<void> _disconnectWorker() =>
+      _disconnecting ??= _cancelWorkerListeners();
+
+  Future<void> _cancelWorkerListeners() async {
+    for (final subscription in _workerListeners) {
+      await subscription.cancel();
+    }
+    _workerListeners.clear();
+    for (final port in _ports) {
+      port.close();
+    }
+    _ports.clear();
+    _commands = null;
+    _dispatchedCheck = null;
+    _committedCheckLease = null;
+    _dispatchedDiagnosticId = null;
+    _committedDiagnostic = null;
+  }
+
   Future<void> _disposePorts() => _disposing ??= _disposeClientPorts();
 
   Future<void> _disposeClientPorts() async {
@@ -1514,10 +2021,10 @@ final class RuntimeController implements AppRuntime {
       await subscription.cancel();
     }
     _subscriptions.clear();
-    for (final port in _ports) {
-      port.close();
-    }
-    _ports.clear();
+    await _disconnectWorker();
+    _queued.clear();
+    _portsRetired = true;
+    _changes.add(_snapshot);
     await _changes.close();
     await _offlineChanges.close();
   }
@@ -1530,11 +2037,14 @@ final class _Pending {
     this.completer,
     this.timer, {
     this.beginDecision,
+    this.start,
     this.startDispatch,
   });
   final Completer<ReplyValue> completer;
   final Timer timer;
   final DraftDecision? beginDecision;
+  final (BleBridgeStartKind, int)? start;
+  bool sent = false;
   _StartDispatch? startDispatch;
 
   void failWithoutReply(RuntimeFault fault) {
@@ -1547,12 +2057,11 @@ final class _Pending {
       _ => null,
     };
     completer.completeError(
-      host == null
-          ? fault
-          : RuntimeFault(
-              host: host,
-              cleanupUnconfirmed: fault.cleanupUnconfirmed,
-            ),
+      RuntimeFault(
+        host: host ?? fault.host,
+        dispatched: sent,
+        cleanupUnconfirmed: fault.cleanupUnconfirmed,
+      ),
     );
   }
 }

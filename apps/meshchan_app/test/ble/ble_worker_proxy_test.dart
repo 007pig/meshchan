@@ -972,10 +972,27 @@ void main() {
       expect(fixture.retired, isTrue);
       expect(errors, hasLength(1));
       final close = await fixture.nextControl<BleBridgeClose>();
+      // Earlier-generation success and duplicate retirement precede the
+      // matching unknown receipt on this same control lane.
+      close.reply.send(
+        BleBridgeRelease(
+          runtime: close.runtime - 1,
+          attempt: close.attempt,
+          request: close.request,
+          nativeGeneration: null,
+          write: close.write,
+          release: BleBridgeReleaseFact.released,
+          submission: BleWriteSubmission.unknown,
+        ),
+      );
+      close.reply.send(BleBridgePeerRetired(runtime: close.runtime));
       fixture.replyRelease(close, BleBridgeReleaseFact.unknown, native: null);
       expect(await proxy.releaseObservation, BleBridgeReleaseFact.unknown);
+      expect(fixture.bridge.activeAttempt, close.attempt);
+      expect(errors, hasLength(1));
       fixture.replyRelease(close, BleBridgeReleaseFact.released, native: null);
       await proxy.close();
+      expect(fixture.bridge.activeAttempt, isNull);
     },
   );
 

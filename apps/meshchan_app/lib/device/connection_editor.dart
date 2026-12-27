@@ -325,7 +325,7 @@ final class ConnectionEditor extends ChangeNotifier {
       final fault = RuntimeFault.from(error);
       unknown = fault.connectionWriteOutcomeUnknown;
       notice = unknown
-          ? 'Write result unknown. After release, reopen the app to verify the saved connections.'
+          ? 'Write result unknown. Saved connections need verification.'
           : '${content == null ? 'Delete' : 'Save'} failed (${fault.code}). Try again.';
     } finally {
       _write = null;

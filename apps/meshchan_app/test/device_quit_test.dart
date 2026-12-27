@@ -39,6 +39,44 @@ void _retryEntry(WorkerBootstrap boot) {
 }
 
 void main() {
+  for (final useHandle in [false, true]) {
+    test('reused Check ID cannot block Quit, useHandle=$useHandle', () async {
+      final dir = Directory.systemTemp.createTempSync('meshchan-check-id-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final port = ReceivePort();
+      addTearDown(port.close);
+      final runtime = RuntimeController(
+        resolveDirectory: () async => dir.path,
+        entry: deviceFixtureEntry(port.sendPort),
+        deadline: const Duration(seconds: 3),
+      );
+      await runtime.start();
+      final worker = await port.first as DeviceFixtureReady;
+      final original = TcpTarget(host: 'owned.invalid', port: 5000);
+      final other = TcpTarget(host: 'owned.invalid', port: 5001);
+      const options = DeviceCheckOptions();
+      await runtime.request(StartDeviceCheck(1, original, options));
+      worker.commands.send(DeviceFixtureControl.release);
+      await deviceState(runtime, (s) => s.deviceCheck?.gateReleased == true);
+
+      await expectLater(
+        useHandle
+            ? runtime.startDeviceCheck(other, options).accepted
+            : runtime.request(StartDeviceCheck(1, other, options)),
+        throwsA(
+          isA<RuntimeFault>().having(
+            (fault) => fault.host,
+            'host',
+            CoordinationFault.invalidState,
+          ),
+        ),
+      );
+      expect(runtime.snapshot.deviceCheck?.target, original);
+      expect((await runtime.shutdown()).canExit, isTrue);
+      expect(runtime.retirement.canReplace, isTrue);
+    });
+  }
+
   test('Quit retires retries before a connection prompt and Continue cannot restore them', () async {
     final dir = Directory.systemTemp.createTempSync('meshchan-retry-quit-');
     final runtime = RuntimeController(

@@ -132,10 +132,14 @@ Future<void> _timeoutCase(
   expect(runtime.openPortCount, 0);
   final counts = await wait<StorageCounts>((e) => e.closed);
   expect(counts.opens, 1);
+  expect(runtime.retirement.canReplace, true);
+  expect(runtime.retirement.commands.restricted, false);
+  expect(runtime.retirement.pendingWrites, isEmpty);
   expect(counts.closes, 1);
   expect(counts.shutdowns, 1);
   expect(counts.reads, barrier == StorageBarrier.read ? 1 : 0);
   final reopened = await CoreStorage.open(dataDirectory: directory);
+  expect((await reopened.history.query()).items, isEmpty);
   final saved = await reopened.drafts.read(draft.id);
   expect(saved.revision, draft.revision);
   expect(saved.body, runtimeFixtureBody);

@@ -57,7 +57,14 @@ void _entry(WorkerBootstrap boot) {
           send(first);
         }
       case RequestEnvelope(request: ShutdownRuntime()):
-        send(ReleaseReport(generation, message.id, state, true));
+        send(
+          ReleaseReport(
+            generation,
+            message.id,
+            RuntimeSnapshot(generation: generation, phase: RuntimePhase.closed),
+            true,
+          ),
+        );
       case ReleaseAcknowledged():
         port.close();
     }

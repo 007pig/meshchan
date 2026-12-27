@@ -354,6 +354,8 @@ class _SavedConnectionsState extends State<SavedConnections> {
                             ({required bool unknown}) => showDraftLeaveDialog(
                               context,
                               unknown: unknown,
+                              saveUnavailable:
+                                  !model.runtime.ordinaryAdmissionOpen,
                               subject: 'connection',
                             ),
                           ),

@@ -15,6 +15,7 @@ export 'device_protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
 part 'connection_protocol.dart';
+part 'command_handoff.dart';
 
 enum RuntimePhase {
   starting,
@@ -54,7 +55,13 @@ enum CoordinationFault {
 
 /// Only controlled categories cross the bridge; never native exceptions/stacks.
 final class RuntimeFault implements Exception {
-  const RuntimeFault({this.core, this.host, this.cleanupUnconfirmed = false});
+  const RuntimeFault({
+    this.core,
+    this.host,
+    this.cleanupUnconfirmed = false,
+    this.dispatched,
+  });
+  final bool? dispatched;
   factory RuntimeFault.from(Object error) => error is CoreException
       ? RuntimeFault(
           core: error.code,
@@ -376,12 +383,14 @@ final class WorkerBootstrap {
     this.events, {
     this.fixtureWrites = false,
     this.bleBridge,
+    this.inheritedCommands,
   });
   final int generation;
   final String directory;
   final SendPort events;
   final bool fixtureWrites;
   final BleBridgeEndpoint? bleBridge;
+  final CommandHandoff? inheritedCommands;
 }
 
 sealed class RuntimeRequest {

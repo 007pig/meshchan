@@ -150,14 +150,21 @@ final class BleDiscoveryOwner {
   BleDiscoveryBinding? _binding;
 
   /// Subscribes to passive adapter changes without calling any native method.
-  BleDiscoveryBinding bind(int runtimeGeneration) {
+  BleDiscoveryBinding bind(
+    int runtimeGeneration, {
+    void Function()? onObservationLost,
+  }) {
     final previous = _binding;
     if (runtimeGeneration <= (previous?.runtimeGeneration ?? 0) ||
         (previous != null &&
             (!previous._retired || !previous.resourcesReleased))) {
       throw StateError('The Bluetooth runtime binding is still owned.');
     }
-    return _binding = BleDiscoveryBinding._(this, runtimeGeneration);
+    return _binding = BleDiscoveryBinding._(
+      this,
+      runtimeGeneration,
+      onObservationLost,
+    );
   }
 
   /// Owns an isolated host's discovery and connection on the same backend.
@@ -178,12 +185,21 @@ final class BleDiscoveryOwner {
 /// Root-side control and selection for a single root/worker runtime binding.
 /// The controller checks host admission and the worker lease before [admit].
 final class BleDiscoveryBinding {
-  BleDiscoveryBinding._(this._owner, this.runtimeGeneration) {
+  BleDiscoveryBinding._(
+    this._owner,
+    this.runtimeGeneration,
+    void Function()? onObservationLost,
+  ) {
+    // A caller can initiate retirement before attaching its observer.
+    _retirement.future.ignore();
     _events = _backend.events.listen(
       _onEvent,
       onError: (Object _) => _backendFault(),
       onDone: () {
         _observing = false;
+        // A recoverable adapter error does not end this stream. Losing the
+        // observer itself invalidates the bridge across all future attempts.
+        if (!_retired) onObservationLost?.call();
         _backendFault();
       },
     );
@@ -256,6 +272,8 @@ final class BleDiscoveryBinding {
 
   bool get resourcesReleased =>
       nativeResourcesReleased && (!_retired || _observerRetired);
+  bool get observerRetired => _observerRetired;
+  bool get observerReleaseFailed => _observerReleaseUnconfirmed;
   bool get releaseUnconfirmed =>
       _observerReleaseUnconfirmed || _scan?.unconfirmed == true;
 
@@ -735,10 +753,10 @@ final class BleDiscoveryBinding {
     try {
       await _events.cancel();
     } catch (_) {
-      // Leave settlement pending if the runtime observer could not retire.
       _observerReleaseUnconfirmed = true;
       _phase = BleDiscoveryPhase.releaseUnconfirmed;
       _publish();
+      _retirement.completeError(const BleGattException(BleGattFailure.cleanup));
       return;
     }
     _observerRetired = true;

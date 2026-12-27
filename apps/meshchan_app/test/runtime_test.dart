@@ -534,6 +534,7 @@ void orderedEntry(WorkerBootstrap b) {
             sequence: 6,
             phase: RuntimePhase.closed,
             owner: OwnerFact.released,
+            storage: StorageState.closed,
           ),
           true,
         ),

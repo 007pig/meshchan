@@ -81,7 +81,7 @@ class ProfilesEditor extends ChangeNotifier {
   bool get locked =>
       deciding || quitting || confirming || deleting || restoring || reading;
   String get status => unknown
-      ? 'Write result unknown; do not retry in this session.'
+      ? 'Write result unknown. Keep a copy of your edits.'
       : pending
       ? 'Saving…'
       : error != null
@@ -243,6 +243,7 @@ class ProfilesEditor extends ChangeNotifier {
         ? 'invalid_input (check the displayed numeric or hex syntax)'
         : f.code;
     if (e is! FormatException &&
+        f.dispatched != false &&
         f.host != null &&
         ![
           CoordinationFault.stopped,
@@ -257,6 +258,8 @@ class ProfilesEditor extends ChangeNotifier {
   Future<bool> save({DraftDecision? decision, bool finalSave = false}) {
     if (_mutation != null) return _mutation!;
     if (!hasDocument ||
+        (runtime.snapshot.phase == RuntimePhase.fault &&
+            !runtime.snapshot.scanQuarantined) ||
         unknown ||
         reading ||
         deleting ||

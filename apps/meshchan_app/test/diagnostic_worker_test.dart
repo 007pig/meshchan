@@ -575,9 +575,15 @@ void main() {
 void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
   final commands = ReceivePort();
   final held = <RequestEnvelope>[];
+  OperationSnapshot? observed;
   var sequence = 1;
   void releaseStarts({RuntimeFault? rejection}) {
     for (final message in held) {
+      final start = message.request as StartRecordedDiagnostic;
+      if (rejection == null && observed?.attemptId != start.id) {
+        // This fixture accepts the request without acquiring a transport.
+        observed = OperationSnapshot(generation: start.id, attemptId: start.id);
+      }
       b.events.send(
         RequestReply(
           b.generation,
@@ -610,6 +616,7 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
     } else if (message is RuntimeFault) {
       releaseStarts(rejection: message);
     } else if (message is OperationSnapshot) {
+      observed = message;
       b.events.send(
         SnapshotEvent(
           b.generation,
@@ -635,6 +642,7 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
         observer.send(start);
       } else if (message.request is ShutdownRuntime) {
         releaseStarts();
+        final attempt = observed;
         b.events.send(
           ReleaseReport(
             b.generation,
@@ -643,6 +651,17 @@ void Function(WorkerBootstrap) _delayedAdmission(SendPort observer) => (b) {
               generation: b.generation,
               sequence: ++sequence,
               phase: RuntimePhase.closed,
+              // This fixture never acquires storage or a transport. Correlate
+              // that fact with the attempt previously sent to the controller.
+              operation: attempt == null
+                  ? null
+                  : OperationSnapshot(
+                      generation: attempt.generation,
+                      attemptId: attempt.attemptId,
+                      runId: attempt.runId,
+                      done: true,
+                      noResourcesAcquired: true,
+                    ),
             ),
             true,
           ),

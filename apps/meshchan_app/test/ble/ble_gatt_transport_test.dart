@@ -31,6 +31,55 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Root broker', () {
+    for (final failObserver in [false, true]) {
+      test(
+        'passive cancellation gates retirement, failed=$failObserver',
+        () async {
+          final native = FakeBleBackend();
+          addTearDown(native.detach);
+          final observer = Completer<void>();
+          final waiting = Completer<void>();
+          final backend = _GatedObserverBackend(
+            native,
+            observer.future,
+            waiting.complete,
+            gatePassive: true,
+          );
+          final owner = BleDiscoveryOwner(backend);
+          final binding = owner.bind(1);
+          final broker = BleRootBroker(binding);
+          expect(broker.endpoint.runtime, 1);
+          final result = _Outcome(broker.retire(peerLost: true));
+          expect(broker.openPortCount, 2);
+          expect(binding.observerRetired, isFalse);
+          broker.workerExited();
+          await waiting.future;
+          expect(broker.openPortCount, 0);
+          expect(binding.nativeResourcesReleased, isTrue);
+          expect(binding.resourcesReleased, isFalse);
+          expect(result.completed, isFalse);
+          if (failObserver) {
+            observer.completeError(
+              StateError('Synthetic cancellation failure'),
+            );
+          } else {
+            observer.complete();
+          }
+          await result.done;
+          expect(binding.observerRetired, !failObserver);
+          expect(binding.observerReleaseFailed, failObserver);
+          expect(binding.resourcesReleased, !failObserver);
+          if (failObserver) {
+            expect(result.error, _failure(BleGattFailure.cleanup));
+            expect(() => owner.bind(2), throwsStateError);
+          } else {
+            expect(result.error, isNull);
+          }
+          expect(native.hasWaitingRequest, isFalse);
+        },
+      );
+    }
+
     test(
       'a retained saved grant still needs a live physical mapping',
       () async {
@@ -170,6 +219,60 @@ void main() {
         );
         bridge.broker.workerExited();
         await retirement;
+      },
+    );
+
+    test(
+      'Worker exit fences writes and closes both ports before GATT settlement',
+      () async {
+        final observer = Completer<void>();
+        final waiting = Completer<void>();
+        final fixture = await _Fixture.selected(
+          observerGate: observer.future,
+          onObserverWait: waiting.complete,
+        );
+        final bridge = _BridgeDriver(fixture);
+        addTearDown(bridge.dispose);
+        final grant = await bridge.prepare(1);
+        bridge.commit(grant);
+        bridge.open(grant, attempt: 1);
+        (await fixture.enable()).reply(true);
+        final ready = await bridge.next<BleBridgeReady>();
+        bridge.write(
+          ready,
+          1,
+          Uint8List.fromList([0x16, 3]),
+          budget: const Duration(seconds: 5),
+        );
+        final write = await fixture.request('write');
+        await fixture.submission(1, BleWriteSubmission.submitted);
+        expect(bridge.broker.openPortCount, 2);
+
+        // No Close from the vanished Worker. The native owner is independent.
+        final retiring = _Outcome(bridge.broker.settled);
+        bridge.broker.workerExited();
+        await fixture.unconfirmedCancel();
+        expect(bridge.broker.openPortCount, 0);
+        expect(fixture.discovery.nativeResourcesReleased, isFalse);
+        expect(retiring.completed, isFalse);
+        await fixture.terminal(generation: fixture.generation + 1);
+        expect(fixture.native.hasWaitingRequest, isFalse);
+        expect(retiring.completed, isFalse);
+        await fixture.terminal();
+        (await fixture.request('retire')).reply('released');
+        await waiting.future;
+        expect(fixture.native.hasConnectionResources, isFalse);
+        expect(fixture.discovery.nativeResourcesReleased, isFalse);
+        expect(fixture.discovery.observerRetired, isFalse);
+        expect(retiring.completed, isFalse);
+        write.reply();
+        observer.complete();
+        await retiring.done;
+        expect(retiring.error, isNull);
+        expect(fixture.discovery.resourcesReleased, isTrue);
+        expect(fixture.discovery.observerRetired, isTrue);
+        expect(bridge.broker.idle, isTrue);
+        expect(fixture.native.hasWaitingRequest, isFalse);
       },
     );
 
@@ -2609,6 +2712,9 @@ void main() {
         bridge.broker.settled,
         throwsA(_failure(BleGattFailure.cleanup)),
       );
+      expect(bridge.broker.openPortCount, 0);
+      expect(fixture.discovery.nativeResourcesReleased, isFalse);
+      expect(fixture.discovery.resourcesReleased, isFalse);
       await fixture.native.detach();
     });
   });
@@ -3332,8 +3438,14 @@ final class _Fixture {
 /// Adds a controllable local cleanup boundary around the existing production
 /// backend observer while forwarding native operations and wire events intact.
 final class _GatedObserverBackend implements BleBackend {
-  _GatedObserverBackend(this._native, this._observerGate, this._onObserverWait);
+  _GatedObserverBackend(
+    this._native,
+    this._observerGate,
+    this._onObserverWait, {
+    this.gatePassive = false,
+  });
 
+  final bool gatePassive;
   final BleBackend _native;
   final Future<void> _observerGate;
   final void Function()? _onObserverWait;
@@ -3347,7 +3459,7 @@ final class _GatedObserverBackend implements BleBackend {
     controller = StreamController<BleEvent>(
       sync: true,
       onListen: () {
-        gate = ++_observations > 1;
+        gate = ++_observations > 1 || gatePassive;
         upstream = _native.events.listen(
           controller.add,
           onError: controller.addError,

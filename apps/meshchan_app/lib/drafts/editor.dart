@@ -231,6 +231,8 @@ final class DraftEditor extends ChangeNotifier {
       return _mutation!; // Coalesce; never queue more writes.
     }
     if (!hasDocument ||
+        (runtime.snapshot.phase == RuntimePhase.fault &&
+            !runtime.snapshot.scanQuarantined) ||
         reading ||
         deleting ||
         unknownFailure != null ||
@@ -298,6 +300,7 @@ final class DraftEditor extends ChangeNotifier {
   void _mutationError(Object e) {
     error = RuntimeFault.from(e);
     unknown =
+        error!.dispatched != false &&
         error!.host != null &&
         error!.host != CoordinationFault.stopped &&
         error!.host != CoordinationFault.invalidState &&
@@ -306,9 +309,7 @@ final class DraftEditor extends ChangeNotifier {
       unknownFailure ??= error;
       uncertainSave ??= inFlight;
       if (deleting) uncertainDeleteId ??= baseline?.id;
-      unknownNotice =
-          'A save or delete may have committed. Do not retry in this session. '
-          'After safe shutdown, explicitly inspect the stored records in a new session.';
+      unknownNotice = 'A save or delete may have committed. Keep a copy of your text until the stored draft can be verified.';
     }
   }
 

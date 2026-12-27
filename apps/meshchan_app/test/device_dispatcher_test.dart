@@ -209,9 +209,13 @@ void main() {
     expect(ledger.latest!.link.commands, isEmpty);
   });
 
-  for (final stopBeforeCreate in [true, false]) {
+  for (final (stopBeforeCreate, holdReader) in [
+    (true, false),
+    (false, false),
+    (false, true),
+  ]) {
     test(
-      'authoritative raw gate and stop checkpoint: early=$stopBeforeCreate',
+      'authoritative raw gate and stop checkpoint: early=$stopBeforeCreate, held reader=$holdReader',
       () async {
         final directory = Directory.systemTemp.createTempSync(
           'meshchan-device-dispatch-',
@@ -323,11 +327,17 @@ void main() {
           send(const ResumeAdmission());
           expect(events.whereType<RequestReply>().last.error, isNotNull);
         }
+        if (holdReader) {
+          // Model an independent resource still held after the gate settled.
+          child.link.resources[LinkResource.socketReader] =
+              ReleaseState.acquired;
+          expect(dispatcher.snapshot.checkCleanup, DeviceRestriction.busy);
+        }
         send(const ShutdownRuntime());
         await until(() => events.whereType<ReleaseReport>().isNotEmpty);
         expect(
           events.whereType<ReleaseReport>().single.resourcesReleased,
-          true,
+          !holdReader,
         );
         port.close();
         directory.deleteSync(recursive: true);

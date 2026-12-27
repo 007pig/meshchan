@@ -450,6 +450,8 @@ void main() {
     expect(unknown.canExit, isFalse);
     expect(unknown.resourcesReleased, isFalse);
     expect(unknown.workerExited, isFalse);
+    expect(f.runtime.retirement.canReplace, isFalse);
+    expect(f.runtime.retirement.bridgePortCount, 2);
     expect((await f.runtime.shutdown()), same(unknown));
     expect(connection.retired, isFalse);
     expect(connection.writeCount, 1);
@@ -463,6 +465,8 @@ void main() {
     expect(reconciled.canExit, isTrue);
     expect(reconciled.resourcesReleased, isTrue);
     expect(reconciled.workerExited, isTrue);
+    expect(f.runtime.retirement.canReplace, isTrue);
+    expect(f.runtime.retirement.bridgePortCount, 0);
     expect(unknown.canExit, isFalse);
     expect(connection.retired, isTrue);
     expect(connection.writeCount, 1);
@@ -563,6 +567,11 @@ void main() {
         CoordinationFault.observationFailed,
       );
       expect(f.model.checkAttempt, isNull);
+      expect(f.backend.attempts, isEmpty);
+      expect(f.runtime.retirement.canReplace, isFalse);
+      f.worker.send(CompanionFixtureControl.sendHeldReply);
+      expect((await f.runtime.shutdown()).canExit, isTrue);
+      expect(f.runtime.retirement.canReplace, isTrue);
       expect(f.backend.attempts, isEmpty);
     },
   );

@@ -597,10 +597,13 @@ void main() {
       expect(snapshot.phase, RuntimePhase.fault);
       expect(snapshot.operation?.runId, 'late-durable-run');
       expect(snapshot.operation?.resourcesReleased, isTrue);
+      expect(fixture.runtime.retirement.canReplace, isFalse);
       expect(await fixture.status(), 1);
     } finally {
       await fixture.close();
     }
+    expect(fixture.runtime.retirement.canReplace, isTrue);
+    expect(fixture.runtime.snapshot.operation?.runId, 'late-durable-run');
   });
 
   for (final kind in BleBridgeStartKind.values) {
@@ -1914,7 +1917,12 @@ final class _Evidence implements BlePathEvidenceProvider {
 Matcher _hostFault(CoordinationFault fault) =>
     isA<RuntimeFault>().having((error) => error.host, 'host fault', fault);
 
-enum _HostCommand { sendPrepared, commitCount, sendLateDiagnosticCommitFacts }
+enum _HostCommand {
+  sendPrepared,
+  commitCount,
+  sendLateDiagnosticCommitFacts,
+  finishCleanup,
+}
 
 final class _HostFixture {
   static Future<_HostFixture> start({bool holdDiagnosticCommit = false}) async {
@@ -1968,6 +1976,7 @@ final class _HostFixture {
   }
 
   Future<void> close() async {
+    worker.send(_HostCommand.finishCleanup);
     expect((await runtime.shutdown()).canExit, isTrue);
     await messages.cancel();
     events.close();
@@ -1987,10 +1996,14 @@ void Function(WorkerBootstrap) _hostFixtureEntry(
   );
   int? preparingId;
   PrepareBleStart? preparing;
+  DeviceStartRequest? accepted;
   RequestReply? heldReply;
   var commits = 0;
-  port.listen((message) {
+  final cleanup = Completer<void>();
+  port.listen((message) async {
     switch (message) {
+      case _HostCommand.finishCleanup:
+        cleanup.complete();
       case _HostCommand.sendPrepared:
         final start = preparing!;
         b.events.send(
@@ -2057,9 +2070,15 @@ void Function(WorkerBootstrap) _hostFixtureEntry(
               heldReply = reply;
               observer.send(request);
             } else {
+              accepted = preparing!.start;
               b.events.send(reply);
             }
           case ShutdownRuntime():
+            // Host failure may initiate shutdown before the harness releases
+            // the accepted Commit's registration and resource observations.
+            if (holdDiagnosticCommit) await cleanup.future;
+            // Acknowledged starts in this fixture acquire no native resources.
+            final start = accepted;
             b.events.send(
               ReleaseReport(
                 b.generation,
@@ -2068,6 +2087,25 @@ void Function(WorkerBootstrap) _hostFixtureEntry(
                   generation: b.generation,
                   phase: RuntimePhase.closed,
                   owner: OwnerFact.released,
+                  storage: StorageState.closed,
+                  deviceCheck: start is StartDeviceCheck
+                      ? DeviceCheckSnapshot(
+                          id: start.id,
+                          lease: 1,
+                          target: start.target,
+                          options: start.options,
+                          settled: true,
+                          gateReleased: true,
+                        )
+                      : null,
+                  operation: start is StartRecordedDiagnostic
+                      ? OperationSnapshot(
+                          generation: 1,
+                          attemptId: start.id,
+                          done: true,
+                          noResourcesAcquired: true,
+                        )
+                      : null,
                   stopReceived: true,
                   stopApplied: true,
                   admissionPaused: true,

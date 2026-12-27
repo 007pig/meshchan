@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:meshchan_app/ble/ble_bridge_protocol.dart';
 import 'package:meshchan_app/diagnostics/outcomes.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/device_check.dart';
@@ -153,6 +154,7 @@ final class _HeldSocket implements TcpSocket {
 }
 
 void main() {
+  _handoffTests();
   _switchTests();
   test('Check waits for both socket close and observer cancellation', () async {
     final listener = await OwnedTcpLoopback.bind();
@@ -494,6 +496,212 @@ void main() {
   _proofTests();
 }
 
+// The fixture drains its real owners through a private channel. The app
+// receives no start acknowledgment, device snapshots or release receipt.
+void Function(WorkerBootstrap) _unobservedPing(SendPort audit) => (boot) {
+  final port = ReceivePort();
+  late WorkerDispatcher dispatcher;
+  var dropped = false, closing = false;
+  dispatcher = WorkerDispatcher(
+    boot,
+    finish: port.close,
+    send: (event) {
+      if (!dropped) {
+        boot.events.send(event);
+      } else if (event is SnapshotEvent &&
+          event.snapshot.operation?.done == true &&
+          event.snapshot.gate == DeviceGateState.free &&
+          !closing) {
+        closing = true;
+        port.sendPort.send(
+          RequestEnvelope(boot.generation, 2, const ShutdownRuntime()),
+        );
+      } else if (event is ReleaseReport) {
+        final attempts = dispatcher.attempts;
+        final first = attempts.latest!;
+        audit.send((
+          event.resourcesReleased,
+          attempts.children,
+          first.envelope,
+          first.link.submissions,
+          first.link.datagrams,
+        ));
+        port.sendPort.send(ReleaseAcknowledged(boot.generation));
+      }
+    },
+  );
+  port.listen((message) {
+    if (message is RequestEnvelope &&
+        message.request is StartRecordedDiagnostic) {
+      dropped = true;
+    }
+    dispatcher.receive(message);
+  });
+  boot.events.send(WorkerHello(boot.generation, port.sendPort));
+  dispatcher.start();
+};
+
+void _handoffTests() {
+  test('BLE exposure starts at Commit and survives unrelated history', () {
+    final initial = CommandHandoff(7);
+    final target = BleTarget(selectionId: 'transient-selection');
+    final start = StartDeviceCheck(4, target, const DeviceCheckOptions());
+    const cutoff = Duration(seconds: 5);
+    expect(
+      initial
+          .beforeDispatch(RequestEnvelope(7, 1, PrepareBleStart(start, cutoff)))
+          .restricted,
+      isFalse,
+    );
+    const prepared = BleStartPrepared(
+      BleBridgeScope(
+        runtime: 7,
+        lease: 1,
+        start: 4,
+        kind: BleBridgeStartKind.check,
+        preflight: 1,
+      ),
+      cutoff,
+    );
+    final committed = initial.beforeDispatch(
+      const RequestEnvelope(7, 2, CommitBleStart(prepared)),
+    );
+    expect(
+      (initial.restricted, committed.bleCommit, committed.wired),
+      (false, true, false),
+    );
+    final wired = StartDeviceCheck(
+      4,
+      UsbSerialTarget(portPath: 'fixture-only'),
+      const DeviceCheckOptions(),
+    );
+    var summary = committed;
+    for (var i = 0; i <= DeviceAttempts.historyAttemptLimit; i++) {
+      summary = summary.beforeDispatch(RequestEnvelope(7, i + 3, wired));
+    }
+    final later = CommandHandoff(8, inherited: summary);
+    expect((later.wired, later.bleCommit), (true, true));
+    expect(later.beforeDispatch(RequestEnvelope(7, 1, wired)), same(later));
+  });
+
+  for (final ok in [true, false]) {
+    test(
+      'Lost Ping preserves the hold before a late ${ok ? "OK" : "ERR"}',
+      () async {
+        final owner = await TcpOwnershipFixture.bind();
+        final directory = Directory.systemTemp.createTempSync('lost-ping-');
+        addTearDown(() => directory.deleteSync(recursive: true));
+        final audit = ReceivePort();
+        addTearDown(audit.close);
+        final runtime = RuntimeController(
+          resolveDirectory: () async => directory.path,
+          entry: _unobservedPing(audit.sendPort),
+        );
+        await runtime.start();
+        final clean = runtime.commandHandoff;
+        final request = StartRecordedDiagnostic(
+          4,
+          owner.endpoint.target,
+          _parameters(_Trial.send),
+        );
+        final failed = expectLater(
+          runtime.request(request),
+          throwsA(
+            isA<RuntimeFault>().having(
+              (e) => e.host,
+              'unknown dispatch result',
+              CoordinationFault.requestUnknown,
+            ),
+          ),
+        );
+        expect((clean.restricted, runtime.commandHandoff.wired), (false, true));
+        final peer = AppTcpPeer(
+          await owner.endpoint.accept().timeout(tcpWatchdog),
+        );
+        await peer.initialize();
+        final ping = await peer.readPing(content: tcpFixtureContent);
+        final old = owner.beginWork(Owner.a, 0x3e);
+        expect(await audit.first.timeout(tcpWatchdog), (true, 1, 1, 4, 1));
+        await failed.timeout(tcpWatchdog);
+        expect(runtime.snapshot.workerExited, isTrue);
+        expect(runtime.snapshot.operation, isNull);
+        expect((await runtime.shutdown()).canExit, isFalse);
+        final lost = runtime.retirement;
+        expect(lost.canReplace || lost.writersSettled, isFalse);
+        expect(
+          lost.pendingWrites.map((write) => write.kind),
+          unorderedEquals([
+            WriteKind.registration,
+            WriteKind.logicalSave,
+            WriteKind.cleanupSave,
+          ]),
+        );
+        for (final write in lost.pendingWrites) {
+          expect(
+            (write.request, write.operation, write.objectId),
+            (1, 4, null),
+          );
+        }
+
+        // A separate isolated dispatcher exercises the admission API with
+        // an empty ledger. It cannot access the lost Worker's directory.
+        final fixture = await _WorkerFixture.open(
+          owner.endpoint,
+          inherited: lost.commands,
+        );
+        final dispatcher = fixture.worker;
+        expect(dispatcher.bootstrap.generation, isNot(runtime.generation));
+        expect(
+          dispatcher.snapshot.restrictions,
+          contains(DeviceRestriction.ownership),
+        );
+        await fixture.submit(request, CoordinationFault.commandPathUnverified);
+        await owner.respond(old, ok ? [0] : [1, 4], destination: Owner.b);
+        expect(owner.audit.last.phase, OwnershipPhase.discarded);
+        await fixture.submit(
+          StartDeviceCheck(4, fixture.other.target, const DeviceCheckOptions()),
+          CoordinationFault.commandPathUnverified,
+        );
+        if (ok) {
+          final pong = MeshchanDiagnosticMessage(
+            kind: DiagnosticKind.pong,
+            runNonce: ping.runNonce,
+            requestId: ping.requestId,
+            senderTestId: ping.targetTestId,
+            targetTestId: ping.senderTestId,
+            content: ping.content,
+          );
+          await owner.respond(
+            owner.beginWork(Owner.a, 0x0a),
+            DiagnosticFixtureTransport().channel(encodeDiagnosticPayload(pong)),
+            destination: Owner.otherInterface,
+          );
+          expect(owner.audit.last.phase, OwnershipPhase.discarded);
+        }
+        await fixture.submit(const ReadSettings());
+        expect(
+          (
+            dispatcher.attempts.children,
+            fixture.lookups,
+            fixture.factories,
+            fixture.storage.records,
+          ),
+          (0, 0, 0, 0),
+        );
+        expect(owner.endpoint.peers, hasLength(1));
+        expect(fixture.other.peers, isEmpty);
+        await fixture.shutdown();
+        final reader = await CoreStorage.open(dataDirectory: directory);
+        try {
+          expect((await reader.history.query()).items, hasLength(1));
+        } finally {
+          await reader.close();
+        }
+      },
+    );
+  }
+}
+
 final class _WorkerFixture {
   _WorkerFixture(this.storage, this.directory, this.other, this.target);
   final ControlledStorage storage;
@@ -509,6 +717,7 @@ final class _WorkerFixture {
 
   static Future<_WorkerFixture> open(
     OwnedTcpLoopback listener, {
+    CommandHandoff? inherited,
     bool lookupFailure = false,
     Future<void> Function()? resolving,
     TcpConnector? connector,
@@ -546,8 +755,14 @@ final class _WorkerFixture {
       );
     }
 
+    if (inherited != null) fixture._id = 0;
     fixture.worker = WorkerDispatcher(
-      WorkerBootstrap(7, directory.path, port.sendPort),
+      WorkerBootstrap(
+        inherited == null ? 7 : inherited.generation + 1,
+        directory.path,
+        port.sendPort,
+        inheritedCommands: inherited,
+      ),
       createCheckTransport: create,
       createDiagnosticTransport: create,
       cancelCheckObserver: cancelObserver,
@@ -581,7 +796,7 @@ final class _WorkerFixture {
     CoordinationFault? failure,
   ]) async {
     final reply = _pending[++_id] = Completer<RequestReply>();
-    worker.receive(RequestEnvelope(7, _id, request));
+    worker.receive(RequestEnvelope(worker.bootstrap.generation, _id, request));
     final result = await reply.future.timeout(tcpWatchdog);
     if (failure == null) {
       expect(result.error, isNull);
@@ -614,7 +829,13 @@ final class _WorkerFixture {
   }
 
   Future<void> shutdown() async {
-    worker.receive(RequestEnvelope(7, ++_id, const ShutdownRuntime()));
+    worker.receive(
+      RequestEnvelope(
+        worker.bootstrap.generation,
+        ++_id,
+        const ShutdownRuntime(),
+      ),
+    );
     expect(
       (await _released.future.timeout(tcpWatchdog)).resourcesReleased,
       isTrue,

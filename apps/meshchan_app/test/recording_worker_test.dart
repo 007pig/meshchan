@@ -88,6 +88,9 @@ void main() {
         }
         final release = await event<ReleaseReport>((_) => true);
         expect(release.resourcesReleased, true);
+        expect(release.snapshot.storage, StorageState.closed);
+        expect(release.snapshot.owner, OwnerFact.released);
+        expect(release.snapshot.gate, DeviceGateState.free);
         if (recorded) {
           final operation = release.snapshot.operation!;
           expect(operation.registration!.state, RecordingSaveState.committed);

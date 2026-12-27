@@ -120,6 +120,7 @@ final class DeviceCheckSnapshot {
     required this.id,
     required this.target,
     required this.options,
+    this.lease,
     this.state = MeshCoreSessionState.idle,
     this.cancellation,
     this.sessionCleanup = DeviceCleanup.notRequired,
@@ -135,6 +136,9 @@ final class DeviceCheckSnapshot {
     this.settled = false,
   });
   final int id;
+
+  /// The Worker gate lease distinguishes retry children of one parent.
+  final int? lease;
   final ConnectionTarget target;
   final DeviceCheckOptions options;
   final MeshCoreSessionState state;

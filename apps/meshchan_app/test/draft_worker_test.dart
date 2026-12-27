@@ -1,11 +1,184 @@
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/app.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
+import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
+import 'support/connection_ui.dart';
+
 void main() {
+  test(
+    'observation failure after commit retains the draft for review',
+    () async {
+      final dir = Directory.systemTemp.createTempSync(
+        'meshchan-draft-observation-',
+      );
+      final observer = ReceivePort();
+      final runtime = RuntimeController(
+        resolveDirectory: () async => dir.path,
+        entry: _holdSave(observer.sendPort, failObservation: true),
+      );
+      addTearDown(() async {
+        observer.close();
+        if (runtime.openPortCount != 0) await runtime.shutdown();
+        if (runtime.retirement.canReplace) dir.deleteSync(recursive: true);
+      });
+      await runtime.start();
+      final seed = await runtime.saveDraft(title: 'Example', body: 'original');
+      expect(runtime.retirement.pendingWrites, isEmpty);
+      await expectLater(
+        runtime.saveDraft(
+          id: seed.id,
+          expectedRevision: seed.revision,
+          title: seed.title,
+          body: 'updated',
+        ),
+        throwsA(
+          isA<RuntimeFault>().having(
+            (e) => e.host,
+            'host',
+            CoordinationFault.observationFailed,
+          ),
+        ),
+      );
+      expect((await runtime.shutdown()).canExit, isTrue);
+      final write = runtime.retirement.pendingWrites.single;
+      expect(write.kind, WriteKind.draft);
+      expect(write.objectId, seed.id);
+      expect(write.revision, seed.revision);
+      final reader = await CoreStorage.open(dataDirectory: dir);
+      try {
+        final saved = await reader.drafts.read(LocalId(seed.id));
+        expect(saved.revision, seed.revision + 1);
+        expect(saved.body == 'updated', isTrue);
+      } finally {
+        await reader.close();
+      }
+    },
+  );
+
+  testWidgets(
+    'Lost Save reply retains the edit through real owner retirement',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('meshchan-draft-fault-');
+      late final ReceivePort observation;
+      final events = <Object?>[];
+      late final RuntimeController runtime;
+      tester.view.physicalSize = const Size(1100, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.runAsync(() async {
+        observation = ReceivePort();
+        observation.listen(events.add);
+        runtime = RuntimeController(
+          resolveDirectory: () async => dir.path,
+          entry: _holdSave(observation.sendPort),
+        );
+        await runtime.start();
+      });
+      final ui = ConnectionUi(tester, runtime);
+      final editor = ui.quit.editor;
+      await ui.until(() => events.isNotEmpty);
+      final control = events.single as SendPort;
+      addTearDown(() async {
+        control.send(_Control.deliver);
+        if (runtime.openPortCount != 0) await runtime.shutdown();
+        observation.close();
+        if (runtime.retirement.canReplace) dir.deleteSync(recursive: true);
+      });
+      final seed = (await tester.runAsync(
+        () => runtime.saveDraft(title: 'Example', body: 'original'),
+      ))!;
+      await tester.pumpWidget(
+        MeshchanApp(
+          runtime: runtime,
+          quitCoordinator: ui.quit,
+          desktopCommands: ui.commands,
+          probe: (_) => throw StateError('Unexpected probe'),
+        ),
+      );
+      await ui.until(
+        () => editor.items.isNotEmpty && runtime.pendingCount == 0,
+      );
+      await ui.click(find.byKey(ValueKey(seed.id)));
+      await ui.until(() => editor.baseline != null);
+      expect(editor.baseline!.revision, 1);
+      const body = 'submitted\r\n';
+      const local = 'newer edit';
+      editor.body.text = body;
+      final saving = editor.save();
+      await ui.until(() => events.contains('committed'));
+      editor.body.text = local;
+      await tester.runAsync(() async {
+        runtime.reportHostFailure();
+        runtime.shutdown().ignore();
+      });
+      expect(ui.commands.canSave, isFalse);
+      expect(runtime.retirement.canReplace, isFalse);
+      await ui.until(() => events.contains('closed') && editor.unknown);
+      expect(await saving, isFalse);
+      expect(runtime.retirement.pendingWrites, hasLength(1));
+      final review = runtime.retirement.pendingWrites.single;
+      expect(review.kind, WriteKind.draft);
+      expect(review.revision, 1);
+      expect(review.objectId, seed.id);
+      expect(runtime.retirement.canReplace, isFalse);
+      for (final size in [const Size(1100, 850), const Size(800, 600)]) {
+        tester.view.physicalSize = size;
+        await tester.pumpAndSettle();
+        final status = find.textContaining('Pending writes need verification.');
+        expect(status.hitTestable(), findsOneWidget);
+        expect(
+          tester.getBottomLeft(status).dy,
+          lessThan(tester.getTopLeft(find.text('New')).dy),
+        );
+        expect(find.text('Save/delete result unknown'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      expect(await ui.commands.invoke('save'), isFalse);
+      control.send(_Control.deliver);
+      await ui.until(() => runtime.retirement.canReplace && events.length == 4);
+      expect(events.last, (
+        opens: 1,
+        updates: 1,
+        shutdowns: 1,
+        reports: 1,
+        acks: 1,
+        deviceRequests: 0,
+      ));
+      expect(find.textContaining('Local resources released.'), findsOneWidget);
+      expect(find.text('Storage ready'), findsNothing);
+      expect(editor.baseline!.revision, 1);
+      expect(editor.uncertainSave!.body == body, isTrue);
+      expect(editor.body.text == local, isTrue);
+      expect(editor.unknown, isTrue);
+      expect(editor.dirty, isTrue);
+      expect(runtime.retirement.pendingWrites, hasLength(1));
+      expect(runtime.retirement.writersSettled, isTrue);
+      expect(runtime.retirement.commands.restricted, isFalse);
+      expect(runtime.pendingCount, 0);
+      expect(runtime.openPortCount, 0);
+      await ui.unmount();
+      await tester.runAsync(() async {
+        final reader = await CoreStorage.open(dataDirectory: dir);
+        try {
+          final saved = await reader.drafts.read(LocalId(seed.id));
+          expect(saved.revision, 2);
+          expect(saved.body == body, isTrue);
+          expect((await reader.history.query()).items, isEmpty);
+        } finally {
+          await reader.close();
+        }
+      });
+    },
+  );
+
   test('product CRUD uses one real worker, revisions, cursor, scoped quit save and drain', () async {
     final dir = Directory.systemTemp.createTempSync('meshchan-draft-worker-');
     final runtime = RuntimeController(resolveDirectory: () async => dir.path);
@@ -131,3 +304,104 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 }
+
+enum _Control { deliver }
+
+// Hold only the committed update and final receipt. The dispatcher owns all
+// actual storage work, including close. A late duplicated reply cannot resolve
+// the editor's uncertainty after the host has lost observation.
+void Function(WorkerBootstrap) _holdSave(
+  SendPort observer, {
+  bool failObservation = false,
+}) => (bootstrap) {
+  final port = ReceivePort();
+  int? update;
+  RequestReply? reply;
+  ReleaseReport? report;
+  var deliver = failObservation;
+  var opens = 0,
+      updates = 0,
+      shutdowns = 0,
+      reports = 0,
+      acks = 0,
+      deviceRequests = 0;
+  final worker = WorkerDispatcher(
+    bootstrap,
+    openStorage: (dir) {
+      opens++;
+      return CoreStorage.open(dataDirectory: dir);
+    },
+    send: (event) {
+      if (event is RequestReply &&
+          event.id == update &&
+          event.value is DraftValue) {
+        if (failObservation) {
+          bootstrap.events.send(
+            RequestReply(
+              bootstrap.generation,
+              event.id,
+              error: RuntimeFault.from(StateError('Lost update observation')),
+            ),
+          );
+          return;
+        }
+        reply = event;
+        observer.send('committed');
+      } else if (event is ReleaseReport &&
+          event.snapshot.storage == StorageState.closed) {
+        reports++;
+        observer.send('closed');
+        if (deliver) {
+          bootstrap.events.send(event);
+        } else {
+          report = event;
+        }
+      } else {
+        bootstrap.events.send(event);
+      }
+    },
+    finish: () {
+      observer.send((
+        opens: opens,
+        updates: updates,
+        shutdowns: shutdowns,
+        reports: reports,
+        acks: acks,
+        deviceRequests: deviceRequests,
+      ));
+      port.close();
+    },
+  );
+  port.listen((message) {
+    if (message == _Control.deliver) {
+      deliver = true;
+      if (reply != null) {
+        bootstrap.events.send(reply);
+        bootstrap.events.send(reply);
+      }
+      if (report != null) bootstrap.events.send(report);
+      return;
+    }
+    if (message is ReleaseAcknowledged) acks++;
+    if (message is RequestEnvelope) {
+      final request = message.request;
+      if (request is WriteDraft && request.id != null) {
+        updates++;
+        update = message.id;
+      }
+      if (request is ShutdownRuntime) shutdowns++;
+      if (request is DeviceStartRequest ||
+          request is RefreshDevicePorts ||
+          request is ReserveBleScan ||
+          request is PrepareBleStart ||
+          request is CommitBleStart) {
+        deviceRequests++;
+        throw StateError('Unexpected device request');
+      }
+    }
+    worker.receive(message);
+  });
+  observer.send(port.sendPort);
+  bootstrap.events.send(WorkerHello(bootstrap.generation, port.sendPort));
+  worker.start();
+};

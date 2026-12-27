@@ -15,6 +15,7 @@ final class FiniteDeviceCheck {
     this.options, {
     required this.createTransport,
     required this.publish,
+    this.lease,
     this.evidence,
     this.initializationLimit,
     MeshCoreSession Function(CompanionTransport, DeviceCheckOptions)?
@@ -43,6 +44,7 @@ final class FiniteDeviceCheck {
     StreamSubscription<MeshCoreSessionEvent> subscription,
   ) => subscription.cancel();
   final int id;
+  final int? lease;
   final LinkEvidence? evidence;
   final CompanionAccessDeadline? initializationLimit;
   final ConnectionTarget target;
@@ -66,6 +68,7 @@ final class FiniteDeviceCheck {
   BleBridgeReleaseFact? _bleRelease;
   DeviceCheckSnapshot get snapshot => DeviceCheckSnapshot(
     id: id,
+    lease: lease,
     target: target,
     options: options,
     state: _state,

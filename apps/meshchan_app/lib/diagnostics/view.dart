@@ -76,7 +76,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             ),
             if (session?.phase == ConnectionPhase.unknown)
               const Text(
-                'Connection status unknown. After release, reopen Meshchan and review saved connections.',
+                'Connection status unknown. Saved connections need verification.',
               )
             else if (session?.phase == ConnectionPhase.loading)
               const Text('Loading saved connection…')

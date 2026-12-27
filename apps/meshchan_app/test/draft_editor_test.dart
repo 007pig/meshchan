@@ -339,6 +339,21 @@ void main() {
       expect(runtime.snapshot.admissionPaused, true);
     },
   );
+  test('Fault invalidates Save in an already open Quit dialog', () async {
+    final quit = DraftQuitCoordinator(runtime);
+    addTearDown(quit.disposeEditors);
+    await quit.editor.newDraft(discard);
+    quit.editor.body.text = 'local';
+    quit.prompt = ({required unknown}) async {
+      runtime.setPhase(RuntimePhase.fault, paused: true);
+      return LeaveChoice.save;
+    };
+    expect(await quit.requestQuit(), isFalse);
+    expect(runtime.writes, isEmpty);
+    expect(quit.editor.body.text, 'local');
+    expect(quit.editor.dirty, isTrue);
+    expect(runtime.shutdowns, 0);
+  });
   test(
     'quit settles pending create then saves B once with its returned identity',
     () async {

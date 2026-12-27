@@ -928,6 +928,24 @@ void main() {
     );
   }
 
+  test(
+    'loss of the passive BLE stream fences the runtime without a scan',
+    () async {
+      final fixture = _RuntimeFixture();
+      await fixture.start(selectBle: false);
+      final runtime = fixture.runtime;
+      expect(runtime.retirement.bridgePortCount, 2);
+      await fixture.backend.detach();
+      expect(runtime.snapshot.error?.host, CoordinationFault.observationFailed);
+      expect(runtime.ordinaryAdmissionOpen, isFalse);
+      expect(runtime.retirement.canReplace, isFalse);
+      expect((await runtime.shutdown()).canExit, isTrue);
+      expect(runtime.retirement.canReplace, isTrue);
+      expect(runtime.retirement.bridgePortCount, 0);
+      expect(fixture.backend.hasWaitingRequest, isFalse);
+    },
+  );
+
   test('unreported worker exit independently initiates root scan cleanup', () async {
     final events = ReceivePort();
     final firstEvent = events.first;
@@ -953,6 +971,8 @@ void main() {
     final vetoed = await runtime.shutdown();
     expect(vetoed.workerExited, isTrue);
     expect(vetoed.canExit, isFalse);
+    expect(runtime.retirement.bridgePortCount, 0);
+    expect(runtime.retirement.canReplace, isFalse);
 
     stop.reply(_released);
     await fixture.stopped(generation);
@@ -962,6 +982,7 @@ void main() {
     );
     expect((await runtime.shutdown()).resourcesReleased, isFalse);
     expect(runtime.snapshot.owner, OwnerFact.unknown);
+    expect(runtime.retirement.canReplace, isFalse);
     // The test worker independently closed its owned database without emitting
     // the release report. Root still has no authoritative SQLite observation.
     final storage = await CoreStorage.open(dataDirectory: fixture.directory);

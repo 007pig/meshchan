@@ -15,6 +15,7 @@ class SaveDraftIntent extends Intent {
 Future<LeaveChoice> showDraftLeaveDialog(
   BuildContext context, {
   required bool unknown,
+  bool saveUnavailable = false,
   String subject = 'draft',
 }) async =>
     await showDialog<LeaveChoice>(
@@ -24,7 +25,9 @@ Future<LeaveChoice> showDraftLeaveDialog(
         title: Text(unknown ? 'Write result unknown' : 'Leave this $subject?'),
         content: Text(
           unknown
-              ? 'The earlier save or delete may already have committed. Discard only abandons local edits; it cannot undo that write. Safely close and inspect records in a new session.'
+              ? 'The earlier save or delete may already have committed. Discard removes only local edits and cannot undo that write.'
+              : saveUnavailable
+              ? 'Saving is unavailable. Keep a copy of your text before discarding local edits.'
               : 'Save the current text, discard local edits, or continue editing. Any accepted write will finish first; Discard cannot undo a committed write.',
         ),
         actions: [
@@ -38,7 +41,7 @@ Future<LeaveChoice> showDraftLeaveDialog(
             onPressed: () => Navigator.pop(context, LeaveChoice.discard),
             child: const Text('Discard'),
           ),
-          if (!unknown)
+          if (!unknown && !saveUnavailable)
             FilledButton(
               onPressed: () => Navigator.pop(context, LeaveChoice.save),
               child: const Text('Save'),

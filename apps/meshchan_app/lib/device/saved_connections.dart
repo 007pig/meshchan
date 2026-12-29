@@ -7,6 +7,7 @@ import 'package:meshcore_link/meshcore_link.dart'
 
 import '../drafts/view.dart';
 import '../profiles/choice.dart';
+import '../profiles/write_review.dart';
 import '../runtime/controller.dart';
 import '../widgets/selectable_label.dart';
 import 'connection_editor.dart';
@@ -34,6 +35,12 @@ class _SavedConnectionsState extends State<SavedConnections> {
   ConnectionSession get session => model.connections!;
   ConnectionEditor get editor => model.connectionEditor;
   bool get enabled => editor.available && model.allowAction();
+  bool get canBrowse =>
+      enabled ||
+      editor.unknown &&
+          !editor.quitting &&
+          !model.composing &&
+          model.runtime.ordinaryAdmissionOpen;
   bool _requested = false;
 
   @override
@@ -53,11 +60,35 @@ class _SavedConnectionsState extends State<SavedConnections> {
     if (_requested || !model.runtime.ordinaryAdmissionOpen) return;
     _requested = true;
     final owner = editor;
+    if (owner.recoveredCatalog) {
+      owner.recoveredCatalog = false;
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && owner == editor) {
         unawaited(owner.refresh());
       }
     });
+  }
+
+  Future<void> _review() async {
+    final owner = editor;
+    if (model.composing || owner.confirming || owner.quitting) return;
+    owner.confirming = true;
+    try {
+      final result = await reviewChanges(
+        context,
+        description: owner.reviewDetails,
+        canKeep: owner.canKeep,
+        canDiscard: true,
+        newCopy: owner.stored == null,
+      );
+      if (!mounted || owner != editor || result == null) return;
+      owner.confirming = false;
+      owner.resolveReview(result);
+    } finally {
+      owner.confirming = false;
+    }
   }
 
   void _begin({SavedConnection? row, bool copy = false}) {
@@ -119,11 +150,23 @@ class _SavedConnectionsState extends State<SavedConnections> {
         ),
         if (editor.notice case final notice?)
           Semantics(liveRegion: true, child: Text(notice)),
-        if (editor.editing)
-          _form()
-        else if (editor.pending)
-          const Text('Deleting connection…')
-        else ...[
+        if (editor.review case final message?) ...[
+          Text(message),
+          if (editor.unknown)
+            TextButton(
+              onPressed:
+                  !model.composing &&
+                      !editor.quitting &&
+                      model.runtime.ordinaryAdmissionOpen
+                  ? _review
+                  : null,
+              child: const Text('Review stored data'),
+            ),
+        ],
+        if (editor.editing) _form(),
+        if (!editor.editing && editor.pending)
+          const Text('Deleting connection…'),
+        if (!editor.pending && (!editor.editing || editor.unknown)) ...[
           Wrap(
             spacing: 8,
             children: [
@@ -152,7 +195,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
             ),
             TextButton(
               key: const ValueKey('connection-retry'),
-              onPressed: enabled ? editor.refresh : null,
+              onPressed: canBrowse ? editor.refresh : null,
               child: const Text('Retry list'),
             ),
           ] else if (page.items.isEmpty)
@@ -165,7 +208,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
                 children: [
                   TextButton(
                     key: const ValueKey('connection-previous'),
-                    onPressed: enabled && editor.pageNumber > 1
+                    onPressed: canBrowse && editor.pageNumber > 1
                         ? () => editor.refresh(previous: true)
                         : null,
                     child: const Text('Previous'),
@@ -173,7 +216,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
                   Text('Page ${editor.pageNumber}'),
                   TextButton(
                     key: const ValueKey('connection-next'),
-                    onPressed: enabled && page.nextCursor != null
+                    onPressed: canBrowse && page.nextCursor != null
                         ? () => editor.refresh(next: true)
                         : null,
                     child: const Text('Next'),
@@ -292,7 +335,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
         autocorrect: false,
         enableSuggestions: false,
         onTapOutside: (_) {},
-        readOnly: e.locked,
+        readOnly: e.quitting || e.deciding || e.confirming || e.pending,
         minLines: 1,
         maxLines: 3,
         decoration: InputDecoration(

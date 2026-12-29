@@ -3,7 +3,9 @@ import 'dart:isolate';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:meshchan_app/device/connection_editor.dart';
 import 'package:meshchan_app/profiles/preview.dart';
+import 'package:meshchan_app/profiles/write_review.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
@@ -168,6 +170,44 @@ class _Actions {
 }
 
 void main() {
+  testWidgets(
+    'Uncertain create can retry the failed page without enabling writes',
+    (tester) async {
+      final f = _Actions(tester);
+      await f.start();
+      await tester.runAsync(() async {
+        await f.session.save(_endpoint);
+        await f.session.save(_endpoint);
+        await f.editor.refresh();
+      });
+      final first = f.session.page!.items.first.id;
+      await f.ui.tap('new');
+      await f.ui.enter('name', 'Pending');
+      f.editor.unknown = true;
+      f.editor.review = 'No connection ID returned.';
+      await tester.runAsync(() => f.editor.refresh());
+      await tester.pump();
+      f.send(ConnectionAction.failList);
+      await f.ui.tap('next');
+      await f.idle();
+      expect(f.editor.listFailed, isTrue);
+      await f.ui.tap('retry');
+      await f.idle();
+      expect(f.editor.listFailed, isFalse);
+      expect(f.editor.pageNumber, 2);
+      expect(f.session.page!.items, hasLength(1));
+      await f.ui.tap('previous');
+      await f.idle();
+      expect(f.session.page!.items.first.id, first);
+      expect(f.editor.name.text, 'Pending');
+      expect(f.editor.unknown, isTrue);
+      expect(f.editor.available, isFalse);
+      expect(await f.ui.commands.invoke('save'), isFalse);
+      f.editor.resolveReview(ReviewChoice.useStored);
+      await f.finish(f.a);
+    },
+  );
+
   testWidgets('Switch review keeps duplicate rows distinct across pages', (
     tester,
   ) async {

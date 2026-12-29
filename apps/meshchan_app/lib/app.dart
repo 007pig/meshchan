@@ -21,6 +21,7 @@ import 'drafts/view.dart';
 import 'drafts/quit_coordinator.dart';
 import 'runtime/controller.dart';
 import 'runtime/protocol.dart';
+import 'runtime/recovery.dart';
 
 typedef PlatformProbe = Future<Map<String, Object?>> Function(
   ProbeRequest request,
@@ -36,7 +37,9 @@ class MeshchanApp extends StatelessWidget {
     this.runtime,
     this.quitCoordinator,
     this.desktopCommands,
+    this.recovery,
   });
+  final RuntimeRecovery? recovery;
   final DesktopCommands? desktopCommands;
   final ProbeRequest? request;
   final PlatformProbe probe;
@@ -51,7 +54,21 @@ class MeshchanApp extends StatelessWidget {
       colorSchemeSeed: const Color(0xff326b61),
       useMaterial3: true,
     ),
-    home: request == null
+    home: recovery != null
+        ? ListenableBuilder(
+            listenable: recovery!,
+            builder: (_, _) {
+              final session = recovery!;
+              return _Navigation(
+                key: ObjectKey(session.documents),
+                runtime: session.documents.runtime,
+                quitCoordinator: session.documents,
+                recovery: session,
+                commands: desktopCommands,
+              );
+            },
+          )
+        : request == null
         ? _Navigation(
             runtime: runtime,
             quitCoordinator: quitCoordinator,
@@ -63,10 +80,13 @@ class MeshchanApp extends StatelessWidget {
 
 class _Navigation extends StatefulWidget {
   const _Navigation({
+    super.key,
+    this.recovery,
     required this.runtime,
     this.quitCoordinator,
     this.commands,
   });
+  final RuntimeRecovery? recovery;
   final DesktopCommands? commands;
   final AppRuntime? runtime;
   final DraftQuitCoordinator? quitCoordinator;
@@ -83,6 +103,8 @@ class _NavigationState extends State<_Navigation> {
   DialogRoute<void>? _switchDialog;
   bool get current =>
       mounted &&
+      widget.recovery?.busy != true &&
+      (widget.recovery == null || widget.recovery!.documents == quit) &&
       ModalRoute.of(context)?.isCurrent == true &&
       !commands.sheetActive;
   bool get canNavigate =>
@@ -136,6 +158,9 @@ class _NavigationState extends State<_Navigation> {
     return false;
   }
 
+  Future<bool> _leaveCurrent() =>
+      quit!.leaveCurrent(prompt, draftVisible: selected == 0);
+
   Future<bool> dispatch(String command) async {
     if (command == 'save') return save();
     if (command == 'cancelDialog') {
@@ -154,7 +179,7 @@ class _NavigationState extends State<_Navigation> {
     commands.refresh();
     try {
       final source = selected;
-      if (source != 3 && !await quit!.leaveCurrent(prompt)) return false;
+      if (source != 3 && !await _leaveCurrent()) return false;
       if (!mounted || !current || quit!.editor.quitting) return false;
       final document = quit!.editor.documentGeneration;
       final draftId = quit!.editor.selectedId;
@@ -171,7 +196,7 @@ class _NavigationState extends State<_Navigation> {
                     quit!.editor.reading))) {
           return false;
         }
-        if (!await quit!.leaveCurrent(prompt)) return false;
+        if (!await _leaveCurrent()) return false;
         if (!mounted || !current || quit!.editor.quitting) return false;
       }
       quit!.auxiliaryActive = true;
@@ -196,13 +221,18 @@ class _NavigationState extends State<_Navigation> {
             state?.scanQuarantined != true,
         subject: quit?.device.connectionEditor.deciding == true
             ? 'connection'
-            : quit?.auxiliaryActive == true
+            : quit?.profiles.deciding == true
             ? 'editor'
             : 'draft',
+        hiddenReview:
+            unknown &&
+            (quit?.editor.deciding == true && selected != 0 ||
+                quit?.profiles.deciding == true && selected != 3),
       );
   @override
   void initState() {
     super.initState();
+    selected = widget.recovery?.page ?? 0;
     commands = widget.commands ?? DesktopCommands();
     commands.dispatch = dispatch;
     commands.saveEnabled = () => canSave;
@@ -229,6 +259,12 @@ class _NavigationState extends State<_Navigation> {
     quit = widget.quitCoordinator ?? DraftQuitCoordinator(runtime);
     quit!.prompt = prompt;
     auxiliary = ProfilesNavigation(quit!.profiles, quit!.preview);
+    final recovery = widget.recovery;
+    // The preview has no review actions. Keep the editor's target page
+    // when the recovered preset or settings need a decision.
+    if (recovery != null && !quit!.profiles.unknown) {
+      auxiliary!.page = recovery.auxiliaryPage;
+    }
     commandSources = Listenable.merge([
       quit!.editor,
       quit!.profiles,
@@ -238,7 +274,7 @@ class _NavigationState extends State<_Navigation> {
       quit!.diagnostics,
       auxiliary,
     ]);
-    commandSources!.addListener(commands.refresh);
+    commandSources!.addListener(_refreshCommands);
     state = runtime.snapshot;
     states = runtime.changes.listen((v) {
       if (!mounted) return;
@@ -247,11 +283,50 @@ class _NavigationState extends State<_Navigation> {
       commands.refresh();
     });
     lifecycle = AppLifecycleListener(
-      onExitRequested: () async => await quit!.requestQuit()
+      onExitRequested: () async =>
+          await (widget.recovery?.requestQuit() ?? quit!.requestQuit())
           ? AppExitResponse.exit
           : AppExitResponse.cancel,
     );
-    unawaited(_start(runtime));
+    if (recovery != null) {
+      _restoreStarted = true;
+      unawaited(recovery.startInitial());
+    } else {
+      unawaited(_start(runtime));
+    }
+  }
+
+  void _refreshCommands() {
+    commands.refresh();
+    if (mounted && widget.recovery?.owner.retirement.fault != null) {
+      scheduleMicrotask(() {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  void _recover(int generation) {
+    final session = widget.recovery!;
+    if (!canNavigate ||
+        session.quitting ||
+        !session.canRecover ||
+        session.owner.generation != generation) {
+      return;
+    }
+    session.page = selected;
+    session.auxiliaryPage = auxiliary!.page;
+    unawaited(
+      session.recover(
+        generation,
+        stillCurrent: () =>
+            mounted &&
+            ModalRoute.of(context)?.isCurrent == true &&
+            !commands.sheetActive &&
+            !navigating &&
+            auxiliary?.busy != true &&
+            auxiliary?.page == session.auxiliaryPage,
+      ),
+    );
   }
 
   bool _restoreStarted = false;
@@ -283,7 +358,7 @@ class _NavigationState extends State<_Navigation> {
     navigating = true;
     commands.refresh();
     try {
-      if (!await quit!.leaveCurrent(prompt) ||
+      if (!await _leaveCurrent() ||
           !mounted ||
           !current ||
           quit!.editor.quitting) {
@@ -299,17 +374,22 @@ class _NavigationState extends State<_Navigation> {
 
   @override
   void dispose() {
-    commandSources?.removeListener(commands.refresh);
-    commands.dispatch = null;
-    commands.saveEnabled = commands.settingsEnabled =
-        commands.cancelDialogEnabled = null;
+    commandSources?.removeListener(_refreshCommands);
+    if (commands.dispatch == dispatch) {
+      commands.dispatch = null;
+      commands.saveEnabled = commands.settingsEnabled =
+          commands.cancelDialogEnabled = null;
+    }
     auxiliary?.dispose();
     if (widget.commands == null) commands.dispose();
     unawaited(states?.cancel());
     lifecycle?.dispose();
     quit?.prompt = null;
     // No owner/worker cleanup belongs to a Widget's dispose.
-    if (widget.quitCoordinator == null) quit?.disposeEditors();
+    if (widget.quitCoordinator == null ||
+        widget.recovery != null && widget.recovery!.documents != quit) {
+      quit?.disposeEditors();
+    }
     super.dispose();
   }
 
@@ -318,6 +398,9 @@ class _NavigationState extends State<_Navigation> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) commands.refresh();
     });
+    final session = widget.recovery;
+    final generation = session?.owner.generation;
+    final facts = session?.owner.retirement;
     final compact = MediaQuery.sizeOf(context).width < 680;
     Widget railLabel(String label) => compact
         ? SizedBox(
@@ -394,23 +477,83 @@ class _NavigationState extends State<_Navigation> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                const [
-                                  'Drafts',
-                                  'Device',
-                                  'Diagnostics',
-                                  'Profiles and settings',
-                                ][selected],
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .headlineMedium,
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      const [
+                                        'Drafts',
+                                        'Device',
+                                        'Diagnostics',
+                                        'Profiles and settings',
+                                      ][selected],
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .headlineMedium,
+                                    ),
+                                  ),
+                                  if (session != null &&
+                                      (facts?.fault != null || session.busy))
+                                    ListenableBuilder(
+                                      listenable: commands,
+                                      builder: (_, _) => FilledButton(
+                                        onPressed:
+                                            canNavigate && session.canRecover
+                                            ? () => _recover(generation!)
+                                            : null,
+                                        child: Text(
+                                          session.busy
+                                              ? 'Recovering…'
+                                              : 'Recover runtime',
+                                        ),
+                                      ),
+                                    ),
+                                ],
                               ),
+                              if (session != null && session.busy)
+                                Text(
+                                  session.stage,
+                                  semanticsLabel: session.stage,
+                                )
+                              else if (session?.failure case final message?)
+                                Text(message),
                               Semantics(
                                 liveRegion: state?.phase == RuntimePhase.fault,
-                                child: Text(_status(state, widget.runtime)),
+                                child: Text(
+                                  _status(
+                                    session?.owner.snapshot ?? state,
+                                    session?.owner ?? widget.runtime,
+                                  ),
+                                ),
                               ),
+                              if (facts?.fault != null &&
+                                  session?.permitted() == false &&
+                                  !session!.quitting)
+                                const Text(
+                                  'Recovery requires startup permission and the original data directory.',
+                                ),
+                              if (facts != null &&
+                                  facts.fault != null &&
+                                  !facts.canReplace)
+                                Text(
+                                  'Release unconfirmed · ${facts.blockers.map((b) => b.name).join(", ")}',
+                                ),
+                              if (session
+                                      ?.owner
+                                      .inheritedCommands
+                                      ?.restricted ==
+                                  true)
+                                const Text(
+                                  'Earlier commands are unresolved. Device commands remain blocked.',
+                                ),
+                              if (session != null)
+                                for (final review
+                                    in session.pointerReviews.values)
+                                  Text(review),
                               if (state != null)
-                                Text('Owner: ${state!.owner.name}'),
+                                Text(
+                                  'Owner: ${(facts?.owner ?? state!.owner).name}',
+                                ),
                               if (state?.deviceCheck case final check?)
                                 Text(
                                   'Device check ${check.id}: '
@@ -474,18 +617,21 @@ class _NavigationState extends State<_Navigation> {
         ),
       ),
     );
-    return NotificationListener<SwitchDialogOpened>(
-      onNotification: (event) {
-        _switchDialog = event.route;
-        commands.refresh();
-        event.route.popped.then((_) {
-          if (!mounted || _switchDialog != event.route) return;
-          _switchDialog = null;
+    return AbsorbPointer(
+      absorbing: session?.busy == true,
+      child: NotificationListener<SwitchDialogOpened>(
+        onNotification: (event) {
+          _switchDialog = event.route;
           commands.refresh();
-        });
-        return true;
-      },
-      child: page,
+          event.route.popped.then((_) {
+            if (!mounted || _switchDialog != event.route) return;
+            _switchDialog = null;
+            commands.refresh();
+          });
+          return true;
+        },
+        child: page,
+      ),
     );
   }
 }

@@ -55,6 +55,115 @@ void main() {
     await child.finish();
   }
 
+  test(
+    'A pre-launch identity rejects substitution without opening SQLite',
+    () async {
+      final owner = await CoreStorage.open(dataDirectory: directory);
+      final identity = CoreStorage.inspectIdentity(directory);
+      try {
+        expect(identity, CoreStorage.identityOf(owner));
+      } finally {
+        await owner.close();
+      }
+      final db = File(p.join(directory.path, databaseFileName));
+      final saved = db.renameSync('${db.path}.original');
+      saved.copySync(db.path);
+      expect(CoreStorage.inspectIdentity(directory), isNot(identity));
+      await expectLater(
+        CoreStorage.open(dataDirectory: directory, expectedIdentity: identity),
+        throwsA(coreError(CoreErrorCode.storageOpenFailed)),
+      );
+      expect(db.readAsBytesSync(), saved.readAsBytesSync());
+      db.renameSync('${db.path}.copy');
+      saved.renameSync(db.path);
+      final reopened = await CoreStorage.open(
+        dataDirectory: directory,
+        expectedIdentity: identity,
+      );
+      await reopened.close();
+    },
+  );
+
+  test(
+    'Unlink and recreate rejects a nonempty store even with the same inode',
+    () async {
+      final owner = await CoreStorage.open(dataDirectory: directory);
+      final original = CoreStorage.inspectIdentity(directory);
+      try {
+        await owner.settings.save(AppSettings(diagnosticHistoryLimit: 481));
+      } finally {
+        await owner.close();
+      }
+      expect(CoreStorage.inspectIdentity(directory), original);
+      final db = File(p.join(directory.path, databaseFileName));
+      db.deleteSync();
+      final replacement = await CoreStorage.open(dataDirectory: directory);
+      await replacement.close();
+      final current = CoreStorage.inspectIdentity(directory);
+      final before = db.readAsBytesSync();
+      expect(before, isNotEmpty);
+      // Model inode reuse even when the allocator chose a different number.
+      final allocation = current.substring(0, current.lastIndexOf('@'));
+      final reused = '$allocation@${original.split('@').last}';
+      expect(reused, isNot(current));
+      for (final identity in {original, reused}) {
+        await expectLater(
+          CoreStorage.open(
+            dataDirectory: directory,
+            expectedIdentity: identity,
+          ),
+          throwsA(coreError(CoreErrorCode.storageOpenFailed)),
+        );
+      }
+      expect(db.readAsBytesSync(), before);
+    },
+  );
+
+  test(
+    'Failed lock open releases the reservation and pins the original directory',
+    () async {
+      final target = Directory(p.join(directory.path, 'data'))..createSync();
+      final blocker = Directory(p.join(target.path, ownershipFileName))
+        ..createSync();
+      final identity = CoreStorage.inspectDirectoryIdentity(target);
+      await expectLater(
+        CoreStorage.open(dataDirectory: target),
+        throwsA(
+          isA<CoreException>()
+              .having((e) => e.code, 'code', CoreErrorCode.storageOpenFailed)
+              .having(
+                (e) => e.cleanupUnconfirmed,
+                'cleanup unconfirmed',
+                isFalse,
+              )
+              .having(
+                (e) => e.preCreationDirectoryIdentity,
+                'directory',
+                identity,
+              ),
+        ),
+      );
+      blocker.deleteSync();
+      expect(target.listSync(), isEmpty);
+      Future<CoreStorage> retry() => CoreStorage.open(
+        dataDirectory: target,
+        expectedDirectoryIdentity: identity,
+        requireAbsent: true,
+      );
+      final saved = target.renameSync('${target.path}.saved');
+      target.createSync();
+      await expectLater(
+        retry(),
+        throwsA(coreError(CoreErrorCode.storageOpenFailed)),
+      );
+      expect(target.listSync(), isEmpty);
+      target.deleteSync();
+      saved.renameSync(target.path);
+      final store = await retry();
+      await store.close();
+    },
+  );
+
   test('opening reservation rejects aliases before another executor is created', () async {
     final entered = Completer<void>();
     final release = Completer<void>();
@@ -96,7 +205,19 @@ void main() {
         ]) {
           await expectLater(
             openStorage(path),
-            throwsA(coreError(CoreErrorCode.dataDirectoryBusy)),
+            throwsA(
+              isA<CoreException>()
+                  .having(
+                    (e) => e.code,
+                    'code',
+                    CoreErrorCode.dataDirectoryBusy,
+                  )
+                  .having(
+                    (e) => e.preCreationDirectoryIdentity,
+                    'contended directory',
+                    CoreStorage.inspectDirectoryIdentity(directory),
+                  ),
+            ),
           );
         }
       } finally {

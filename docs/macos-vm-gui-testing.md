@@ -21,6 +21,51 @@ Port-menu cases needing real metadata belong to host GUI acceptance or fake
 widget tests. The earlier USB passthrough investigation below is historical;
 its failures and NOT_RUN results do not create a remaining VM hardware gate.
 
+## Automatic start and reconnect
+
+On the project Mac, use the existing private configuration for
+`Meshchan-c5cd502-Clean-20261123` from the repository root. Start here after
+a disconnect, a suspended session or a change of operator. Keep one operator
+on the desktop at a time.
+
+```bash
+CONFIG="$HOME/.config/meshchan-vm/clean/config.json"
+VM=(/opt/homebrew/bin/python3 .agents/skills/macos-vm-gui-testing/scripts/vm.py --config "$CONFIG")
+"${VM[@]}" up
+"${VM[@]}" check
+```
+
+Use the same `CONFIG` for the product runner below. Run `up` again if the
+control session expires. No temporary Terminal helper or password prompt is
+needed. The controller checks the named UTM machine, starts or resumes it
+when necessary, and waits up to 90 seconds after startup for one private IPv4
+address and SSH readiness. Address lookup and SSH probes share this deadline.
+A probe timeout starts another readiness check while time remains. Host-key,
+authentication and guest identity failures stop the attempt immediately.
+It pins the SSH host key to the original configured host even after DHCP
+changes. It checks the virtual hardware, UUID, console account and lock
+state. It never submits a login password or retries a product action.
+If a cold boot leaves the console at login, complete the guest login before
+testing. Treat identity mismatches separately from a sleeping guest.
+
+For a new installation, first verify the host key and account as described
+below. Add `utm_name` and an absolute `identity_file` to a private configuration,
+omit `credentials_file`, and dedicate a short `runtime_dir` to that guest.
+Use a dedicated local Ed25519 key (mode 0600) usable in batch mode. Install
+only its public key with the `restrict` option in the guest test account's
+authorized keys. Keep the key and configuration outside the repository and
+evidence. Anyone with the private key can run commands as that guest user.
+To revoke access, remove that exact public key entry and disconnect the master.
+
+After normal Quit, verify the release receipt and runner completion, including
+removal of the active lock. When the test desktop is idle and yours to suspend,
+preserve the login for the next run.
+
+```bash
+"${VM[@]}" disconnect
+utmctl suspend Meshchan-c5cd502-Clean-20261123
+```
+
 ## Install and configure a new guest
 
 On an Apple silicon Mac, install UTM and create an Apple-virtualized macOS VM
@@ -343,12 +388,12 @@ From the repository root, using an already built and verified app:
 ```bash
 product() {
   /opt/homebrew/bin/python3 apps/meshchan_app/tool/macos_vm/host.py \
-    --config /private/tmp/meshchan-vm/config.json \
+    --config "$CONFIG" \
     --evidence build/phase-1d6/vm-RUN_ID "$@"
 }
 scenario() {
   /opt/homebrew/bin/python3 apps/meshchan_app/tool/macos_vm/scenario.py \
-    --config /private/tmp/meshchan-vm/config.json \
+    --config "$CONFIG" \
     --evidence build/phase-1d6/vm-RUN_ID "$@"
 }
 product prepare

@@ -41,7 +41,10 @@ final class DraftQuitCoordinator {
   late final DiagnosticsModel diagnostics;
   late final ProfilesEditor profiles;
   bool auxiliaryActive = false;
-  Future<bool> leaveCurrent(LeavePrompt show) async {
+  Future<bool> leaveCurrent(
+    LeavePrompt show, {
+    bool draftVisible = true,
+  }) async {
     if (history.composing ||
         history.confirming ||
         device.composing ||
@@ -55,7 +58,11 @@ final class DraftQuitCoordinator {
         connection.deciding) {
       return _leaveConnection(show);
     }
-    return auxiliaryActive ? profiles.leave(show) : editor.leave(show);
+    if (auxiliaryActive) return profiles.leave(show);
+    // A recovered conflict can belong to a hidden draft. Let the user
+    // navigate back to inspect it before requesting a departure decision.
+    if (!draftVisible) return true;
+    return editor.leave(show);
   }
 
   // Manual Device fields remain editable while a connection write settles.
@@ -77,6 +84,10 @@ final class DraftQuitCoordinator {
   LeavePrompt? prompt;
   Future<bool>? _attempt;
   bool _closing = false;
+  bool get closing => _closing;
+  // A failed candidate still owns the shutdown barrier for these documents.
+  AppRuntime? exitRuntime;
+  AppRuntime get _owner => exitRuntime ?? runtime;
   RuntimePhase? _quitPhase;
 
   Future<bool> requestQuit() {
@@ -88,12 +99,32 @@ final class DraftQuitCoordinator {
     return attempt;
   }
 
+  Future<DraftDecision?> _beginDecision(bool auxiliary) async {
+    final state = runtime.snapshot;
+    if (state.phase != RuntimePhase.ready &&
+        !(state.scanQuarantined && !state.stopReceived)) {
+      return null;
+    }
+    return auxiliary
+        ? runtime.beginDraftDecision(
+            profiles.session,
+            target: profiles.target,
+            targetId: profiles.target == EditorTarget.profile
+                ? profiles.baseline?.id.value
+                : null,
+          )
+        : runtime.beginDraftDecision(
+            editor.documentGeneration,
+            targetId: editor.baseline?.id,
+          );
+  }
+
   Future<bool> _quit() async {
     if (_closing) {
-      final result = await runtime.shutdown();
+      final result = await _owner.shutdown();
       return _verifyExit(result);
     }
-    final quitPhase = runtime.snapshot.phase;
+    final quitPhase = _owner.snapshot.phase;
     final connection = device.connectionEditor;
     if (connection.confirming ||
         connection.deciding ||
@@ -136,40 +167,37 @@ final class DraftQuitCoordinator {
         final show = prompt;
         if (show == null || !await _leaveConnection(show)) return false;
       }
-      // Early startup has no document/context to wait for and owns no edits.
-      final state = runtime.snapshot;
-      if (state.phase == RuntimePhase.ready ||
-          (state.scanQuarantined && !state.stopReceived)) {
-        decision = auxiliaryActive
-            ? await runtime.beginDraftDecision(
-                profiles.session,
-                target: profiles.target,
-                targetId: profiles.target == EditorTarget.profile
-                    ? profiles.baseline?.id.value
-                    : null,
-              )
-            : await runtime.beginDraftDecision(
-                editor.documentGeneration,
-                targetId: editor.baseline?.id,
-              );
-      }
+      final active = auxiliaryActive;
+      decision = await _beginDecision(active);
       // Close a pre-writer panel before any dirty-document modal. Accepted
       // summary/pre-IO remains owned until it actually settles.
       if (output.job?.writerAdmitted != true) await output.drain();
-      if (auxiliaryActive ? profiles.needsDecision : editor.needsDecision) {
-        final show = prompt;
-        if (show == null ||
-            !(auxiliaryActive
-                ? await profiles.leave(show, decision: decision)
-                : await editor.leave(show, decision: decision))) {
-          return false;
+      // Recovery can leave another document awaiting review offscreen.
+      // Keep admission paused for unknown results, which cannot be saved.
+      for (final auxiliary in [active, !active]) {
+        if (!(auxiliary ? profiles.needsDecision : editor.needsDecision)) {
+          continue;
         }
+        final show = prompt;
+        if (show == null) return false;
+        final unknown = auxiliary ? profiles.unknown : editor.unknown;
+        if (!unknown && auxiliary != active && decision != null) {
+          // A Save permit belongs to exactly one document.
+          await runtime.endDraftDecision(decision);
+          decision = null;
+          decision = await _beginDecision(auxiliary);
+        }
+        final permit = unknown ? null : decision;
+        final resolved = auxiliary
+            ? await profiles.leave(show, decision: permit)
+            : await editor.leave(show, decision: permit);
+        if (!resolved) return false;
       }
       if (device.composing) return false;
       _closing = true;
       _quitPhase = quitPhase;
       output.stop();
-      final closing = runtime.shutdown(); // Save irreversible intent first.
+      final closing = _owner.shutdown(); // Save irreversible intent first.
       afterShutdownIntent?.call();
       allowed = await _verifyExit(await closing);
       return allowed;

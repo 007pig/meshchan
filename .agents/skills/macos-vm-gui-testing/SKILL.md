@@ -11,6 +11,17 @@ with the intended signed app and an owned fixture. For executor readiness,
 host-input isolation or a standalone IME check, use the TextEdit probes.
 Choose the scenario that exercises the requested behavior.
 
+## Start the configured test guest
+
+On the project Mac, use the [key-based startup procedure](../../../docs/macos-vm-gui-testing.md#automatic-start-and-reconnect)
+before requesting manual help. Prefer the existing private clean-guest
+configuration. Start or resume that guest, verify the unlocked console and use
+the same configuration for the product runner. An expired session alone needs
+no human login. Allow the controller its 90-second readiness window. It retries
+temporary address and SSH probe timeouts. Stop on identity or authentication
+failure and check the configuration. Never copy credentials from another guest.
+A locked console or a changed host key needs separate verification.
+
 ## Keep input inside the guest
 
 - Use [the VM controller](scripts/vm.py) over SSH/SCP for guest key and pointer
@@ -64,6 +75,8 @@ blocked checks. Preserve evidence from incomplete runs. Use the
 [recovery procedure](../../../docs/macos-vm-gui-testing.md#stop-recover-and-revoke)
 to stop the owned runner if needed and disconnect at the end. After a reboot,
 recheck guest identity, desktop state and process ownership before starting a
-new run. Archive a stale lock only after confirming its runner and product
+new run. When the guest was idle before this task, preserve its logged-in session
+by suspending it after normal product exit, runner cleanup and disconnect.
+Archive a stale lock only after confirming its runner and product
 process have exited. Treat a reboot or forced stop without a normal shutdown
 receipt as an interrupted run.

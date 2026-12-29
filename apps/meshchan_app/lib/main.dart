@@ -18,6 +18,8 @@ import 'platform_probe.dart';
 import 'probe_request.dart';
 import 'launch_configuration.dart';
 import 'runtime/controller.dart';
+import 'runtime/recovery.dart';
+import 'runtime/recovery_factory.dart';
 import 'runtime/protocol.dart';
 import 'runtime/verification.dart';
 
@@ -135,23 +137,35 @@ void main(List<String> arguments) {
         const {'quit-starting', 'hold-startup'}.contains(config.verification)
         ? Completer<void>()
         : null;
+    final discovery = BleDiscoveryOwner(bleBackend);
+    Future<String> resolve() async {
+      if (directoryGate != null) await directoryGate.future;
+      if (config.directory != null) return config.directory!;
+      final facts = await const MethodChannel('org.meshchan.host/platform')
+          .invokeMapMethod<String, Object?>('directoryFacts');
+      final path = facts?['cliCompatibilityTarget'];
+      if (path is! String) {
+        throw const FormatException('Directory resolution failed.');
+      }
+      LaunchConfiguration.validateDirectory(path);
+      return path;
+    }
+
+    final factory = RuntimeRecoveryFactory(
+      resolve: resolve,
+      bootstrap: bootstrap,
+      discovery: discovery,
+    );
     final runtime = RuntimeController(
-      bleDiscovery: BleDiscoveryOwner(bleBackend),
+      bleDiscovery: discovery,
       prepareForResources: bootstrap.prepare,
-      resolveDirectory: () async {
-        if (directoryGate != null) await directoryGate.future;
-        if (config.directory != null) return config.directory!;
-        final facts = await const MethodChannel('org.meshchan.host/platform')
-            .invokeMapMethod<String, Object?>('directoryFacts');
-        final path = facts?['cliCompatibilityTarget'];
-        if (path is! String) {
-          throw const FormatException('Directory resolution failed.');
-        }
-        LaunchConfiguration.validateDirectory(path);
-        return path;
-      },
+      resolveDirectory: config.mode == LaunchMode.normal
+          ? factory.initialDirectory
+          : resolve,
       fixtureWrites: config.verification == 'write',
     );
+    RuntimeRecovery? recovery;
+    RuntimeController current() => recovery?.owner ?? runtime;
     if (config.verifyPassiveBle) {
       recordBleFacts('registered');
       bleVerification = runtime.changes.listen((snapshot) {
@@ -171,6 +185,7 @@ void main(List<String> arguments) {
         }
       },
       afterRelease: (result, quitPhase) async {
+        final runtime = current();
         if (reportedShutdown) return;
         if (config.verifyPassiveBle) {
           await bleVerification?.cancel();
@@ -201,6 +216,14 @@ void main(List<String> arguments) {
         }
       },
     );
+    if (config.mode == LaunchMode.normal) {
+      recovery = RuntimeRecovery(
+        runtime,
+        quitCoordinator,
+        permitted: factory.permitted,
+        create: factory.create,
+      );
+    }
     final desktopCommands = DesktopCommands();
     desktopCommands.addListener(() {
       unawaited(
@@ -215,8 +238,8 @@ void main(List<String> arguments) {
     });
     // Flush an AppKit quit received before Dart's handler was installed.
     _installQuit(
-      quitCoordinator.requestQuit,
-      onFailure: runtime.reportHostFailure,
+      recovery?.requestQuit ?? quitCoordinator.requestQuit,
+      onFailure: () => current().reportHostFailure(),
       commands: desktopCommands,
     );
     if (config.verification == 'quit-starting') {
@@ -286,6 +309,7 @@ void main(List<String> arguments) {
           runtime: runtime,
           quitCoordinator: quitCoordinator,
           desktopCommands: desktopCommands,
+          recovery: recovery,
         ),
       );
     }

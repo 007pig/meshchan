@@ -1,4 +1,8 @@
+import 'dart:async';
 import 'dart:io';
+
+import 'package:meshchan_app/runtime/recovery.dart';
+
 import 'dart:isolate';
 
 import 'package:flutter/widgets.dart';
@@ -62,122 +66,207 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Lost Save reply retains the edit through real owner retirement',
-    (tester) async {
-      final dir = Directory.systemTemp.createTempSync('meshchan-draft-fault-');
-      late final ReceivePort observation;
-      final events = <Object?>[];
-      late final RuntimeController runtime;
-      tester.view.physicalSize = const Size(1100, 850);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.runAsync(() async {
-        observation = ReceivePort();
-        observation.listen(events.add);
-        runtime = RuntimeController(
-          resolveDirectory: () async => dir.path,
-          entry: _holdSave(observation.sendPort),
+  for (final discard in [false, true]) {
+    testWidgets(
+      discard
+          ? 'Discard before recovery keeps the committed draft through Quit'
+          : 'Lost Save reply retains the edit through real owner retirement',
+      (tester) async {
+        final dir = Directory.systemTemp.createTempSync(
+          'meshchan-draft-fault-',
         );
-        await runtime.start();
-      });
-      final ui = ConnectionUi(tester, runtime);
-      final editor = ui.quit.editor;
-      await ui.until(() => events.isNotEmpty);
-      final control = events.single as SendPort;
-      addTearDown(() async {
-        control.send(_Control.deliver);
-        if (runtime.openPortCount != 0) await runtime.shutdown();
-        observation.close();
-        if (runtime.retirement.canReplace) dir.deleteSync(recursive: true);
-      });
-      final seed = (await tester.runAsync(
-        () => runtime.saveDraft(title: 'Example', body: 'original'),
-      ))!;
-      await tester.pumpWidget(
-        MeshchanApp(
-          runtime: runtime,
-          quitCoordinator: ui.quit,
-          desktopCommands: ui.commands,
-          probe: (_) => throw StateError('Unexpected probe'),
-        ),
-      );
-      await ui.until(
-        () => editor.items.isNotEmpty && runtime.pendingCount == 0,
-      );
-      await ui.click(find.byKey(ValueKey(seed.id)));
-      await ui.until(() => editor.baseline != null);
-      expect(editor.baseline!.revision, 1);
-      const body = 'submitted\r\n';
-      const local = 'newer edit';
-      editor.body.text = body;
-      final saving = editor.save();
-      await ui.until(() => events.contains('committed'));
-      editor.body.text = local;
-      await tester.runAsync(() async {
-        runtime.reportHostFailure();
-        runtime.shutdown().ignore();
-      });
-      expect(ui.commands.canSave, isFalse);
-      expect(runtime.retirement.canReplace, isFalse);
-      await ui.until(() => events.contains('closed') && editor.unknown);
-      expect(await saving, isFalse);
-      expect(runtime.retirement.pendingWrites, hasLength(1));
-      final review = runtime.retirement.pendingWrites.single;
-      expect(review.kind, WriteKind.draft);
-      expect(review.revision, 1);
-      expect(review.objectId, seed.id);
-      expect(runtime.retirement.canReplace, isFalse);
-      for (final size in [const Size(1100, 850), const Size(800, 600)]) {
-        tester.view.physicalSize = size;
-        await tester.pumpAndSettle();
-        final status = find.textContaining('Pending writes need verification.');
-        expect(status.hitTestable(), findsOneWidget);
-        expect(
-          tester.getBottomLeft(status).dy,
-          lessThan(tester.getTopLeft(find.text('New')).dy),
+        late final ReceivePort observation;
+        final events = <Object?>[];
+        late final RuntimeController runtime;
+        tester.view.physicalSize = const Size(1100, 850);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.runAsync(() async {
+          observation = ReceivePort();
+          observation.listen(events.add);
+          runtime = RuntimeController(
+            resolveDirectory: () async => dir.path,
+            entry: _holdSave(observation.sendPort),
+          );
+          await runtime.start();
+        });
+        final ui = ConnectionUi(tester, runtime);
+        final editor = ui.quit.editor;
+        final generations = [runtime];
+        final startGate = Completer<void>();
+        final recovery = RuntimeRecovery(
+          runtime,
+          ui.quit,
+          permitted: () => true,
+          create: (prior) {
+            final next = RuntimeController(
+              prepareForResources: () => startGate.future,
+              resolveDirectory: () async => dir.path,
+              expectedIdentity: prior.storeIdentity!,
+              inheritedCommands: prior.retirement.commands,
+            );
+            generations.add(next);
+            return next;
+          },
         );
-        expect(find.text('Save/delete result unknown'), findsOneWidget);
-        expect(tester.takeException(), isNull);
-      }
-      expect(await ui.commands.invoke('save'), isFalse);
-      control.send(_Control.deliver);
-      await ui.until(() => runtime.retirement.canReplace && events.length == 4);
-      expect(events.last, (
-        opens: 1,
-        updates: 1,
-        shutdowns: 1,
-        reports: 1,
-        acks: 1,
-        deviceRequests: 0,
-      ));
-      expect(find.textContaining('Local resources released.'), findsOneWidget);
-      expect(find.text('Storage ready'), findsNothing);
-      expect(editor.baseline!.revision, 1);
-      expect(editor.uncertainSave!.body == body, isTrue);
-      expect(editor.body.text == local, isTrue);
-      expect(editor.unknown, isTrue);
-      expect(editor.dirty, isTrue);
-      expect(runtime.retirement.pendingWrites, hasLength(1));
-      expect(runtime.retirement.writersSettled, isTrue);
-      expect(runtime.retirement.commands.restricted, isFalse);
-      expect(runtime.pendingCount, 0);
-      expect(runtime.openPortCount, 0);
-      await ui.unmount();
-      await tester.runAsync(() async {
-        final reader = await CoreStorage.open(dataDirectory: dir);
-        try {
-          final saved = await reader.drafts.read(LocalId(seed.id));
-          expect(saved.revision, 2);
-          expect(saved.body == body, isTrue);
-          expect((await reader.history.query()).items, isEmpty);
-        } finally {
-          await reader.close();
+        await ui.until(() => events.isNotEmpty);
+        final control = events.single as SendPort;
+        addTearDown(() async {
+          control.send(_Control.deliver);
+          if (runtime.openPortCount != 0) await runtime.shutdown();
+          observation.close();
+          if (runtime.retirement.canReplace) dir.deleteSync(recursive: true);
+        });
+        final seed = (await tester.runAsync(
+          () => runtime.saveDraft(title: 'Example', body: 'original'),
+        ))!;
+        await tester.pumpWidget(
+          MeshchanApp(
+            runtime: runtime,
+            recovery: recovery,
+            quitCoordinator: ui.quit,
+            desktopCommands: ui.commands,
+            probe: (_) => throw StateError('Unexpected probe'),
+          ),
+        );
+        await ui.until(
+          () => editor.items.isNotEmpty && runtime.pendingCount == 0,
+        );
+        await ui.click(find.byKey(ValueKey(seed.id)));
+        await ui.until(() => editor.baseline != null);
+        expect(editor.baseline!.revision, 1);
+        const body = 'submitted\r\n';
+        const local = 'newer edit';
+        editor.body.text = body;
+        final saving = editor.save();
+        await ui.until(() => events.contains('committed'));
+        editor.body.text = local;
+        await tester.runAsync(() async {
+          runtime.reportHostFailure();
+          // The application observer owns fault retirement.
+        });
+        expect(ui.commands.canSave, isFalse);
+        expect(runtime.retirement.canReplace, isFalse);
+        await ui.until(() => events.contains('closed') && editor.unknown);
+        expect(await saving, isFalse);
+        expect(runtime.retirement.pendingWrites, hasLength(1));
+        final review = runtime.retirement.pendingWrites.single;
+        expect(review.kind, WriteKind.draft);
+        expect(review.revision, 1);
+        expect(review.objectId, seed.id);
+        expect(runtime.retirement.canReplace, isFalse);
+        for (final size in [const Size(1100, 850), const Size(800, 600)]) {
+          tester.view.physicalSize = size;
+          await tester.pumpAndSettle();
+          final status = find.textContaining(
+            'Pending writes need verification.',
+          );
+          expect(status.hitTestable(), findsOneWidget);
+          expect(
+            tester.getBottomLeft(status).dy,
+            lessThan(tester.getTopLeft(find.text('New')).dy),
+          );
+          expect(find.text('Save/delete result unknown'), findsOneWidget);
+          expect(tester.takeException(), isNull);
         }
-      });
-    },
-  );
+        expect(await ui.commands.invoke('save'), isFalse);
+        control.send(_Control.deliver);
+        await ui.until(
+          () => runtime.retirement.canReplace && events.length == 4,
+        );
+        expect(events.last, (
+          opens: 1,
+          updates: 1,
+          shutdowns: 1,
+          reports: 1,
+          acks: 1,
+          deviceRequests: 0,
+        ));
+        expect(
+          find.textContaining('Local resources released.'),
+          findsOneWidget,
+        );
+        expect(find.text('Storage ready'), findsNothing);
+        expect(editor.baseline!.revision, 1);
+        expect(editor.uncertainSave!.body == body, isTrue);
+        expect(editor.body.text == local, isTrue);
+        expect(editor.unknown, isTrue);
+        expect(editor.dirty, isTrue);
+        expect(runtime.retirement.pendingWrites, hasLength(1));
+        expect(runtime.retirement.writersSettled, isTrue);
+        expect(runtime.retirement.commands.restricted, isFalse);
+        expect(runtime.pendingCount, 0);
+        expect(runtime.openPortCount, 0);
+        expect(generations, hasLength(1));
+        if (discard) {
+          await ui.click(find.text('Device').first);
+          await tester.pumpAndSettle();
+          await ui.click(find.text('Discard'));
+          await tester.pumpAndSettle();
+          expect(editor.body.text, 'original');
+        }
+        await ui.click(find.text('Recover runtime'));
+        await ui.until(() => generations.length == 2);
+        final one = recovery.recover(runtime.generation);
+        expect(identical(one, recovery.recover(runtime.generation)), isTrue);
+        expect(await recovery.requestQuit(), isFalse);
+        const latest = '中文  \n';
+        if (!discard) editor.body.text = latest;
+        startGate.complete();
+        await ui.until(() => !recovery.busy);
+        expect(await one, isTrue, reason: recovery.failure);
+        expect(generations, hasLength(2));
+        expect(recovery.owner.openPortCount, 3);
+        expect(recovery.owner.snapshot.owner, OwnerFact.held);
+        expect(recovery.documents.history.page!.items, isEmpty);
+        expect(recovery.owner.connections.phase, ConnectionPhase.manual);
+        final recovered = recovery.documents.editor;
+        expect(recovered.baseline!.revision, 2);
+        expect(recovered.baseline!.body == body, isTrue);
+        if (discard) {
+          expect(recovered.body.text, body);
+          expect(recovered.needsDecision, isFalse);
+        } else {
+          expect(recovered.body.text == latest, isTrue);
+          expect(recovered.dirty, isTrue);
+          expect(recovered.unknown, isFalse);
+          expect(ui.commands.canSave, isTrue);
+          expect(await recovery.recover(runtime.generation), isFalse);
+          final save = ui.commands.invoke('save');
+          await ui.until(() => recovered.baseline?.revision == 3);
+          expect(await save, isTrue);
+          final second = recovery.owner;
+          second.reportHostFailure();
+          await ui.until(() => recovery.canRecover);
+          await ui.click(find.text('Recover runtime'));
+          await ui.until(() => !recovery.busy);
+          expect(generations, hasLength(3));
+          expect(second.openPortCount, 0);
+          expect(recovery.documents.editor.baseline?.revision, 3);
+          expect(recovery.documents.editor.body.text == latest, isTrue);
+        }
+        final exiting = recovery.requestQuit();
+        expect(identical(exiting, recovery.requestQuit()), isTrue);
+        await ui.until(() => recovery.owner.openPortCount == 0);
+        expect(await exiting, isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+        recovery.documents.disposeEditors();
+        ui.commands.dispose();
+        await tester.runAsync(() async {
+          final reader = await CoreStorage.open(dataDirectory: dir);
+          try {
+            final saved = await reader.drafts.read(LocalId(seed.id));
+            expect(saved.revision, discard ? 2 : 3);
+            expect(saved.body, discard ? body : latest);
+            expect((await reader.history.query()).items, isEmpty);
+          } finally {
+            await reader.close();
+          }
+        });
+      },
+    );
+  }
 
   test('product CRUD uses one real worker, revisions, cursor, scoped quit save and drain', () async {
     final dir = Directory.systemTemp.createTempSync('meshchan-draft-worker-');

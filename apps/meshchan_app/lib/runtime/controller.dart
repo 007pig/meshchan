@@ -98,6 +98,9 @@ final class RuntimeController implements AppRuntime {
     this.fixtureWrites = false,
     this.entry = runtimeWorkerEntry,
     this.inheritedCommands,
+    this.expectedIdentity,
+    this.expectedDirectoryIdentity,
+    this.requireAbsent = false,
     this.spawn,
     this.deadline = const Duration(seconds: 30),
     BleDiscoveryOwner? bleDiscovery,
@@ -116,6 +119,16 @@ final class RuntimeController implements AppRuntime {
   }
   @override
   late final connections = ConnectionSession._(this);
+  final String? expectedIdentity;
+  final String? expectedDirectoryIdentity;
+  final bool requireAbsent;
+  // Startup can settle after the host deadline. Keep storage evidence
+  // separate from the first error shown to the user.
+  RuntimeFault? _openFailure;
+  RuntimeFault? get openFailure => _openFailure;
+  MaintenanceSnapshot? _latestMaintenance;
+  String? _storeIdentity;
+  String? get storeIdentity => _storeIdentity ?? expectedIdentity;
   final CommandHandoff? inheritedCommands;
   late CommandHandoff _commandsAtRisk = CommandHandoff(
     generation,
@@ -673,6 +686,9 @@ final class RuntimeController implements AppRuntime {
             fixtureWrites: fixtureWrites,
             bleBridge: _bleBroker?.endpoint,
             inheritedCommands: inheritedCommands,
+            expectedIdentity: expectedIdentity,
+            expectedDirectoryIdentity: expectedDirectoryIdentity,
+            requireAbsent: requireAbsent,
           );
           await (spawn?.call(bootstrap, errors.sendPort, exits.sendPort) ??
               Isolate.spawn(
@@ -741,7 +757,11 @@ final class RuntimeController implements AppRuntime {
           return;
         }
         _lastSequence = value.sequence;
-        if (value.owner == OwnerFact.held) _everHeld = true;
+        _observeStorage(value);
+        if (value.owner == OwnerFact.held) {
+          _storeIdentity ??= event.storeIdentity;
+          _everHeld = true;
+        }
         if (value.storage == StorageState.closeUnconfirmed ||
             value.owner == OwnerFact.unknown &&
                 value.error?.cleanupUnconfirmed == true) {
@@ -759,6 +779,19 @@ final class RuntimeController implements AppRuntime {
         if (!_terminalFault) {
           _observeRegistration(value.operation);
           _observeMaintenance(value.maintenanceAction);
+          // Scan cleanup can still settle, and an unfinished diagnostic must
+          // remain cancelable. Shutdown owns its own release report.
+          if ((value.phase == RuntimePhase.fault ||
+                  value.phase == RuntimePhase.busy) &&
+              !value.scanQuarantined &&
+              value.operation?.done != false &&
+              !_stopIntent) {
+            _fail(
+              value.error?.host ?? CoordinationFault.workerFailed,
+              workerFault: value,
+            );
+            return;
+          }
           _project(value);
         } else {
           _mergeSettlement(value);
@@ -855,6 +888,7 @@ final class RuntimeController implements AppRuntime {
           return;
         }
         if (!_validRelease(receipt)) return;
+        _observeStorage(receipt);
         _released = true;
         _knownOwner = receipt.owner;
         _retireBle(peerLost: false);
@@ -924,6 +958,24 @@ final class RuntimeController implements AppRuntime {
         prior.released &&
         _snapshot.checkCleanup == null &&
         _advancesDeviceLease(check.lease);
+  }
+
+  // Only sequence-checked snapshots and validated release receipts reach here.
+  void _observeStorage(RuntimeSnapshot value) {
+    final error = value.error;
+    if (!_everHeld &&
+        value.owner == OwnerFact.none &&
+        error != null &&
+        !error.cleanupUnconfirmed &&
+        (error.databaseCreationNotStarted ||
+            error.failedOpenIdentity != null)) {
+      _openFailure ??= error;
+    }
+    final report = value.maintenance;
+    if (report != null &&
+        report.revision >= (_latestMaintenance?.revision ?? 0)) {
+      _latestMaintenance = report;
+    }
   }
 
   // A later sequence may settle cleanup but cannot change a displayed result.
@@ -1133,7 +1185,7 @@ final class RuntimeController implements AppRuntime {
     _snapshot = RuntimeSnapshot(
       generation: generation,
       sequence: value.sequence,
-      phase: retainFault ? RuntimePhase.fault : release?.phase ?? value.phase,
+      phase: retainFault ? _snapshot.phase : release?.phase ?? value.phase,
       owner: _workerExited && !_released ? OwnerFact.unknown : owner,
       storage: ownerHeld
           ? StorageState.open
@@ -1153,7 +1205,7 @@ final class RuntimeController implements AppRuntime {
       admissionPaused: release != null || retainFault || value.admissionPaused,
       workerExited: _workerExited,
       error: _terminalFault ? _snapshot.error : value.error,
-      maintenance: value.maintenance,
+      maintenance: _latestMaintenance ?? value.maintenance,
       operation: lateOperation ?? value.operation,
       deviceCheck: lateCheck ?? value.deviceCheck,
       // Bind the first late Check to its child without changing a previously
@@ -1181,7 +1233,11 @@ final class RuntimeController implements AppRuntime {
     }
   }
 
-  void _fail(CoordinationFault fault, {bool creationRejected = false}) {
+  void _fail(
+    CoordinationFault fault, {
+    bool creationRejected = false,
+    RuntimeSnapshot? workerFault,
+  }) {
     if (_disposed || (_terminalFault && !creationRejected)) return;
     assert(!creationRejected || !_workerMayOwnResources);
     _terminalFault = true;
@@ -1189,7 +1245,10 @@ final class RuntimeController implements AppRuntime {
     _expiry?.cancel();
     _review = null;
     _reviewKey = null;
-    _knownOwner = OwnerFact.unknown;
+    // A Worker can report that open failed before acquiring storage.
+    // That observation does not replace the required shutdown receipt.
+    if (workerFault != null) _snapshot = workerFault;
+    _knownOwner = workerFault?.owner ?? OwnerFact.unknown;
     connections._retire();
     _retireBle(peerLost: true);
     if (_bleRequest?.lease == null) _bleRequest = null;
@@ -1214,12 +1273,12 @@ final class RuntimeController implements AppRuntime {
     _snapshot = RuntimeSnapshot(
       generation: generation,
       sequence: _snapshot.sequence,
-      phase: RuntimePhase.fault,
+      phase: workerFault?.phase ?? RuntimePhase.fault,
       owner: !_workerMayOwnResources
           ? OwnerFact.none
           : _released
           ? _snapshot.owner
-          : OwnerFact.unknown,
+          : _knownOwner,
       storage: _snapshot.storage,
       gate: _snapshot.gate,
       restrictions: {..._snapshot.restrictions, DeviceRestriction.stopped},
@@ -1229,7 +1288,9 @@ final class RuntimeController implements AppRuntime {
       stopApplied: _snapshot.stopApplied,
       admissionPaused: true,
       workerExited: _workerExited,
-      error: error,
+      // Preserve the reported cause without treating it as the outcome of
+      // any in-flight request whose reply was lost.
+      error: workerFault?.error ?? error,
       maintenance: _snapshot.maintenance,
       operation: _snapshot.operation,
       deviceCheck: _snapshot.deviceCheck,

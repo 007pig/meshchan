@@ -28,7 +28,9 @@
 
 - Use the existing VM for hardware-free GUI tests, including native Pinyin,
   navigation and offline Save/Quit. Read the [VM skill](.agents/skills/macos-vm-gui-testing/SKILL.md)
-  before running guest UI or host-input isolation checks. If the VM is blocked,
+  before running guest UI or host-input isolation checks. Try the
+  [automatic start and reconnect procedure](docs/macos-vm-gui-testing.md#automatic-start-and-reconnect)
+  before requesting manual help. If the VM is blocked,
   report the cause and continue independent work without a host GUI fallback.
 - Run real USB/serial acceptance on the host Mac, including native port
   enumeration, device checks, Cancel/cleanup and quit with active hardware.

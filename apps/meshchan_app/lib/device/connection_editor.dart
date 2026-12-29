@@ -5,8 +5,11 @@ import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart' show CompanionTransportKind;
 
 import '../drafts/editor.dart';
+import '../profiles/write_review.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
+
+part 'connection_recovery.dart';
 
 // The management list and switch picker must identify the same row alike.
 const savedConnectionPageSize = 3;
@@ -70,6 +73,11 @@ final class ConnectionEditor extends ChangeNotifier {
   String? notice;
   LocalId? saved;
   Object? _initial;
+  ({LocalId? id, ConnectionContent? content, Object signature})? _intent;
+  String? review;
+  ReviewSource? reviewSource;
+  SavedConnection? stored;
+  bool recoveredCatalog = false;
   Object get _signature =>
       (kind, name.text, path.text, host.text, port.text, hint.text);
   bool get dirty => editing && _signature != _initial;
@@ -90,6 +98,7 @@ final class ConnectionEditor extends ChangeNotifier {
     String? manualPort,
   }) {
     if (!available || editing || composing) return;
+    review = null;
     baseline = row;
     final content = row?.content;
     kind = type;
@@ -299,6 +308,10 @@ final class ConnectionEditor extends ChangeNotifier {
     final completion = Completer<bool>();
     _write = completion.future;
     final submitted = _signature;
+    reviewSource = null;
+    _unknownAcknowledged = false;
+    _intent = (id: id, content: content, signature: submitted);
+    review = null;
     ++_read;
     loading = false;
     saved = null;
@@ -331,6 +344,7 @@ final class ConnectionEditor extends ChangeNotifier {
       _write = null;
       completion.complete(success);
       if (!unknown) {
+        _intent = null;
         if (quitting) {
           _reloadOnCancel = true;
         } else {
@@ -359,7 +373,14 @@ final class ConnectionEditor extends ChangeNotifier {
         }
         if (choice == LeaveChoice.save) return await _save() && !editing;
         // Discard acknowledges the warning without making retries safe.
-        if (unknown) _unknownAcknowledged = true;
+        if (unknown && review != null) {
+          unknown = false;
+          review = null;
+          reviewSource = null;
+          _intent = null;
+        } else if (unknown) {
+          _unknownAcknowledged = true;
+        }
       }
       editing = false;
       if (!unknown) notice = null;

@@ -42,6 +42,14 @@ SQL executor or lock bypass. The internal `StorageHandle.useDatabase` admits wor
 only while open and tracks each returned Future through all queries/transactions.
 Later package services must use that seam and must not retain its database.
 
+For an explicit recovery, pass the previously observed store identity to
+`CoreStorage.open` as `expectedIdentity`. It includes device, inode and
+creation metadata for the directory and database. Linux uses `statx` birth
+time. Darwin uses birth time and the file generation number. When creation
+metadata is unavailable, an ordinary open remains possible but a pinned
+reopen fails. This check assumes a cooperating local filesystem. A replacement
+with identical allocation and creation metadata cannot be distinguished.
+
 Core creates the native executor on the calling isolate **after** ownership and
 preflight. No background SQL isolate or read pool is created. Core closes every
 executor it creates or accepts through internal test hooks. Open waits for schema

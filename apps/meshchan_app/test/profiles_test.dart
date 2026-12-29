@@ -732,6 +732,138 @@ void main() {
     );
   }
 
+  for (final restore in [false, true]) {
+    test(
+      'Unresolved recovery preserves ${restore ? "Restore" : "Discard"} across another fault',
+      () async {
+        ProfilesEditor editor(AppRuntime runtime) {
+          final e = ProfilesEditor(runtime, invalidatePreview: () {});
+          addTearDown(e.dispose);
+          return e;
+        }
+
+        final first = editor(
+          SettingsFaultRuntime()
+            ..badRead = false
+            ..loseRestore = restore
+            ..loseSave = !restore
+            ..settings = AppSettings(diagnosticHistoryLimit: 700),
+        );
+        await first.openSettings(discard);
+        if (restore) {
+          expect(await first.restore(), isFalse);
+        } else {
+          first.history.text = '357';
+          expect(await first.save(), isFalse);
+          expect(await first.leave(discard), isTrue);
+        }
+        final conflict = editor(
+          ProfileRuntime()..settings = AppSettings(diagnosticHistoryLimit: 800),
+        );
+        await conflict.recoverFrom(first);
+        conflict.captureFrom(first);
+        expect(conflict.unknown, isTrue);
+        expect(conflict.history.text, '700');
+        final verified = editor(
+          ProfileRuntime()
+            ..settings = AppSettings(
+              diagnosticHistoryLimit: restore ? 1000 : 357,
+            ),
+        );
+        await verified.recoverFrom(conflict);
+        verified.captureFrom(conflict);
+        expect(verified.history.text, restore ? '1000' : '357');
+        expect(verified.needsDecision, isFalse);
+
+        // An edit before publication supersedes the earlier decision.
+        conflict.history.text = '850';
+        conflict.history.text = '700';
+        verified.captureFrom(conflict);
+        expect(verified.history.text, '700');
+        expect(verified.dirty, isTrue);
+      },
+    );
+  }
+
+  for (final committed in [false, true]) {
+    test('Lost Restore with preexisting edits, committed=$committed', () async {
+      final old = SettingsFaultRuntime()
+        ..badRead = false
+        ..loseRestore = true
+        ..settings = AppSettings(diagnosticHistoryLimit: 700);
+      final source = ProfilesEditor(old, invalidatePreview: () {});
+      addTearDown(source.dispose);
+      await source.openSettings(discard);
+      source.history.text = 'unfinished';
+      expect(await source.restore(), isFalse);
+      final next = ProfileRuntime()
+        ..settings = committed ? AppSettings() : old.settings;
+      final editor = ProfilesEditor(next, invalidatePreview: () {});
+      addTearDown(editor.dispose);
+      await editor.recoverFrom(source);
+      expect(editor.history.text, committed ? '1000' : 'unfinished');
+      expect(editor.needsDecision, !committed);
+    });
+  }
+
+  testWidgets('Inspect same-name presets without resolving a lost create', (
+    tester,
+  ) async {
+    final old = ProfileRuntime()
+      ..onSave = (_, _) async =>
+          throw const RuntimeFault(host: CoordinationFault.requestUnknown);
+    final source = ProfilesEditor(old, invalidatePreview: () {});
+    addTearDown(source.dispose);
+    await source.newProfile(discard);
+    fill(source, DiagnosticOperation.ping);
+    source.name.text = 'Radio';
+    expect(await source.save(), isFalse);
+    source.name.text = 'Later edit';
+    final runtime = ProfileRuntime();
+    for (final hint in ['north', 'south']) {
+      await runtime.saveProfile(
+        fixtureProfile(DiagnosticOperation.ping, name: 'Radio', hint: hint),
+        session: 1,
+      );
+    }
+    final editor = ProfilesEditor(runtime, invalidatePreview: () {});
+    final preview = ParameterPreview(runtime);
+    addTearDown(editor.dispose);
+    addTearDown(preview.dispose);
+    await editor.recoverFrom(source);
+    final signature = editor.signature;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ProfilesView(editor: editor, preview: preview, prompt: discard),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final row in runtime.records.values) {
+      final tile = find.byKey(ValueKey(row.id.value));
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(find.text('Saved preset'), findsOneWidget);
+      expect(find.textContaining('Hint: ${row.portHint}'), findsOneWidget);
+      expect(find.textContaining('responseTimeoutSeconds: 4'), findsOneWidget);
+      expect(
+        find.textContaining(row.id.value).evaluate().length,
+        greaterThan(1),
+      );
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expect(editor.signature, signature);
+      expect(editor.name.text, 'Later edit');
+      expect(editor.unknown, isTrue);
+      expect(editor.baseline, isNull);
+      expect(await editor.save(), isFalse);
+    }
+    expect(runtime.writes, hasLength(2));
+  });
+
   for (final selector in [
     'profile type',
     'settings default',

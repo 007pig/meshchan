@@ -16,12 +16,27 @@ enum CoreErrorCode {
 
 /// Safe default description; no original exception, stack, or user input.
 final class CoreException implements Exception {
-  const CoreException(this.code, {this.cleanupUnconfirmed = false});
+  const CoreException(
+    this.code, {
+    this.cleanupUnconfirmed = false,
+    this.preCreationDirectoryIdentity,
+    this.failedOpenIdentity,
+  });
   final CoreErrorCode code;
 
   /// Resources may still be owned. The host must not report a completed close.
   /// This flag never includes native error text or changes the primary category.
   final bool cleanupUnconfirmed;
+
+  /// This opener failed to acquire ownership or failed preflight with no
+  /// database. It never attempted creation and has no outstanding ownership.
+  /// A retry must still check database absence under its own lock.
+  final String? preCreationDirectoryIdentity;
+  bool get databaseCreationNotStarted => preCreationDirectoryIdentity != null;
+
+  /// Opaque identity observed under the original lock after failed creation.
+  /// Only for validating a retry. Never log it or treat it as ownership.
+  final String? failedOpenIdentity;
 
   @override
   String toString() =>

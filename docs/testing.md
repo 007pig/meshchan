@@ -233,6 +233,20 @@ for source manifests, observed results and remaining platform limitations.
 
 ## Application runtime (1D.3)
 
+For [manual runtime recovery](validation/phase-2e8-runtime-recovery.md),
+run the following group from `apps/meshchan_app` alongside the existing
+runtime, editor, device and BLE checks. Serialize Flutter commands sharing
+native assets. Run the full suite separately. Use the
+[configured guest](macos-vm-gui-testing.md#automatic-start-and-reconnect)
+for ordinary Release UI validation. Process checks establish persistence
+across launches. The widget and isolate checks establish in-window replacement.
+
+```bash
+flutter test --no-pub --concurrency=1 -r expanded \
+  test/{runtime_shutdown,runtime_recovery,draft_worker}_test.dart \
+  test/recovered_{draft,forms,history}_test.dart
+```
+
 The app suite now includes actual `Isolate.spawn`/public-core/SQLite tests alongside
 resource-free Widget fakes and controlled dispatcher/recording fakes. It checks
 strict launch modes and pre-bootstrap native test isolation; one application owner

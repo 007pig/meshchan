@@ -907,6 +907,7 @@ void main() {
           // lease. The shared restriction outlives the discarded switch.
           expect(device.snapshot.phase, RuntimePhase.fault);
           expect(device.snapshot.scanQuarantined, isTrue);
+          expect(fixture.runtime.retirement.fault, isNull);
           expect(device.restrictionMessage, contains('unconfirmed'));
           expect(device.switchDestination, isNull);
           expect(device.switchIdentity, isNull);

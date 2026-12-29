@@ -13,6 +13,7 @@ import 'choice.dart';
 import 'parameter_form.dart';
 import 'preview.dart';
 import 'navigation.dart';
+import 'write_review.dart';
 
 class SaveProfileIntent extends Intent {
   const SaveProfileIntent();
@@ -45,7 +46,11 @@ class _ProfilesViewState extends State<ProfilesView> {
   void initState() {
     super.initState();
     navigation = widget.navigation ?? ProfilesNavigation(e, p);
-    unawaited(e.refresh());
+    if (e.recoveredCatalog) {
+      e.recoveredCatalog = false;
+    } else {
+      unawaited(e.refresh());
+    }
   }
 
   Future<void> switchPage(int next) async {
@@ -83,6 +88,7 @@ class _ProfilesViewState extends State<ProfilesView> {
         ],
       ),
     );
+    if (!mounted) return false;
     e.confirming = false;
     e.notify();
     return result == true && generation == e.session;
@@ -171,10 +177,75 @@ class _ProfilesViewState extends State<ProfilesView> {
       ),
     ),
   );
+  Future<void> _inspectPreset(ConnectionProfile item) async {
+    final owner = e;
+    if (!owner.available || owner.locked || owner.composing) return;
+    owner.confirming = true;
+    owner.notify();
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          scrollable: true,
+          title: const Text('Saved preset'),
+          content: SelectableText(owner.presetDetails(item)),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      owner.confirming = false;
+      owner.notify();
+    }
+  }
+
+  Future<void> _review() async {
+    final owner = e;
+    if (!owner.available || owner.locked || owner.composing) return;
+    final captured = owner.signature;
+    owner.confirming = true;
+    owner.notify();
+    try {
+      final result = await reviewChanges(
+        context,
+        description: owner.reviewDetails,
+        canKeep: true,
+        canDiscard: true,
+        newCopy: owner.newCopy,
+      );
+      if (!mounted ||
+          owner != e ||
+          owner.signature != captured ||
+          result == null) {
+        return;
+      }
+      owner.confirming = false;
+      owner.resolveReview(result);
+    } finally {
+      owner.confirming = false;
+      owner.notify();
+    }
+  }
+
   Widget status() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Text(e.status),
+      if (e.review case final message?) ...[
+        Text(message),
+        if (e.unknown)
+          TextButton(
+            onPressed: e.available && !e.locked && !e.composing
+                ? _review
+                : null,
+            child: const Text('Review stored data'),
+          ),
+      ],
       if (e.notice != null) Text(e.notice!),
       if (e.readError != null)
         Text(
@@ -186,6 +257,8 @@ class _ProfilesViewState extends State<ProfilesView> {
         ),
     ],
   );
+  bool get _inspectOnly => e.unknown && e.review != null && e.newCopy;
+
   Widget profiles() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -202,14 +275,16 @@ class _ProfilesViewState extends State<ProfilesView> {
           ),
           if (e.nextCursor != null)
             TextButton(
-              onPressed: e.canOperate ? () => e.refresh(more: true) : null,
+              onPressed: e.available && !e.locked
+                  ? () => e.refresh(more: true)
+                  : null,
               child: const Text('Load more'),
             ),
         ],
       ),
       Text('${e.items.length} loaded; pages are separate snapshots'),
       SizedBox(
-        height: 130,
+        height: _inspectOnly ? 144 : 130,
         child: ListView(
           children: [
             for (final item in e.items)
@@ -218,8 +293,11 @@ class _ProfilesViewState extends State<ProfilesView> {
                 title: Text(item.name, maxLines: 1),
                 subtitle: Text('${item.operation.name} • ${item.id.value}'),
                 selected: e.baseline?.id.value == item.id.value,
+                trailing: _inspectOnly ? const Text('Inspect') : null,
                 onTap: e.canOperate
                     ? () => e.select(item.id.value, widget.prompt)
+                    : _inspectOnly && e.available && !e.locked && !e.composing
+                    ? () => _inspectPreset(item)
                     : null,
               ),
           ],
@@ -315,6 +393,7 @@ class _ProfilesViewState extends State<ProfilesView> {
       ),
     ],
   );
+
   Widget settings() => KeyedSubtree(
     key: ValueKey('settings-${e.session}'),
     child: scroll(

@@ -59,6 +59,8 @@ final class RuntimeFault implements Exception {
     this.core,
     this.host,
     this.cleanupUnconfirmed = false,
+    this.preCreationDirectoryIdentity,
+    this.failedOpenIdentity,
     this.dispatched,
   });
   final bool? dispatched;
@@ -66,6 +68,8 @@ final class RuntimeFault implements Exception {
       ? RuntimeFault(
           core: error.code,
           cleanupUnconfirmed: error.cleanupUnconfirmed,
+          preCreationDirectoryIdentity: error.preCreationDirectoryIdentity,
+          failedOpenIdentity: error.failedOpenIdentity,
         )
       : error is RuntimeFault
       ? error
@@ -73,6 +77,9 @@ final class RuntimeFault implements Exception {
   final CoreErrorCode? core;
   final CoordinationFault? host;
   final bool cleanupUnconfirmed;
+  final String? preCreationDirectoryIdentity;
+  bool get databaseCreationNotStarted => preCreationDirectoryIdentity != null;
+  final String? failedOpenIdentity;
   String get code => core?.code ?? host!.name;
   @override
   String toString() => 'RuntimeFault($code)';
@@ -384,12 +391,18 @@ final class WorkerBootstrap {
     this.fixtureWrites = false,
     this.bleBridge,
     this.inheritedCommands,
+    this.expectedIdentity,
+    this.expectedDirectoryIdentity,
+    this.requireAbsent = false,
   });
   final int generation;
   final String directory;
   final SendPort events;
   final bool fixtureWrites;
   final BleBridgeEndpoint? bleBridge;
+  final String? expectedIdentity;
+  final String? expectedDirectoryIdentity;
+  final bool requireAbsent;
   final CommandHandoff? inheritedCommands;
 }
 
@@ -544,7 +557,8 @@ final class WorkerHello extends WorkerEvent {
 }
 
 final class SnapshotEvent extends WorkerEvent {
-  const SnapshotEvent(super.generation, this.snapshot);
+  const SnapshotEvent(super.generation, this.snapshot, {this.storeIdentity});
+  final String? storeIdentity;
   final RuntimeSnapshot snapshot;
 }
 

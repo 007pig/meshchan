@@ -108,6 +108,17 @@ class ParameterForm {
   final explicit = <ParameterField>{};
   bool listenAll = true;
   List<ParameterField> get fields => fieldsFor(operation);
+  void captureFrom(ParameterForm old) {
+    operation = old.operation;
+    listenAll = old.listenAll;
+    explicit
+      ..clear()
+      ..addAll(old.explicit);
+    for (final entry in inputs.entries) {
+      entry.value.value = old.inputs[entry.key]!.value;
+    }
+  }
+
   void loadDefaults() {
     for (final c in inputs.values) {
       c.text = '';

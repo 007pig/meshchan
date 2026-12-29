@@ -250,18 +250,34 @@ void main() {
     'failure after first real CREATE rolls back DDL and version then retries',
     () async {
       var injected = false;
-      await expectLater(
-        open(
+      late final String observed;
+      try {
+        await open(
           hooks: StorageHooks(
             afterCreate: () {
               injected = true;
               throw StateError('private initialization failure');
             },
           ),
-        ),
+        );
+        fail('Expected initialization failure');
+      } on CoreException catch (error) {
+        expect(error.code, CoreErrorCode.storageOpenFailed);
+        expect(error.databaseCreationNotStarted, isFalse);
+        observed = error.failedOpenIdentity!;
+      }
+      expect(injected, isTrue);
+      expect(observed, CoreStorage.inspectIdentity(directory));
+      final file = File('${directory.path}/$databaseFileName');
+      final original = file.renameSync('${file.path}.original');
+      file.createSync();
+      await expectLater(
+        CoreStorage.open(dataDirectory: directory, expectedIdentity: observed),
         throwsA(coreError(CoreErrorCode.storageOpenFailed)),
       );
-      expect(injected, isTrue);
+      expect(file.lengthSync(), 0);
+      file.deleteSync();
+      original.renameSync(file.path);
       final raw = sqlite3.open('${directory.path}/$databaseFileName');
       try {
         expect(raw.userVersion, 0);

@@ -59,6 +59,85 @@ void main() {
     }
   }
 
+  for (final existing in [false, true]) {
+    test(
+      'Preflight distinguishes first creation from reopen, existing=$existing',
+      () async {
+        if (existing) {
+          final seed = await CoreStorage.open(dataDirectory: directory);
+          await seed.close();
+        }
+        Directory('$path-journal').createSync();
+        await expectLater(
+          CoreStorage.open(dataDirectory: directory),
+          throwsA(
+            isA<CoreException>()
+                .having((e) => e.code, 'code', CoreErrorCode.storageOpenFailed)
+                .having(
+                  (e) => e.databaseCreationNotStarted,
+                  'before creation',
+                  !existing,
+                )
+                .having(
+                  (e) => e.preCreationDirectoryIdentity,
+                  'first directory',
+                  existing
+                      ? null
+                      : CoreStorage.inspectDirectoryIdentity(directory),
+                ),
+          ),
+        );
+        expect(File(path).existsSync(), existing);
+      },
+    );
+  }
+
+  test('First creation checks the directory before writing a lock', () async {
+    final original = Directory('${directory.path}/original')..createSync();
+    final other = Directory('${directory.path}/other')..createSync();
+    final link = Link('${directory.path}/data')..createSync(original.path);
+    final target = Directory(link.path);
+    final identity = CoreStorage.inspectDirectoryIdentity(target);
+    Future<CoreStorage> retry() => CoreStorage.open(
+      dataDirectory: target,
+      expectedDirectoryIdentity: identity,
+      requireAbsent: true,
+    );
+    link.updateSync(other.path);
+    await expectLater(
+      retry(),
+      throwsA(coreError(CoreErrorCode.storageOpenFailed)),
+    );
+    expect(other.listSync(), isEmpty);
+    link.deleteSync();
+    await expectLater(
+      retry(),
+      throwsA(coreError(CoreErrorCode.storageOpenFailed)),
+    );
+    expect(target.existsSync(), isFalse);
+    link.createSync(original.path);
+    final store = await retry();
+    await store.close();
+    expect(File('${original.path}/$databaseFileName').existsSync(), isTrue);
+  });
+
+  test(
+    'First creation checks absence again under the directory lock',
+    () async {
+      final first = await CoreStorage.open(
+        dataDirectory: directory,
+        requireAbsent: true,
+      );
+      await first.close();
+      final before = bytes(path);
+      await expectLater(
+        CoreStorage.open(dataDirectory: directory, requireAbsent: true),
+        throwsA(coreError(CoreErrorCode.storageOpenFailed)),
+      );
+      expect(bytes(path), before);
+    },
+  );
+
   test('random data and all sidecars remain byte-identical', () async {
     File(path).writeAsStringSync('private content, not SQLite');
     File('$path-wal').writeAsStringSync('unrecognized private WAL');
@@ -300,6 +379,8 @@ void main() {
       fail('Expected open failure');
     } on CoreException catch (e) {
       expect(e.code, CoreErrorCode.storageOpenFailed);
+      expect(e.databaseCreationNotStarted, isFalse);
+      expect(e.failedOpenIdentity, isNull);
       expect(e.toString(), 'CoreException(storage_open_failed)');
     }
     final storage = await CoreStorage.open(dataDirectory: directory);

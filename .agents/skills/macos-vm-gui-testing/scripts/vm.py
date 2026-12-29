@@ -2,6 +2,7 @@
 """Host-side SSH orchestration. This program never emits local GUI events."""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -96,11 +97,74 @@ class VM:
         self.runtime.chmod(0o700)
         self.target = self.c['user'] + '@' + self.c['host']
         self.opts = ['-o', 'UserKnownHostsFile=' + str(known), '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlPath=' + str(self.runtime / 'ssh-control')]
+        if self.c.get('identity_file'):
+            if self.c.get('credentials_file'):
+                raise ValueError('Choose one authentication method')
+            key = Path(self.c['identity_file']).expanduser()
+            if (not key.is_absolute() or key.is_symlink() or not key.is_file()
+                    or key.stat().st_uid != os.getuid() or key.stat().st_mode & 0o077):
+                raise ValueError('Use a private identity file owned by the current user')
+            self.opts += ['-F', '/dev/null', '-i', str(key), '-o', 'IdentitiesOnly=yes',
+                          '-o', 'BatchMode=yes', '-o', 'GlobalKnownHostsFile=/dev/null',
+                          '-o', 'HostKeyAlias=' + self.c['host']]
         self.guard = ' && '.join([
             'case "$(/usr/sbin/sysctl -n hw.model)" in VirtualMac*) true;; *) false;; esac',
             'test "$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice | /usr/bin/awk -F \'"\' \'/IOPlatformUUID/ {print $(NF-1)}\')" = ' + shlex.quote(self.c['uuid']),
             'test "$(/usr/bin/stat -f %Su /dev/console)" = ' + shlex.quote(self.c['user']),
         ])
+
+    def up(self):
+        """Start or resume the configured UTM guest and check its GUI session."""
+        name = self.c.get('utm_name')
+        if (not self.c.get('identity_file') or not isinstance(name, str)
+                or not name.strip() or name.startswith('-')):
+            raise ValueError('up requires utm_name and identity_file')
+        status = call(['utmctl', 'status', name], text=True, capture_output=True,
+                      timeout=15).stdout.strip().lower()
+        if status in ('stopped', 'paused', 'suspended'):
+            call(['utmctl', 'start', name], timeout=90)
+        elif status != 'started':
+            raise ValueError('Wait for UTM to finish changing state')
+
+        # A DHCP change never changes the independently pinned host key.
+        # Only repeat readiness checks. Never retry a product job here.
+        limit = time.monotonic() + 90
+        while (remaining := limit - time.monotonic()) > 0:
+            try:
+                if self._ready(name, limit, remaining):
+                    print('Verified the guest and unlocked console')
+                    return
+            except subprocess.TimeoutExpired:
+                pass  # Only readiness probes are safe to repeat.
+            time.sleep(min(2, max(0, limit - time.monotonic())))
+        raise ValueError('UTM address or SSH service unavailable after startup')
+
+    def _ready(self, name, limit, remaining):
+        result = subprocess.run(['utmctl', 'ip-address', name], text=True,
+                                capture_output=True, timeout=min(10, remaining))
+        addresses = [line for line in result.stdout.splitlines()
+                     if re.fullmatch(r'[0-9.]+', line)]
+        if not result.returncode and len(addresses) == 1:
+            address = ipaddress.IPv4Address(addresses[0])
+            if not address.is_private or address.is_loopback or address.is_unspecified:
+                raise ValueError('Expected a private guest address')
+            opts = [*self.opts, '-o', 'HostName=' + str(address),
+                    '-o', 'ControlMaster=auto', '-o', 'ControlPersist=30m']
+            remaining = limit - time.monotonic()
+            if remaining <= 0:
+                return False
+            probe = subprocess.run(['ssh', *opts, self.target,
+                self.guard + ' && test "$(/usr/sbin/ioreg -a -n Root -d1 | '
+                '/usr/bin/plutil -extract IOConsoleLocked raw -o - -)" = false'],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=min(15, remaining))
+            if probe.returncode == 0:
+                return True
+            if probe.returncode != 255:
+                raise ValueError('Verify the guest identity, console login and desktop lock')
+            if not any(reason in probe.stderr for reason in
+                       (b'Connection refused', b'Operation timed out', b'Connection timed out', b'No route to host')):
+                raise ValueError('SSH failed. Check the pinned key and private identity')
+        return False
 
     def remote(self, command, **kwargs):
         if self.c.get('credentials_file'):
@@ -264,7 +328,7 @@ def main():
     parser.add_argument('--config', help='Private JSON configuration (no stored password)')
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('build'); p.add_argument('--output', required=True)
-    for name in ['connect', 'disconnect', 'check', 'stop']:
+    for name in ['up', 'connect', 'disconnect', 'check', 'stop']:
         sub.add_parser(name)
     p = sub.add_parser('deploy'); p.add_argument('--build-dir', required=True)
     p = sub.add_parser('run'); p.add_argument('stage', choices=['baseline', 'background', 'minimized', 'pinyin', 'product'])
@@ -280,7 +344,9 @@ def main():
     if args.command == 'verify': return verify(args.evidence)
     if not args.config: parser.error('--config is required for VM operations')
     vm = VM(args.config)
-    if args.command == 'connect':
+    if args.command == 'up':
+        vm.up()
+    elif args.command == 'connect':
         vm.connect()
         vm.check()
     elif args.command == 'disconnect':

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart' hide Page;
 import 'package:meshchan_core/meshchan_core.dart';
 
+import '../profiles/write_review.dart' show ReviewSource;
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 
@@ -59,6 +60,107 @@ final class HistoryModel extends ChangeNotifier {
       acknowledging = false;
   bool blocked = false, _disposed = false;
   bool visible = false;
+  // Recovery observations remain separate from receipts, deletion notices and
+  // the live owner's acknowledgment revision. Request IDs repeat across starts.
+  final reviews = <ReviewSource, String>{};
+  final priorWarnings = <int, MaintenanceSnapshot>{};
+
+  void rememberWarning(int generation, MaintenanceSnapshot? warning) {
+    if (warning == null || warning.failureCount == 0) return;
+    priorWarnings[generation] = warning;
+    _notify();
+  }
+
+  void captureFrom(HistoryModel old) {
+    operation = old.operation;
+    recordState = old.recordState;
+    size = old.size;
+    from.value = old.from.value;
+    until.value = old.until.value;
+    visible = old.visible;
+  }
+
+  /// Load a new first page using the last applied filter. Pending filter edits
+  /// (including invalid timestamps) are copied separately at publication.
+  Future<void> recoverFrom(HistoryModel old) async {
+    final applied = old.selection;
+    await _load(
+      HistorySelection(filter: applied?.filter, size: applied?.size ?? 50),
+    );
+    if (pageError case final error?) throw error;
+    await refreshMaintenance();
+    if (maintenanceError case final error?) throw error;
+    priorWarnings.addAll(old.priorWarnings);
+    rememberWarning(old.runtime.snapshot.generation, old.maintenance);
+
+    final keys = old.reviews.keys.toSet();
+    if (old.runtime case RuntimeController controller) {
+      final retirement = controller.retirement;
+      for (final write in retirement.pendingWrites) {
+        if (const {
+          WriteKind.history,
+          WriteKind.maintenance,
+          WriteKind.registration,
+          WriteKind.logicalSave,
+          WriteKind.cleanupSave,
+        }.contains(write.kind)) {
+          keys.add((generation: retirement.generation, write: write));
+        }
+      }
+    }
+
+    final rows = <String, DiagnosticRun>{};
+    final errors = <String, RuntimeFault>{};
+    if (old.selectedId case final id?) {
+      await select(id);
+      if (detail case final row?) rows[id] = row;
+      if (detailError case final error?) errors[id] = error;
+    }
+    for (final key in keys) {
+      final write = key.write;
+      final id = write.objectId;
+      if (write.kind == WriteKind.maintenance) {
+        reviews[key] =
+            'Earlier maintenance outcome unknown. '
+            'Latest report on reopen: ${maintenance?.latest?.name ?? "unavailable"}.';
+      } else if (id == null) {
+        reviews[key] = 'Outcome unknown. No run ID was observed.';
+      } else {
+        if (!rows.containsKey(id) && !errors.containsKey(id)) {
+          try {
+            final value = await runtime.historyRequest(
+              ReadHistory(id),
+            ) as HistoryRunValue;
+            rows[id] = value.run;
+          } catch (e) {
+            errors[id] = RuntimeFault.from(e);
+          }
+        }
+        if (errors[id] case final error?) {
+          reviews[key] = error.core == CoreErrorCode.notFound
+              ? 'Missing on reopen. Deletion or retention cannot be distinguished.'
+              : 'Read failed (${error.code}). Outcome unknown.';
+        } else {
+          final row = rows[id]!;
+          reviews[key] = switch (write.kind) {
+            WriteKind.history => 'Record still present on reopen.',
+            WriteKind.registration => 'Record found: ${row.recordState.name}.',
+            WriteKind.logicalSave =>
+              'Logical result: ${row.result?.reason?.name ?? "unobserved"}.',
+            WriteKind.cleanupSave =>
+              'Core: ${row.cleanup.core.state.name}. '
+                  'Host subscriptions: ${row.cleanup.hostSubscriptions.state.name}.',
+            _ => throw StateError('Unexpected History review'),
+          };
+          if (row.recoveryReason case final reason?) {
+            reviews[key] = '${reviews[key]} Archived by Core: ${reason.name}.';
+          }
+        }
+      }
+    }
+    captureFrom(old);
+  }
+
   void show(bool value) {
     visible = value;
     _notify();
@@ -81,7 +183,7 @@ final class HistoryModel extends ChangeNotifier {
     from,
     until,
   ].any((c) => c.value.composing.isValid && !c.value.composing.isCollapsed);
-  bool get available => !blocked && runtime.ordinaryAdmissionOpen;
+  bool get available => !_disposed && !blocked && runtime.ordinaryAdmissionOpen;
   bool allowChange() {
     if (composing) {
       notice = 'Finish or cancel text composition before this action.';
@@ -253,7 +355,12 @@ final class HistoryModel extends ChangeNotifier {
       confirming = false;
       _notify();
     }
-    if (!accepted || !allowChange()) return;
+    if (_disposed ||
+        action != _actionGeneration ||
+        !accepted ||
+        !allowChange()) {
+      return;
+    }
     deleteTargetId = target.runId.value;
     deleting = true;
     deleteError = null;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/widgets.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
@@ -8,6 +9,9 @@ import '../drafts/editor.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 import 'parameter_form.dart';
+import 'write_review.dart';
+
+part 'recovery.dart';
 
 /// One persistent auxiliary editing session. Catalog/preview reads never adopt
 /// an editing baseline. Only a confirmed write advances that baseline.
@@ -46,11 +50,22 @@ class ProfilesEditor extends ChangeNotifier {
       reading = false,
       unknown = false;
   bool _disposed = false, _replacing = false;
+  // Discard restores the last known baseline until the lost write is checked.
+  bool _discardedSave = false;
   int session = 0, fieldGeneration = 0, _read = 0, _list = 0;
   String _baselineSignature = '';
   String? notice, error, listError, readError;
   Future<bool>? _mutation;
   Object? inFlight;
+  String? _submittedSignature;
+  // Restore submits defaults while the form still shows the previous values.
+  String? _restoreSignature;
+  bool _deleteUnknown = false;
+  String? review;
+  ReviewSource? reviewSource;
+  ConnectionProfile? storedProfile;
+  AppSettings? storedSettings;
+  bool recoveredCatalog = false;
   List<ConnectionProfile> items = const [];
   UpdatedCursor? nextCursor;
   bool loading = false;
@@ -101,6 +116,10 @@ class ProfilesEditor extends ChangeNotifier {
 
   void edited() {
     if (!_replacing) {
+      if (_restoreSignature != null && signature != _restoreSignature) {
+        _restoreSignature = null;
+      }
+      if (_discardedSave && dirty) _discardedSave = false;
       invalidatePreview();
       notify();
     }
@@ -131,6 +150,15 @@ class ProfilesEditor extends ChangeNotifier {
     settings = value;
     hasDocument = !empty;
     error = readError = notice = null;
+    if (!unknown) review = null;
+    _loadFields();
+    reading = false;
+    _replacing = false;
+    notify();
+  }
+
+  void _loadFields() {
+    final profile = baseline, value = settings;
     if (target == EditorTarget.profile) {
       name.text = profile?.name ?? '';
       hint.text = profile?.portHint ?? '';
@@ -145,10 +173,7 @@ class ProfilesEditor extends ChangeNotifier {
       defaultId.text = value?.defaultProfileId?.value ?? '';
       history.text = value == null ? '' : '${value.diagnosticHistoryLimit}';
     }
-    reading = false;
     _baselineSignature = signature;
-    _replacing = false;
-    notify();
   }
 
   Future<void> refresh({bool more = false}) async {
@@ -244,12 +269,13 @@ class ProfilesEditor extends ChangeNotifier {
         : f.code;
     if (e is! FormatException &&
         f.dispatched != false &&
-        f.host != null &&
-        ![
-          CoordinationFault.stopped,
-          CoordinationFault.invalidState,
-          CoordinationFault.staleRequest,
-        ].contains(f.host)) {
+        (f.cleanupUnconfirmed ||
+            f.host != null &&
+                ![
+                  CoordinationFault.stopped,
+                  CoordinationFault.invalidState,
+                  CoordinationFault.staleRequest,
+                ].contains(f.host))) {
       unknown = true;
     }
     notify();
@@ -282,9 +308,11 @@ class ProfilesEditor extends ChangeNotifier {
                   : LocalId(defaultId.text),
               diagnosticHistoryLimit: parseNumber(history.text),
             );
+      reviewSource = null;
       inFlight = content;
       final captured = signature, generation = session, id = baseline?.id.value;
-      error = notice = null;
+      _submittedSignature = captured;
+      error = notice = review = null;
       _mutation = _save(content, captured, generation, id, decision);
       notify();
       return _mutation!;
@@ -309,14 +337,14 @@ class ProfilesEditor extends ChangeNotifier {
           session: generation,
           decision: decision,
         );
-        if (generation != session) return false;
+        if (_disposed || generation != session) return false;
         baseline = saved;
       } else {
         final saved = await runtime.saveSettings(
           value as AppSettings,
           decision: decision,
         );
-        if (generation != session) return false;
+        if (_disposed || generation != session) return false;
         settings = saved;
       }
       readError = null;
@@ -329,7 +357,10 @@ class ProfilesEditor extends ChangeNotifier {
       fail(e);
       return false;
     } finally {
-      inFlight = null;
+      if (!unknown) {
+        inFlight = null;
+        _submittedSignature = null;
+      }
       _mutation = null;
       notify();
     }
@@ -344,6 +375,8 @@ class ProfilesEditor extends ChangeNotifier {
       _replace(empty: true);
       return Future.value(true);
     }
+    reviewSource = null;
+    review = null;
     deleting = true;
     _mutation = _delete(id, session);
     notify();
@@ -353,7 +386,7 @@ class ProfilesEditor extends ChangeNotifier {
   Future<bool> _delete(String id, int generation) async {
     try {
       await runtime.deleteProfile(id);
-      if (generation != session) return false;
+      if (_disposed || generation != session) return false;
       items = List.unmodifiable(items.where((p) => p.id.value != id));
       _replace(empty: true);
       invalidatePreview();
@@ -365,6 +398,7 @@ class ProfilesEditor extends ChangeNotifier {
       fail(e);
       return false;
     } finally {
+      _deleteUnknown = unknown;
       deleting = false;
       _mutation = null;
       notify();
@@ -375,6 +409,11 @@ class ProfilesEditor extends ChangeNotifier {
     if (!canOperate || pending || deferDepartureForComposition()) {
       return Future.value(false);
     }
+    reviewSource = null;
+    review = null;
+    _restoreSignature = signature;
+    inFlight = AppSettings();
+    _submittedSignature = jsonEncode(['', '1000']);
     restoring = true;
     _mutation = _restore();
     notify();
@@ -392,6 +431,7 @@ class ProfilesEditor extends ChangeNotifier {
       fail(e);
       return false;
     } finally {
+      if (!unknown) _clearIntent();
       restoring = false;
       _mutation = null;
       notify();
@@ -413,13 +453,25 @@ class ProfilesEditor extends ChangeNotifier {
     try {
       final displayedUnknown = unknown, generation = session;
       var choice = await prompt(unknown: displayedUnknown);
-      if (choice == LeaveChoice.continueEditing) return false;
+      if (_disposed || choice == LeaveChoice.continueEditing) return false;
       if (_mutation != null) await _mutation;
-      if (generation != session) return false;
+      if (_disposed || generation != session) return false;
       if (choice == LeaveChoice.discard) {
         if (unknown && !displayedUnknown) choice = await prompt(unknown: true);
-        if (choice != LeaveChoice.discard) return false;
-        _replace(profile: baseline, value: settings, empty: !hasDocument);
+        if (_disposed || choice != LeaveChoice.discard) return false;
+        if (unknown && review != null) {
+          unknown = false;
+          reviewSource = null;
+          _clearIntent();
+          _replace(
+            profile: storedProfile,
+            value: target == EditorTarget.settings ? storedSettings : null,
+            empty: newCopy,
+          );
+        } else {
+          _discardedSave = inFlight != null;
+          _replace(profile: baseline, value: settings, empty: !hasDocument);
+        }
         return true;
       }
       if (unknown) return false;

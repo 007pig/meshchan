@@ -21,7 +21,24 @@ final class DirectoryOwnership {
   bool _released = false;
   static final _reservations = <String>{};
 
-  static DirectoryOwnership acquire(Directory requested) {
+  String get directoryIdentity => _identity;
+  String get storeIdentity => _storeIdentity(directory, _identity);
+
+  static String _storeIdentity(String directory, String directoryIdentity) =>
+      '$directoryIdentity/${_posix.metadata(p.join(directory, databaseFileName)).identity}';
+
+  static String inspectDirectoryIdentity(Directory requested) {
+    _checkPlatform();
+    return _posix.metadata(requested.resolveSymbolicLinksSync()).identity;
+  }
+
+  static String inspectIdentity(Directory requested) {
+    _checkPlatform();
+    final directory = requested.resolveSymbolicLinksSync();
+    return _storeIdentity(directory, _posix.metadata(directory).identity);
+  }
+
+  static void _checkPlatform() {
     if (!const [
       Abi.macosArm64,
       Abi.macosX64,
@@ -30,13 +47,36 @@ final class DirectoryOwnership {
     ].contains(Abi.current())) {
       throw const CoreException(CoreErrorCode.storageOpenFailed);
     }
+  }
+
+  static DirectoryOwnership acquire(
+    Directory requested, {
+    String? expectedIdentity,
+    String? expectedDirectoryIdentity,
+  }) {
+    _checkPlatform();
     // Resolve on the filesystem, not lexically: symlink/.. traversal matters.
     // Synchronous creation/resolution/reservation leaves no isolate-local gap.
-    requested.createSync(recursive: true);
+    if (expectedIdentity == null && expectedDirectoryIdentity == null) {
+      requested.createSync(recursive: true);
+    }
     final directory = requested.resolveSymbolicLinksSync();
     final identity = _posix.metadata(directory).identity;
+    // A device/inode pair alone cannot distinguish an unlinked file from
+    // a later allocation. Ordinary opens still work without birth metadata.
+    if (expectedDirectoryIdentity?.endsWith('@unknown') == true ||
+        expectedIdentity?.contains('@unknown') == true ||
+        (expectedDirectoryIdentity != null &&
+            identity != expectedDirectoryIdentity) ||
+        (expectedIdentity != null &&
+            !expectedIdentity.startsWith('$identity/'))) {
+      throw const CoreException(CoreErrorCode.storageOpenFailed);
+    }
     if (!_reservations.add(identity)) {
-      throw const CoreException(CoreErrorCode.dataDirectoryBusy);
+      throw CoreException(
+        CoreErrorCode.dataDirectoryBusy,
+        preCreationDirectoryIdentity: identity,
+      );
     }
     int? fd;
     try {
@@ -49,24 +89,21 @@ final class DirectoryOwnership {
         final code = error == (Platform.isMacOS ? 35 : 11)
             ? CoreErrorCode.dataDirectoryBusy
             : CoreErrorCode.storageOpenFailed;
-        // Closing a failed independent open cannot release the owner's flock.
-        if (_posix.close(fd) != 0) {
-          throw CoreException(code, cleanupUnconfirmed: true);
-        }
-        fd = null;
         throw CoreException(code);
       }
       return DirectoryOwnership._(directory, identity, fd);
     } catch (error) {
       if (error is CoreException && error.cleanupUnconfirmed) rethrow;
+      final code = error is CoreException
+          ? error.code
+          : CoreErrorCode.storageOpenFailed;
+      // Close only our independent descriptor. A failed close quarantines
+      // the reservation and must not authorize a retry.
       if (fd != null && fd >= 0 && _posix.close(fd) != 0) {
-        throw CoreException(
-          error is CoreException ? error.code : CoreErrorCode.storageOpenFailed,
-          cleanupUnconfirmed: true,
-        );
+        throw CoreException(code, cleanupUnconfirmed: true);
       }
       _reservations.remove(identity);
-      rethrow;
+      throw CoreException(code, preCreationDirectoryIdentity: identity);
     }
   }
 
@@ -123,6 +160,26 @@ final class _Posix {
         int Function(Pointer<Utf8>, Pointer<Uint8>)
       >(Platform.isMacOS ? 'stat64' : 'stat');
 
+  // Linux UAPI struct statx has the same layout on both supported ABIs.
+  late final _statx = _lib
+      .lookupFunction<
+        Int32 Function(Int32, Pointer<Utf8>, Int32, Uint32, Pointer<Uint8>),
+        int Function(int, Pointer<Utf8>, int, int, Pointer<Uint8>)
+      >('statx');
+
+  // Both Darwin stat64 and Linux statx place birth seconds at offset 80.
+  // Read only with a valid STATX_BTIME mask on Linux.
+  String _birth(Pointer<Uint8> bytes) {
+    final seconds = (bytes + 80).cast<Int64>().value;
+    final nanos = Platform.isMacOS
+        ? (bytes + 88).cast<Int64>().value
+        : (bytes + 88).cast<Uint32>().value;
+    if (seconds == 0 && nanos == 0) return 'unknown';
+    if (Platform.isLinux) return '$seconds:$nanos';
+    final generation = (bytes + 120).cast<Uint32>().value;
+    return '$seconds:$nanos:$generation';
+  }
+
   ({String identity, int links}) metadata(String path) {
     final native = path.toNativeUtf8();
     // Aligned storage larger than struct stat on each supported 64-bit ABI.
@@ -130,10 +187,29 @@ final class _Posix {
     // and Linux aarch64 asm-generic stat. No inferred 32-bit ABI support.
     final buffer = calloc<Uint64>(64);
     try {
+      final bytes = buffer.cast<Uint8>();
+      if (Platform.isLinux && _lib.providesSymbol('statx')) {
+        const atFdcwd = -100;
+        const requiredFields = 0x100 | 0x004; // STATX_INO | STATX_NLINK
+        const birthTime = 0x800;
+        if (_statx(atFdcwd, native, 0, requiredFields | birthTime, bytes) ==
+            0) {
+          final mask = bytes.cast<Uint32>().value;
+          if (mask & requiredFields == requiredFields) {
+            final major = (bytes + 136).cast<Uint32>().value;
+            final minor = (bytes + 140).cast<Uint32>().value;
+            final inode = (bytes + 32).cast<Uint64>().value;
+            final birth = mask & birthTime == 0 ? 'unknown' : _birth(bytes);
+            return (
+              identity: '$major:$minor:$inode@$birth',
+              links: (bytes + 16).cast<Uint32>().value,
+            );
+          }
+        }
+      }
       if (_stat(native, buffer.cast()) != 0) {
         throw const CoreException(CoreErrorCode.storageOpenFailed);
       }
-      final bytes = buffer.cast<Uint8>();
       final device = Platform.isMacOS
           ? buffer.cast<Uint32>().value
           : buffer.value;
@@ -143,7 +219,10 @@ final class _Posix {
           : Abi.current() == Abi.linuxArm64
           ? (bytes + 20).cast<Uint32>().value
           : (bytes + 16).cast<Uint64>().value;
-      return (identity: '$device:$inode', links: links);
+      // Darwin stat64 carries st_birthtimespec and st_gen. Neither changes
+      // on SQLite writes or renames, unlike mtime and ctime.
+      final birth = Platform.isMacOS ? _birth(bytes) : 'unknown';
+      return (identity: '$device:$inode@$birth', links: links);
     } finally {
       calloc.free(native);
       calloc.free(buffer);

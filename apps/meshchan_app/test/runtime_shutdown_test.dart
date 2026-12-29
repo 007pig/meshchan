@@ -1,5 +1,14 @@
 import 'dart:async';
 import 'dart:isolate';
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart' show FilledButton, Size, ValueKey;
+import 'package:meshchan_app/app.dart';
+
+import 'support/connection_ui.dart';
+
+import 'package:meshchan_app/runtime/recovery.dart';
+import 'package:meshchan_app/drafts/quit_coordinator.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import "package:meshchan_core/meshchan_core.dart"
@@ -16,6 +25,160 @@ import '../tool/diagnostic_fixture.dart' show diagnosticRequest;
 import 'ble/support/fake_ble_backend.dart';
 
 void main() {
+  testWidgets(
+    'R08 keeps text and refuses recovery after exit without Shutdown',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final probe = _WorkerProbe();
+      addTearDown(probe.dispose);
+      final runtime = RuntimeController(
+        resolveDirectory: () async => '/unused',
+        entry: _controlledEntry(probe.port.sendPort, false),
+      );
+      final ui = ConnectionUi(tester, runtime);
+      var attempts = 0;
+      final session = RuntimeRecovery(
+        runtime,
+        ui.quit,
+        permitted: () => true,
+        create: (_) {
+          attempts++;
+          throw StateError('Unexpected recovery');
+        },
+      );
+      await tester.runAsync(runtime.start);
+      await ui.until(() => probe.seen.whereType<_WorkerReady>().isNotEmpty);
+      final worker = probe.seen.whereType<_WorkerReady>().single;
+      await tester.runAsync(
+        () => ui.quit.editor.select(
+          'fixture',
+          ({required unknown}) async => LeaveChoice.continueEditing,
+        ),
+      );
+      addTearDown(() => worker.commands.send(_WorkerControl.exit));
+      MeshchanApp window() => MeshchanApp(
+        recovery: session,
+        desktopCommands: ui.commands,
+        probe: (_) => throw StateError('Unexpected probe'),
+      );
+      await tester.pumpWidget(window());
+      await ui.until(() => runtime.pendingCount == 0);
+      const local = '中文  ';
+      await tester.enterText(find.byKey(const ValueKey('draft-body')), local);
+      worker.commands.send(_WorkerControl.exit);
+      await ui.until(() => runtime.openPortCount == 0);
+      // The port count alone does not settle the shared close observation.
+      ShutdownOutcome? observed;
+      unawaited(runtime.shutdown().then((result) => observed = result));
+      await ui.until(() => observed != null);
+      expect(observed!.canExit, isFalse);
+      expect(runtime.retirement.owner, OwnerFact.unknown);
+      expect(find.text(local), findsOneWidget);
+      final button = find.widgetWithText(FilledButton, 'Recover runtime');
+      for (var i = 0; i < 2; i++) {
+        expect(tester.widget<FilledButton>(button).onPressed, isNull);
+        await tester.tap(button);
+        await tester.pumpWidget(window());
+        await tester.pump(const Duration(minutes: 1));
+      }
+      await ui.click(find.text('Device').first);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Saving is unavailable'), findsOneWidget);
+      await tester.tap(find.text('Continue editing'));
+      await tester.pumpAndSettle();
+      expect(find.text(local), findsOneWidget);
+      expect(attempts, 0);
+      expect(probe.seen.whereType<_ShutdownSeen>(), isEmpty);
+      await ui.unmount();
+    },
+  );
+
+  test('exit before proof enables only one explicit replacement', () async {
+    final probe = _WorkerProbe();
+    addTearDown(probe.dispose);
+    final dir = Directory.systemTemp.createTempSync();
+    final backend = FakeBleBackend();
+    final discovery = BleDiscoveryOwner(backend);
+    final runtime = RuntimeController(
+      bleDiscovery: discovery,
+      resolveDirectory: () async => dir.path,
+      entry: _controlledEntry(probe.port.sendPort, false),
+    );
+    final old = DraftQuitCoordinator(runtime);
+    final generations = [runtime];
+    final session = RuntimeRecovery(
+      runtime,
+      old,
+      permitted: () => true,
+      create: (prior) {
+        final next = RuntimeController(
+          bleDiscovery: discovery,
+          resolveDirectory: () async => dir.path,
+          inheritedCommands: prior.retirement.commands,
+        );
+        generations.add(next);
+        return next;
+      },
+    );
+    await runtime.start();
+    final worker = await probe.waitFor<_WorkerReady>((_) => true);
+    addTearDown(() async {
+      worker.commands.send(_WorkerControl.exit);
+      if (session.owner.openPortCount != 0) await session.owner.shutdown();
+      old.disposeEditors();
+      if (old != session.documents) session.documents.disposeEditors();
+      await backend.detach();
+      if (session.owner.retirement.canReplace) dir.deleteSync(recursive: true);
+    });
+    final g = runtime.generation;
+    runtime.reportHostFailure();
+    final close = await probe.waitFor<_ShutdownSeen>((_) => true);
+    worker.commands.send(_WorkerControl.exit);
+    await _state(runtime, (s) => s.workerExited);
+    expect(runtime.openPortCount, 1);
+    expect(await session.recover(g), isFalse);
+    worker.events.send(_release(g + 1, close.id));
+    worker.events.send(_release(g, close.id + 1));
+    worker.events.send(
+      ReleaseReport(
+        g,
+        close.id,
+        RuntimeSnapshot(
+          generation: g,
+          phase: RuntimePhase.closed,
+          owner: OwnerFact.held,
+          storage: StorageState.open,
+        ),
+        true,
+      ),
+    );
+    expect(await session.recover(g), isFalse);
+    expect(generations, hasLength(1));
+    expect(dir.listSync(), isEmpty);
+    final done = runtime.changes.drain<void>();
+    worker.events.send(_release(g, close.id));
+    await done;
+    expect(runtime.openPortCount, 0);
+    expect(runtime.retirement.bridgePortCount, 0);
+    expect(session.canRecover, isTrue);
+    expect(generations, hasLength(1));
+    expect(dir.listSync(), isEmpty);
+    final first = session.recover(g);
+    expect(identical(first, session.recover(g)), isTrue);
+    expect(await first, isTrue, reason: session.failure);
+    expect(generations, hasLength(2));
+    expect(session.documents.history.page!.items, isEmpty);
+    expect(session.owner.snapshot.owner, OwnerFact.held);
+    expect(session.owner.openPortCount, 3);
+    expect(probe.seen.whereType<_ShutdownSeen>(), hasLength(1));
+    expect(await session.requestQuit(), isTrue);
+    expect(session.owner.openPortCount, 0);
+    expect(session.owner.retirement.bridgePortCount, 0);
+    expect(backend.hasWaitingRequest, isFalse);
+  });
+
   for (final hostFailure in [false, true]) {
     test(
       'late handshake delivers fault stop before Quit, hostFailure=$hostFailure',
@@ -1652,6 +1815,18 @@ void main() {
       await runtime.start();
       final worker = await probe.waitFor<_WorkerReady>((_) => true);
       final editor = await _edit(runtime);
+      final documents = DraftQuitCoordinator(runtime);
+      addTearDown(documents.disposeEditors);
+      var creations = 0;
+      final session = RuntimeRecovery(
+        runtime,
+        documents,
+        permitted: () => true,
+        create: (_) {
+          creations++;
+          throw StateError('Unexpected recovery');
+        },
+      );
       final read = expectLater(
         runtime.request(const ReadOffline()),
         throwsA(isA<RuntimeFault>().having((f) => f.dispatched, 'sent', true)),
@@ -1671,6 +1846,9 @@ void main() {
       expect(runtime.retirement.canReplace, isFalse);
       expect(runtime.openPortCount, 0);
       expect(probe.seen.whereType<_ShutdownSeen>(), isEmpty);
+      expect(await session.recover(runtime.generation), isFalse);
+      expect(await session.recover(runtime.generation), isFalse);
+      expect(creations, 0);
     },
   );
 
@@ -2490,6 +2668,17 @@ void _controlledWorker(
           value: DraftValue(
             DraftSnapshot(id, 7, 'Fixture', 'saved', time, time, 5),
           ),
+        ),
+      );
+    } else if (message.request is RestoreConnection ||
+        message.request is ListDrafts) {
+      bootstrap.events.send(
+        RequestReply(
+          bootstrap.generation,
+          message.id,
+          value: message.request is RestoreConnection
+              ? const ConnectionValue(null, 0)
+              : DraftPage([], null),
         ),
       );
     } else if (message.request is ReadOffline) {

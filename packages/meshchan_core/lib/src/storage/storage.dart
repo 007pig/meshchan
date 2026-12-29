@@ -30,8 +30,32 @@ import 'preflight.dart';
 /// entry. Use one handle on its opening isolate; other isolates may call open
 /// independently and are arbitrated by the same OS lock.
 abstract interface class CoreStorage {
-  static Future<CoreStorage> open({required Directory dataDirectory}) =>
-      openStorage(dataDirectory);
+  /// A first-launch retry can require an absent database under the lock.
+  /// A reopen can instead require a previously observed [expectedIdentity].
+  static Future<CoreStorage> open({
+    required Directory dataDirectory,
+    String? expectedIdentity,
+    String? expectedDirectoryIdentity,
+    bool requireAbsent = false,
+  }) => openStorage(
+    dataDirectory,
+    expectedIdentity: expectedIdentity,
+    expectedDirectoryIdentity: expectedDirectoryIdentity,
+    requireAbsent: requireAbsent,
+  );
+
+  /// Pins an existing directory even before it contains a database.
+  static String inspectDirectoryIdentity(Directory dataDirectory) =>
+      DirectoryOwnership.inspectDirectoryIdentity(dataDirectory);
+
+  /// Observes an existing directory and database without opening SQLite or
+  /// acquiring ownership. Pass the result to [open] for validation under lock.
+  static String inspectIdentity(Directory dataDirectory) =>
+      DirectoryOwnership.inspectIdentity(dataDirectory);
+
+  /// Opaque, process-local comparison value. Never a release or lock receipt.
+  static String? identityOf(CoreStorage? storage) =>
+      storage is StorageHandle ? storage._identity : null;
 
   StorageState get state;
 
@@ -104,6 +128,9 @@ final _quarantined = <Object>[];
 
 Future<CoreStorage> openStorage(
   Directory requested, {
+  String? expectedIdentity,
+  String? expectedDirectoryIdentity,
+  bool requireAbsent = false,
   StorageHooks hooks = const StorageHooks(),
 }) async {
   if (requested.path.trim().isEmpty || requested.path.contains('\u0000')) {
@@ -112,9 +139,27 @@ Future<CoreStorage> openStorage(
   DirectoryOwnership? owner;
   CoreDatabase? db;
   QueryExecutor? executor;
+  var absentAtOpen = false;
+  var executorStarted = false;
   try {
-    owner = DirectoryOwnership.acquire(requested);
+    owner = DirectoryOwnership.acquire(
+      requested,
+      expectedIdentity: expectedIdentity,
+      expectedDirectoryIdentity: expectedDirectoryIdentity,
+    );
     final path = p.join(owner.directory, databaseFileName);
+    if (expectedIdentity != null &&
+        (owner.storeIdentity != expectedIdentity ||
+            File(path).lengthSync() == 0)) {
+      throw const CoreException(CoreErrorCode.storageOpenFailed);
+    }
+    absentAtOpen =
+        expectedIdentity == null &&
+        FileSystemEntity.typeSync(path, followLinks: false) ==
+            FileSystemEntityType.notFound;
+    if (requireAbsent && !absentAtOpen) {
+      throw const CoreException(CoreErrorCode.storageOpenFailed);
+    }
     preflight(path);
     final marker = File(p.join(owner.directory, markerFileName));
     requireRegularOrAbsent(marker.path);
@@ -125,6 +170,8 @@ Future<CoreStorage> openStorage(
       }),
       flush: true,
     );
+    // Even a failed executor construction may leave a database on disk.
+    executorStarted = true;
     executor =
         await (hooks.executorFactory?.call(File(path)) ??
             NativeDatabase(
@@ -152,6 +199,7 @@ Future<CoreStorage> openStorage(
     await db.customSelect('SELECT 1').get();
     await recoverRuns(db, clock: hooks.clock);
     final handle = StorageHandle._(owner, db, hooks);
+    if (hooks.executorFactory == null) handle._identity = owner.storeIdentity;
     // Recovery errors still fail open. Maintenance errors are independent safe
     // reports on an otherwise usable handle, including partial committed work.
     await handle.requestHistoryMaintenance(afterStartupRecovery: true);
@@ -171,6 +219,16 @@ Future<CoreStorage> openStorage(
     } catch (_) {
       unconfirmed = true;
     }
+    String? failedOpenIdentity;
+    if (!unconfirmed && absentAtOpen && executorStarted && owner != null) {
+      // Observe the file before releasing the original directory lock. A
+      // failed lookup must neither obscure the open error nor skip release.
+      try {
+        failedOpenIdentity = owner.storeIdentity;
+      } catch (_) {
+        // Creation may have failed before any file appeared.
+      }
+    }
     if (!unconfirmed) {
       try {
         owner?.release();
@@ -179,7 +237,22 @@ Future<CoreStorage> openStorage(
       }
     }
     if (unconfirmed) _quarantined.add((owner, db, executor));
-    throw CoreException(primary.code, cleanupUnconfirmed: unconfirmed);
+    // A confirmed lock acquisition failure precedes SQLite. It does not
+    // prove the database is absent, so a first creation still checks under lock.
+    String? preCreationDirectory;
+    if (!unconfirmed && !executorStarted) {
+      if (owner == null) {
+        preCreationDirectory = primary.preCreationDirectoryIdentity;
+      } else if (absentAtOpen) {
+        preCreationDirectory = owner.directoryIdentity;
+      }
+    }
+    throw CoreException(
+      primary.code,
+      cleanupUnconfirmed: unconfirmed,
+      preCreationDirectoryIdentity: preCreationDirectory,
+      failedOpenIdentity: unconfirmed ? null : failedOpenIdentity,
+    );
   }
 }
 
@@ -205,6 +278,7 @@ final class StorageHandle implements CoreStorage {
     settings = PersistentSettingsRepository(this);
     history = PersistentDiagnosticHistory(this, clock: hooks.clock);
   }
+  String? _identity;
   final DirectoryOwnership _owner;
   final CoreDatabase _db;
   late final StorageHooks _hooks;

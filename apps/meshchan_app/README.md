@@ -111,7 +111,7 @@ Keep a copy of unsaved text when the runtime reports a fault. A missing
 Save response leaves the submitted version unresolved even if you have
 since edited the document. The last visible query and device results may
 be stale. The status area reports missing confirmations and pending writes.
-Do not delete the lock file. This version offers no replacement action.
+Do not delete the lock file. See [manual runtime recovery](#manual-runtime-recovery-2e8).
 
 The application retains one [controller](lib/runtime/controller.dart)
 across navigation. A terminal fault fences ordinary work, retires retry
@@ -145,10 +145,118 @@ Read [RuntimeRetirement](lib/runtime/retirement.dart) from
   and closing storage provide no remote proof. Same-generation Check,
   manual recovery and target switch rules continue to apply.
 
-Only a future explicit recovery flow may request replacement, acquire the
-same directory exclusively and compare durable state with preserved edits.
-Nothing in this handoff starts work. See the
-[retirement validation record](../../docs/validation/phase-2e7-worker-retirement.md).
+See the [retirement validation record](../../docs/validation/phase-2e7-worker-retirement.md).
+
+### Manual runtime recovery (2E.8)
+
+After a terminal controller or Worker fault, keep a copy of your text. Meshchan requests
+shutdown of the failed Worker while keeping the window and editors open.
+**Release unconfirmed** lists outstanding resources. An unexpected exit before
+the shutdown request leaves no matching receipt. Recovery can remain disabled
+indefinitely, even with no open communication ports.
+
+Finish composing text and choose **Recover runtime** once local release is
+confirmed. Waiting, navigating and refocusing never start a replacement.
+The app drains accepted exports, reopens the original store exclusively and
+rereads offline data. If you request Quit during recovery, wait for the
+attempt to finish and request Quit again.
+
+If you see **Directory in use** at launch or during recovery, close the
+other app or CLI using that directory. Once **Recover runtime** is enabled,
+choose it to retry. You can retry even if setup had not yet created a
+database. If a database appears while you wait, recovery leaves it alone
+when it cannot verify that it is the original.
+
+If the Worker starts but cannot open storage, the window keeps the original
+error code visible while the Worker shuts down. After correcting the cause,
+choose **Recover runtime** when release is confirmed. A temporary Bluetooth
+scan cleanup warning can clear in place when the scan releases its resources.
+
+On first launch, **Recover runtime** can finish setup in the original
+directory if the Worker never started or Core confirmed that storage
+checks failed before database creation began. For example, if Meshchan
+could not create its lock file because the directory was read-only, restore
+write access and retry. Leave any existing lock file in place.
+
+Once Meshchan has seen the directory, recovery requires that same directory
+even if it was empty.
+A replacement directory or a link pointing elsewhere will block setup.
+If a database was already present, recovery also checks its file identity,
+even if the first Worker never started.
+The identity check includes filesystem creation time so that deleting a
+database and reusing its inode with a different creation time blocks recovery.
+If the filesystem cannot supply creation metadata, a normal launch remains
+available but recovery cannot verify that store.
+Return the original directory and file to their original location before
+retrying.
+
+If setup fails after database creation starts, recovery requires the
+original file identity recorded before Core released the directory lock.
+When that identity is unavailable or the file is empty, the in-app retry
+stops without initializing another database.
+
+A startup timeout stays visible even if the Worker later reports how far
+it got. Once release is confirmed, **Recover runtime** uses that report
+to check the original directory or database. A late report never starts
+a retry automatically.
+
+If a preset or saved connection cannot be read by ID, the attempt stops
+and your form stays open. After release is confirmed, choose **Recover
+runtime** again to retry the read. A confirmed missing record still goes
+through review. History keeps unacknowledged maintenance warnings from
+failed attempts under their original runtime numbers, including warnings
+that first arrive when a Worker finishes closing. Acknowledgment only
+affects the current runtime.
+
+If a draft changed or disappeared while you were on Device or Diagnostics,
+return to **Drafts** to review it. The original text stays available until
+you resolve the conflict or explicitly discard it. If an export panel is
+closing, the recovery button checks availability again when it closes.
+
+Quit checks unresolved edits even on other pages. After handling a visible
+edit, you may see a separate prompt for a hidden draft. Choose **Continue
+editing** to cancel Quit, then open **Drafts** to review the text. An earlier
+Save remains committed. If recovery detects a preset or settings conflict
+while you are in **Offline preview**, it opens the affected editor so you
+can choose **Review stored data**. The preview retains your input.
+
+If you choose **Discard** after a lost reply, the editor may temporarily
+show the previous draft, preset or settings. When recovery verifies the
+submitted values, it loads them without prompting you to save the previous
+values on Quit. Any edits you make after Discard take precedence. If another
+runtime fault interrupts conflict review, the next recovery still honors
+your earlier Discard or Restore defaults decision unless you edited the form.
+
+A matching stored revision can establish a new draft baseline while later
+edits stay unsaved. Inspect a conflict before choosing **Reload** or **Keep
+local edits**. For presets, settings and connections choose **Review stored
+data**. Check the list before allowing a new copy when a create returned no
+ID. For presets, select a row marked **Inspect** to compare its ID, port
+hint and parameters without replacing your local edits. A match describes
+current storage and cannot prove which transaction committed.
+
+If **Restore defaults** loses its reply, recovery loads the verified defaults
+unless you edited the settings after requesting the restore. If storage
+still shows the previous non-default settings, your form stays intact.
+History separates missing receipts from interrupted runs archived by Core.
+Recovery never repeats a business write.
+
+History keeps the last settled export result visible until the next export,
+including publication failures and staging cleanup warnings. Last-used
+connection reviews describe what was observed at recovery for the indicated
+generation and request. A later confirmation can change the current choice.
+If you choose **Discard** to leave Device after a connection save loses
+its reply, you can return to Device after recovery without acknowledging
+the same warning again. Open **Review stored data** to check the result.
+While checking for a possible duplicate connection, you can retry a failed
+list page without resolving the write or enabling Save.
+
+You can edit, preview, review History and export offline. Recheck manual TCP
+input or choose **Use this configuration** for a saved TCP candidate. Refresh
+USB or scan Bluetooth and select a fresh row before device use. Earlier wired
+starts or Bluetooth commits can leave all device commands blocked across
+recoveries even after local cleanup. A new selection cannot clear that risk.
+See the [recovery checks](../../docs/validation/phase-2e8-runtime-recovery.md).
 
 ## Isolated verification modes
 
@@ -230,8 +338,8 @@ adopts that version. Continue editing never silently changes expectedRevision.
 Missing records and controlled failures remain visible with the local buffer.
 An unknown save/delete may already have committed: no automatic retry, content
 matching, new owner, or reconciliation runs in that faulted session. Safe resource
-release does not turn an unknown write into success. Inspect records explicitly
-after safe shutdown in a new session.
+release does not turn an unknown write into success. Use manual recovery to
+inspect records in the next session without closing the window.
 
 Switching drafts, New, leaving Drafts, window close and Command+Q protect local
 edits with Save / Discard / Continue editing. Accepted writes settle before a

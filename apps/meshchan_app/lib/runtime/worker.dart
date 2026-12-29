@@ -92,7 +92,12 @@ final class WorkerDispatcher {
            createCompanionTransportFactory(appCompletionQueries: true),
        _openStorage =
            openStorage ??
-           ((directory) => CoreStorage.open(dataDirectory: directory)) {
+           ((directory) => CoreStorage.open(
+             dataDirectory: directory,
+             expectedIdentity: bootstrap.expectedIdentity,
+             expectedDirectoryIdentity: bootstrap.expectedDirectoryIdentity,
+             requireAbsent: bootstrap.requireAbsent,
+           )) {
     _commandPaths = BleCommandPathLedger(
       runtime: bootstrap.generation,
       provider: bleEvidence,
@@ -228,7 +233,13 @@ final class WorkerDispatcher {
   );
   void _emit() {
     _sequence++;
-    send(SnapshotEvent(bootstrap.generation, snapshot));
+    send(
+      SnapshotEvent(
+        bootstrap.generation,
+        snapshot,
+        storeIdentity: CoreStorage.identityOf(_storage),
+      ),
+    );
   }
 
   /// Trusted owners can invalidate pending observations after new evidence.

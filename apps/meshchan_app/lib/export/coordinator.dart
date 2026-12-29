@@ -151,9 +151,23 @@ final class ExportCoordinator extends ChangeNotifier {
   final ExportFiles files;
   late final StreamSubscription<RuntimeSnapshot> _states;
   ExportJob? job;
+  // History can show a settled result without making it this runtime's job.
+  ExportJob? _previousResult;
+  ExportJob? get displayedJob => job ?? _previousResult;
+
+  void inheritResult(ExportCoordinator previous) {
+    if (!previous.settled || job != null) {
+      throw StateError(
+        'Export handoff requires drained output and a fresh coordinator.',
+      );
+    }
+    _previousResult = previous.displayedJob;
+  }
+
   Future<void>? _work;
   final _panelWork = <Future<void>>{};
-  int _next = 0;
+  // The host sheet keeps its high-water mark across runtime generations.
+  static int _next = 0;
   bool paused = false, _stopped = false, _disposed = false;
   bool get busy => _work != null || _panelWork.isNotEmpty;
   bool get settled => !busy;
@@ -164,6 +178,7 @@ final class ExportCoordinator extends ChangeNotifier {
   bool get _allowed => !_stopped && !paused && runtime.ordinaryAdmissionOpen;
   Future<void> start(HistorySelection selection) {
     if (busy || !_allowed) return Future.value();
+    _previousResult = null;
     final current = job = ExportJob(++_next, selection);
     final completion = Completer<void>();
     _work = completion.future;

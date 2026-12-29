@@ -13,9 +13,17 @@ final class ProfilesNavigation extends ChangeNotifier {
   final ParameterPreview preview;
   int page;
   bool busy = false;
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   Future<bool> open(int next, LeavePrompt prompt) async {
-    if (busy ||
+    if (_disposed ||
+        busy ||
         editor.quitting ||
         editor.deciding ||
         editor.confirming ||
@@ -37,13 +45,14 @@ final class ProfilesNavigation extends ChangeNotifier {
           return false;
         }
       }
+      if (_disposed) return false;
       page = next;
       notifyListeners();
       if (next == 2) await preview.select(preview.profileId);
       return true;
     } finally {
       busy = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 }

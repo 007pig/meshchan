@@ -89,7 +89,9 @@ class HistoryView extends StatelessWidget {
             ('$label history limit (unknown if unobserved)', r?.historyLimit),
             ('$label error', r?.error?.code),
           ]);
-      final h = m.maintenance, action = m.maintenanceAction, job = output.job;
+      final h = m.maintenance,
+          action = m.maintenanceAction,
+          job = output.displayedJob;
       return SingleChildScrollView(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -97,6 +99,23 @@ class HistoryView extends StatelessWidget {
             const Text(
               'History uses persisted records. UTC registration range is [from, until); all filters combine with AND. Order: preparedAt descending, run ID descending. Separate calls do not share a snapshot.',
             ),
+            if (m.reviews.isNotEmpty) ...[
+              const Text('Review after recovery'),
+              const Text(
+                'These observations describe storage at reopen. Missing write receipts remain unconfirmed.',
+              ),
+              for (final entry in m.reviews.entries)
+                SelectableLabel(
+                  [
+                    'Runtime ${entry.key.generation}, request ${entry.key.write.request}',
+                    entry.key.write.kind.name,
+                    if (entry.key.write.operation case final operation?)
+                      'operation $operation',
+                    if (entry.key.write.objectId case final id?) 'run $id',
+                    entry.value,
+                  ].join(' • '),
+                ),
+            ],
             Wrap(
               spacing: 12,
               children: [
@@ -273,6 +292,12 @@ class HistoryView extends StatelessWidget {
               ),
             const Divider(),
             const Text('History maintenance'),
+            for (final prior in m.priorWarnings.entries) ...[
+              Text(
+                'Runtime ${prior.key} had ${prior.value.failureCount} unacknowledged failure(s). Acknowledgment applies only to the current runtime.',
+              ),
+              report('Earlier failure', prior.value.unacknowledgedReport),
+            ],
             report('Latest observed report', h?.latestReport),
             report('Unacknowledged failure', h?.unacknowledgedReport),
             Text('Unacknowledged failure executions: ${h?.failureCount ?? 0}'),

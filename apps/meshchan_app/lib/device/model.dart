@@ -59,6 +59,34 @@ final class DeviceModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> recoverFrom(DeviceModel old) async {
+    await connectionEditor.recoverFrom(old.connectionEditor);
+    captureFrom(old);
+  }
+
+  bool tcpReviewRequired = false;
+  void captureFrom(DeviceModel old) {
+    _mode = old._mode;
+    tcpReviewRequired = old.host.text.isNotEmpty || old.port.text.isNotEmpty;
+    connectionEditor.captureFrom(old.connectionEditor);
+    for (final (index, field) in inputs.indexed) {
+      field.value = old.inputs[index].value;
+    }
+  }
+
+  void confirmManualTcp() {
+    if (!canChooseTarget ||
+        composing ||
+        mode != DeviceConnectionMode.tcp ||
+        connections?.phase != ConnectionPhase.manual ||
+        tcpInput.target == null) {
+      return;
+    }
+    tcpReviewRequired = false;
+    ++_choice;
+    _notify();
+  }
+
   final request = TextEditingController(text: '5');
   final initialization = TextEditingController(text: '15');
   final startup = TextEditingController(text: '0');
@@ -211,7 +239,9 @@ final class DeviceModel extends ChangeNotifier {
     if (session != null && session.phase != ConnectionPhase.manual) {
       return session.target;
     }
-    if (mode == DeviceConnectionMode.tcp) return tcpInput.target;
+    if (mode == DeviceConnectionMode.tcp) {
+      return tcpReviewRequired ? null : tcpInput.target;
+    }
     if (mode == DeviceConnectionMode.ble) return bleTarget;
     if (!usbReady) return null;
     try {

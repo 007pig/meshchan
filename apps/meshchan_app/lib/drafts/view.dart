@@ -12,19 +12,30 @@ class SaveDraftIntent extends Intent {
   const SaveDraftIntent();
 }
 
+enum _DraftChoice { keepLocal, reload }
+
 Future<LeaveChoice> showDraftLeaveDialog(
   BuildContext context, {
   required bool unknown,
   bool saveUnavailable = false,
   String subject = 'draft',
+  bool hiddenReview = false,
 }) async =>
     await showDialog<LeaveChoice>(
       context: context,
       barrierDismissible: true,
       builder: (context) => AlertDialog(
-        title: Text(unknown ? 'Write result unknown' : 'Leave this $subject?'),
+        title: Text(
+          hiddenReview
+              ? 'Unresolved $subject changes'
+              : unknown
+              ? 'Write result unknown'
+              : 'Leave this $subject?',
+        ),
         content: Text(
-          unknown
+          hiddenReview
+              ? 'Choose Continue editing to review the preserved text in ${subject == "draft" ? "Drafts" : "Profiles and settings"}. Discard removes the local copy, which may be the only copy left.'
+              : unknown
               ? 'The earlier save or delete may already have committed. Discard removes only local edits and cannot undo that write.'
               : saveUnavailable
               ? 'Saving is unavailable. Keep a copy of your text before discarding local edits.'
@@ -62,6 +73,39 @@ class DraftsView extends StatelessWidget {
   final LeavePrompt prompt;
   final Future<bool> Function()? onSave;
 
+  Future<void> _prepareCopy(BuildContext context) async {
+    if (!editor.beginConfirmation()) return;
+    final document = editor.documentGeneration, edit = editor.editGeneration;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Prepare a new copy?'),
+        content: const Text(
+          'Check the saved drafts first. Saving a new copy may create a duplicate. '
+          'You will still need to choose Save.',
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Prepare copy'),
+          ),
+        ],
+      ),
+    );
+    editor.endConfirmation();
+    if (context.mounted &&
+        confirmed == true &&
+        document == editor.documentGeneration &&
+        edit == editor.editGeneration) {
+      editor.prepareCopy();
+    }
+  }
+
   Future<void> _delete(BuildContext context) async {
     if (!editor.beginConfirmation()) return;
     final generation = editor.documentGeneration, id = editor.baseline?.id;
@@ -88,7 +132,8 @@ class DraftsView extends StatelessWidget {
       ),
     );
     editor.endConfirmation();
-    if (confirmed == true &&
+    if (context.mounted &&
+        confirmed == true &&
         generation == editor.documentGeneration &&
         id == editor.baseline?.id) {
       await editor.delete();
@@ -195,6 +240,36 @@ class DraftsView extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
                 subtitle: Text('Revision ${draft.revision}'),
+                trailing: editor.canCreateCopy
+                    ? IconButton(
+                        tooltip: 'Inspect without replacing local text',
+                        icon: const Icon(Icons.visibility_outlined),
+                        onPressed: () async {
+                          if (!editor.beginConfirmation()) return;
+                          await showDialog<void>(
+                            context: context,
+                            builder: (context) => AlertDialog(
+                              title: Text('Stored revision ${draft.revision}'),
+                              content: SizedBox(
+                                width: 480,
+                                child: SingleChildScrollView(
+                                  child: SelectableLabel(
+                                    '${draft.title}\n\n${draft.body}',
+                                  ),
+                                ),
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(context),
+                                  child: const Text('Close'),
+                                ),
+                              ],
+                            ),
+                          );
+                          editor.endConfirmation();
+                        },
+                      )
+                    : null,
                 onTap: editor.canOperate
                     ? () => editor.select(draft.id, prompt)
                     : null,
@@ -245,6 +320,19 @@ class DraftsView extends StatelessWidget {
         Text('Document read failed: ${editor.readError!.code}'),
       if (editor.notice != null) Text(editor.notice!),
       if (editor.unknownNotice != null) Text(editor.unknownNotice!),
+      if (editor.review case final result?) Text(result),
+      if (editor.canRetryReview)
+        TextButton(
+          onPressed: editor.canOperate && !editor.reading
+              ? editor.retryReview
+              : null,
+          child: const Text('Check stored draft again'),
+        ),
+      if (editor.canCreateCopy)
+        TextButton(
+          onPressed: editor.canOperate ? () => _prepareCopy(context) : null,
+          child: const Text('Prepare a new copy'),
+        ),
       if (editor.error?.code == 'conflict')
         Wrap(
           spacing: 8,
@@ -265,7 +353,8 @@ class DraftsView extends StatelessWidget {
           onPressed: () async {
             if (!editor.beginConfirmation()) return;
             final generation = editor.documentGeneration;
-            final reload = await showDialog<bool>(
+            final edit = editor.editGeneration;
+            final choice = await showDialog<_DraftChoice>(
               context: context,
               builder: (context) => AlertDialog(
                 title: Text('Stored revision ${stored.revision}'),
@@ -273,26 +362,45 @@ class DraftsView extends StatelessWidget {
                   width: 480,
                   child: SingleChildScrollView(
                     child: SelectableLabel(
-                      '${stored.title}\n\n${stored.body}\n\nReload replaces your local text and adopts this revision.',
+                      [
+                        stored.title,
+                        stored.body,
+                        'Reload replaces your local text and adopts this revision.',
+                        if (editor.unknown) 'Keep local edits allows a later Save to overwrite the stored draft.',
+                      ].join('\n\n'),
                     ),
                   ),
                 ),
                 actions: [
                   TextButton(
                     autofocus: true,
-                    onPressed: () => Navigator.pop(context, false),
-                    child: const Text('Continue editing'),
+                    onPressed: () => Navigator.pop(context),
+                    child: Text(editor.unknown ? 'Cancel' : 'Continue editing'),
                   ),
+                  if (editor.unknown)
+                    TextButton(
+                      onPressed: () =>
+                          Navigator.pop(context, _DraftChoice.keepLocal),
+                      child: const Text('Keep local edits'),
+                    ),
                   FilledButton(
-                    onPressed: () => Navigator.pop(context, true),
+                    onPressed: () =>
+                        Navigator.pop(context, _DraftChoice.reload),
                     child: const Text('Reload'),
                   ),
                 ],
               ),
             );
             editor.endConfirmation();
-            if (reload == true && generation == editor.documentGeneration) {
-              editor.reloadInspected(stored);
+            if (context.mounted &&
+                choice != null &&
+                generation == editor.documentGeneration &&
+                edit == editor.editGeneration) {
+              if (choice == _DraftChoice.keepLocal) {
+                editor.keepLocalEdits(stored);
+              } else {
+                editor.reloadInspected(stored);
+              }
             }
           },
           child: Text('Inspect stored revision ${stored.revision} / Reload'),

@@ -32,6 +32,15 @@ class ParameterPreview extends ChangeNotifier {
       form.composing ||
       (content.value.isComposingRangeValid &&
           !content.value.composing.isCollapsed);
+  // Preserve the request form, never a resolution or an execution grant.
+  void captureFrom(ParameterPreview old) {
+    form.captureFrom(old.form);
+    content.value = old.content.value;
+    mode = old.mode;
+    profileId = old.profileId;
+    storageChanged();
+  }
+
   void notify() {
     if (!_disposed) notifyListeners();
   }

@@ -6,6 +6,8 @@ import 'package:flutter/widgets.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 
+part 'recovery.dart';
+
 enum LeaveChoice { save, discard, continueEditing }
 
 typedef LeavePrompt = Future<LeaveChoice> Function({required bool unknown});
@@ -38,6 +40,9 @@ final class DraftEditor extends ChangeNotifier {
   RuntimeFault? unknownFailure;
   PendingDraft? uncertainSave;
   String? uncertainDeleteId;
+  String? review;
+  ({int generation, int request})? reviewKey;
+  bool _missing = false;
   List<DraftSnapshot> items = const [];
   DraftCursor? nextCursor;
   String? selectedId;
@@ -47,6 +52,8 @@ final class DraftEditor extends ChangeNotifier {
   int documentGeneration = 0, editGeneration = 0;
   int _listGeneration = 0, _readGeneration = 0, _storedGeneration = 0;
   bool _disposed = false, _replacing = false;
+  // Discard restores the last known baseline until the lost write is checked.
+  bool _discardedSave = false;
   Future<bool>? _mutation;
   String _lastTitle = '', _lastBody = '';
 
@@ -93,6 +100,7 @@ final class DraftEditor extends ChangeNotifier {
       runtime.snapshot.phase == RuntimePhase.ready &&
       !runtime.snapshot.admissionPaused;
   bool get canOperate =>
+      !_disposed &&
       available &&
       unknownFailure == null &&
       !deciding &&
@@ -100,7 +108,9 @@ final class DraftEditor extends ChangeNotifier {
       !deleting &&
       !confirming;
   bool get canSave => hasDocument && canOperate && !unknown && !reading;
-  String get status => unknownFailure != null
+  String get status => unknown && review != null
+      ? 'Review required'
+      : unknownFailure != null
       ? 'Save/delete result unknown'
       : deleting
       ? 'Deleting…'
@@ -123,6 +133,7 @@ final class DraftEditor extends ChangeNotifier {
     if (_replacing) return;
     if (_lastTitle != title.text || _lastBody != body.text) {
       if (_lastBody != body.text) _bodyBytes = utf8.encode(body.text).length;
+      _discardedSave = false;
       editGeneration++;
       _lastTitle = title.text;
       _lastBody = body.text;
@@ -160,6 +171,7 @@ final class DraftEditor extends ChangeNotifier {
   }
 
   void _replace(DraftSnapshot? draft, {bool empty = false}) {
+    if (review != null) _clearReview();
     documentGeneration++;
     _readGeneration++;
     _storedGeneration++;
@@ -171,6 +183,11 @@ final class DraftEditor extends ChangeNotifier {
     unknown = false;
     notice = null;
     reading = false;
+    _loadText(draft);
+    _notify();
+  }
+
+  void _loadText(DraftSnapshot? draft) {
     _replacing = true;
     title.value = TextEditingValue(
       text: draft?.title ?? '',
@@ -184,18 +201,17 @@ final class DraftEditor extends ChangeNotifier {
     _lastBody = body.text;
     _bodyBytes = utf8.encode(body.text).length;
     _replacing = false;
-    _notify();
   }
 
   Future<bool> newDraft(LeavePrompt prompt) async {
-    if (!canOperate || !await leave(prompt)) return false;
+    if (!canOperate || !await leave(prompt) || !canOperate) return false;
     _replace(null);
     return true;
   }
 
   Future<bool> select(String id, LeavePrompt prompt) async {
     if (!canOperate || selectedId == id) return false;
-    if (!await leave(prompt)) return false;
+    if (!await leave(prompt) || !canOperate) return false;
     final generation = ++_readGeneration;
     selectedId = id;
     reading = true;
@@ -230,7 +246,9 @@ final class DraftEditor extends ChangeNotifier {
     if (_mutation != null) {
       return _mutation!; // Coalesce; never queue more writes.
     }
-    if (!hasDocument ||
+    if (_disposed ||
+        unknown ||
+        !hasDocument ||
         (runtime.snapshot.phase == RuntimePhase.fault &&
             !runtime.snapshot.scanQuarantined) ||
         reading ||
@@ -255,6 +273,7 @@ final class DraftEditor extends ChangeNotifier {
       title.text,
       body.text,
     );
+    _clearReview();
     inFlight = captured;
     error = null;
     notice = null;
@@ -273,7 +292,9 @@ final class DraftEditor extends ChangeNotifier {
         session: captured.documentGeneration,
         decision: decision,
       );
-      if (captured.documentGeneration != documentGeneration) return false;
+      if (_disposed || captured.documentGeneration != documentGeneration) {
+        return false;
+      }
       baseline = saved;
       selectedId = saved.id;
       _invalidateReads();
@@ -301,11 +322,25 @@ final class DraftEditor extends ChangeNotifier {
     error = RuntimeFault.from(e);
     unknown =
         error!.dispatched != false &&
-        error!.host != null &&
+        (error!.host != null || error!.cleanupUnconfirmed) &&
         error!.host != CoordinationFault.stopped &&
         error!.host != CoordinationFault.invalidState &&
         error!.host != CoordinationFault.staleRequest;
     if (unknown) {
+      if (runtime case RuntimeController controller) {
+        final matches = controller.retirement.pendingWrites.where(
+          (w) =>
+              w.kind == WriteKind.draft &&
+              w.objectId == baseline?.id &&
+              w.revision == baseline?.revision,
+        );
+        if (matches.length == 1) {
+          reviewKey = (
+            generation: controller.generation,
+            request: matches.single.request,
+          );
+        }
+      }
       unknownFailure ??= error;
       uncertainSave ??= inFlight;
       if (deleting) uncertainDeleteId ??= baseline?.id;
@@ -318,6 +353,7 @@ final class DraftEditor extends ChangeNotifier {
     if (!canOperate || target == null || pending || unknown || reading) {
       return Future.value(false);
     }
+    _clearReview();
     deleting = true;
     error = null;
     _mutation = _delete(target, documentGeneration);
@@ -331,7 +367,9 @@ final class DraftEditor extends ChangeNotifier {
         target.id,
         expectedRevision: target.revision,
       );
-      if (generation != documentGeneration || id != target.id) return false;
+      if (_disposed || generation != documentGeneration || id != target.id) {
+        return false;
+      }
       items = List.unmodifiable(items.where((d) => d.id != id));
       _replace(null, empty: true);
       unawaited(refresh());
@@ -364,7 +402,13 @@ final class DraftEditor extends ChangeNotifier {
 
   void reloadInspected([DraftSnapshot? inspected]) {
     final value = inspected ?? storedVersion;
-    if (value != null && !pending && !unknown && canOperate) _replace(value);
+    if (value != null &&
+        identical(value, storedVersion) &&
+        !pending &&
+        !composing &&
+        canOperate) {
+      _replace(value);
+    }
   }
 
   /// First navigation target wins until this decision settles. Discard settles
@@ -381,11 +425,20 @@ final class DraftEditor extends ChangeNotifier {
       var choice = await prompt(unknown: displayedUnknown);
       if (choice == LeaveChoice.continueEditing) return false;
       if (_mutation != null) await _mutation;
-      if (generation != documentGeneration) return false;
+      if (_disposed || generation != documentGeneration) return false;
       if (choice == LeaveChoice.discard) {
         if (unknown && !displayedUnknown) choice = await prompt(unknown: true);
-        if (choice != LeaveChoice.discard) return false;
-        _replace(baseline, empty: !hasDocument);
+        if (_disposed ||
+            generation != documentGeneration ||
+            choice != LeaveChoice.discard) {
+          return false;
+        }
+        if (unknown && review != null) {
+          _replace(storedVersion, empty: storedVersion == null);
+        } else {
+          _discardedSave = uncertainSave != null;
+          _replace(baseline, empty: !hasDocument);
+        }
         return true;
       }
       if (unknown) {

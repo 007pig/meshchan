@@ -148,6 +148,17 @@ class _DeviceViewState extends State<DeviceView> {
                 endpoint: true,
                 error: input.portError,
               ),
+              if (model.tcpReviewRequired &&
+                  session?.phase == ConnectionPhase.manual)
+                TextButton(
+                  onPressed:
+                      model.canChooseTarget &&
+                          !model.composing &&
+                          input.target != null
+                      ? model.confirmManualTcp
+                      : null,
+                  child: const Text('Use reviewed TCP address'),
+                ),
               if (target != null)
                 SelectableLabel('Selected target: ${_target(target)}'),
             ] else if (!loading && !ble && !tcp) ...[

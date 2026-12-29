@@ -13,6 +13,111 @@ sys.dont_write_bytecode = True
 import vm
 
 class ToolingChecks(unittest.TestCase):
+    def key_config(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        key = root / 'identity'
+        key.touch(mode=0o600)
+        (root / 'known_hosts').touch()
+        path = root / 'config.json'
+        path.write_text(json.dumps(dict(
+            host='192.0.2.1', user='test', uuid='00000000-0000-0000-0000-000000000000',
+            known_hosts=str(root / 'known_hosts'), runtime_dir=str(root / 'runtime'),
+            evidence_dir=str(root / 'evidence'), guest_root='/Users/test/probe',
+            identity_file=str(key), utm_name='test-guest')))
+        return path
+
+    def test_up_preserves_pin_across_dhcp_changes(self):
+        guest = vm.VM(self.key_config())
+        for state in ('started', 'paused', 'stopped'):
+            with self.subTest(state=state), patch.object(vm, 'call') as call, \
+                    patch.object(vm.subprocess, 'run') as run, contextlib.redirect_stdout(io.StringIO()):
+                call.return_value.stdout = state
+                run.side_effect = [subprocess.CompletedProcess([], 0, '192.0.2.2\n'),
+                                   subprocess.CompletedProcess([], 0)]
+                guest.up()
+                self.assertEqual(call.call_count, 1 if state == 'started' else 2)
+                if state != 'started':
+                    self.assertEqual(call.call_args.args[0], ['utmctl', 'start', 'test-guest'])
+                command = run.call_args.args[0]
+                for option in ('HostName=192.0.2.2', 'HostKeyAlias=192.0.2.1',
+                               'StrictHostKeyChecking=yes', 'BatchMode=yes'):
+                    self.assertIn(option, command)
+                self.assertIn('IOConsoleLocked', command[-1])
+
+    def test_up_retries_address_and_ssh_timeouts(self):
+        guest = vm.VM(self.key_config())
+        address = subprocess.CompletedProcess([], 0, '192.0.2.2')
+        with patch.object(vm, 'call') as call, patch.object(vm.subprocess, 'run') as run, \
+                patch.object(vm.time, 'sleep') as sleep, contextlib.redirect_stdout(io.StringIO()):
+            call.return_value.stdout = 'started'
+            run.side_effect = [subprocess.TimeoutExpired('utmctl', 10), address,
+                               subprocess.TimeoutExpired('ssh', 15), address,
+                               subprocess.CompletedProcess([], 0)]
+            guest.up()
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list],
+                             ['utmctl', 'utmctl', 'ssh', 'utmctl', 'ssh'])
+
+    def test_up_does_not_retry_failed_guard_after_timeout(self):
+        guest = vm.VM(self.key_config())
+        with patch.object(vm, 'call') as call, patch.object(vm.subprocess, 'run') as run, \
+                patch.object(vm.time, 'sleep') as sleep:
+            call.return_value.stdout = 'started'
+            run.side_effect = [subprocess.TimeoutExpired('utmctl', 10),
+                               subprocess.CompletedProcess([], 0, '192.0.2.2'),
+                               subprocess.CompletedProcess([], 1)]
+            with self.assertRaisesRegex(ValueError, 'guest identity'):
+                guest.up()
+            sleep.assert_called_once_with(2)
+
+    def test_up_bounds_repeated_timeouts(self):
+        guest = vm.VM(self.key_config())
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            self.assertLessEqual(elapsed, 90)
+
+        def probe(args, *, timeout, **kwargs):
+            if args[0] == 'utmctl':
+                advance(2)
+                return subprocess.CompletedProcess([], 0, '192.0.2.2')
+            advance(timeout)
+            raise subprocess.TimeoutExpired('ssh', timeout)
+
+        with patch.object(vm, 'call') as call, patch.object(vm.subprocess, 'run', probe), \
+                patch.object(vm.time, 'monotonic', lambda: elapsed), patch.object(vm.time, 'sleep', advance):
+            call.return_value.stdout = 'started'
+            with self.assertRaisesRegex(ValueError, 'unavailable after startup'):
+                guest.up()
+            self.assertEqual(elapsed, 90)
+
+    def test_up_refuses_unknown_state_and_authentication_failure(self):
+        guest = vm.VM(self.key_config())
+        with patch.object(vm, 'call') as call, patch.object(vm.subprocess, 'run') as run:
+            call.return_value.stdout = 'starting'
+            with self.assertRaisesRegex(ValueError, 'changing state'):
+                guest.up()
+            run.assert_not_called()
+            call.return_value.stdout = 'started'
+            run.side_effect = [subprocess.CompletedProcess([], 0, '192.0.2.2'),
+                               subprocess.CompletedProcess([], 255, stderr=b'Permission denied')]
+            with self.assertRaisesRegex(ValueError, 'pinned key'):
+                guest.up()
+            self.assertEqual(run.call_count, 2)
+
+    def test_key_cannot_fall_back_to_password(self):
+        path = self.key_config()
+        data = json.loads(path.read_text())
+        data['credentials_file'] = 'unused'
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'one authentication'):
+            vm.VM(path)
+
     def test_missing_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / 'config.json'

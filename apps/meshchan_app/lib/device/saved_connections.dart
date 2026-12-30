@@ -5,6 +5,7 @@ import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart'
     show CompanionTransportKind, TcpTarget, UsbSerialTarget;
 
+import '../widgets/dialog.dart';
 import '../drafts/view.dart';
 import '../profiles/choice.dart';
 import '../profiles/write_review.dart';
@@ -306,12 +307,12 @@ class _SavedConnectionsState extends State<SavedConnections> {
             TextButton(
               key: const ValueKey('connection-cancel-delete'),
               autofocus: true,
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () => closeCurrentDialog(context, false),
               child: const Text('Cancel'),
             ),
             FilledButton(
               key: const ValueKey('connection-confirm-delete'),
-              onPressed: () => Navigator.pop(context, true),
+              onPressed: () => closeCurrentDialog(context, true),
               child: const Text('Delete'),
             ),
           ],
@@ -321,6 +322,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
 
   Widget _form() {
     final e = editor;
+    final session = e.session;
     Widget field(
       String key,
       String label,
@@ -380,7 +382,9 @@ class _SavedConnectionsState extends State<SavedConnections> {
               key: const ValueKey('connection-save'),
               onPressed: enabled && e.canSave
                   ? () {
-                      if (enabled) unawaited(e.save());
+                      if (mounted && session == e.session && enabled) {
+                        unawaited(e.save());
+                      }
                     }
                   : null,
               child: Text(e.pending ? 'Saving…' : 'Save connection'),
@@ -391,7 +395,7 @@ class _SavedConnectionsState extends State<SavedConnections> {
                   model.composing || e.pending || e.deciding || e.quitting
                   ? null
                   : () {
-                      if (!model.composing) {
+                      if (mounted && session == e.session && !model.composing) {
                         unawaited(
                           e.leave(
                             ({required bool unknown}) => showDraftLeaveDialog(

@@ -31,6 +31,17 @@ void main() {
       ],
     );
     final runs = <DiagnosticRun>[];
+    const markers = [
+      'PRIVATE PROFILE NAME',
+      'tcp-private.invalid:54321',
+      'PRIVATE_BLE_NAME',
+      'PRIVATE_BLE_IDENTIFIER',
+      'PRIVATE_PIN',
+      'PRIVATE_TOKEN',
+      'PRIVATE_FRAME',
+      'PRIVATE_PROOF',
+      'PRIVATE_EXCEPTION',
+    ];
     for (var i = 0; i < 4; i++) {
       final privateRoute = ProfileRoute(routeDescriptor: 2, path: [0xab, 0xcd]);
       const privateEndpoints = ProfileTestEndpoints(
@@ -48,7 +59,7 @@ void main() {
       };
       final profile = await s.profiles.save(
         ProfileContent(
-          name: 'PRIVATE PROFILE NAME',
+          name: markers.join(' '),
           portHint: '/PRIVATE/serial-port',
           parameters: parameters,
         ),
@@ -234,9 +245,11 @@ void main() {
     expect(byOp['respond']!['result']['reason'], isNull);
     expect(byOp['respond']!['recoveryReason'], 'interrupted');
     final leaves = <Object?>[];
+    final fieldNames = <String>{};
     void walk(Object? value) {
       if (value is Map) {
         for (final entry in value.entries) {
+          fieldNames.add(entry.key as String);
           leaves.add(entry.key);
           walk(entry.value);
         }
@@ -250,6 +263,19 @@ void main() {
     }
 
     walk(all);
+    // Inspect parsed keys and string values, including embedded markers.
+    for (final text in leaves.whereType<String>()) {
+      for (final marker in [
+        ...markers,
+        '/PRIVATE/serial-port',
+        'PRIVATE CONTENT',
+        'PRIVATE CHAT BODY',
+        draft.id.value,
+        ...runs.map((run) => run.profileId!.value),
+      ]) {
+        expect(text, isNot(contains(marker)));
+      }
+    }
     for (final secret in [
       'PRIVATE PROFILE NAME',
       '/PRIVATE/serial-port',
@@ -268,6 +294,29 @@ void main() {
       'stack',
     ]) {
       expect(leaves, isNot(contains(secret)));
+    }
+    // A cleanup failure can have domain "host" without exposing an endpoint.
+    expect(
+      byOp['send']!['cleanup']['hostSubscriptions']['failures']
+          .single['domain'],
+      'host',
+    );
+    for (final field in [
+      'host',
+      'port',
+      'selectionId',
+      'peripheral',
+      'pin',
+      'token',
+      'frame',
+      'payload',
+      'content',
+      'source',
+      'lease',
+      'proof',
+      'exception',
+    ]) {
+      expect(fieldNames, isNot(contains(field)));
     }
     expect(
       (await s.history.read(fixtureId(1))).profileId,

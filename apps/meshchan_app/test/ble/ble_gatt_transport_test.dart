@@ -66,6 +66,9 @@ void main() {
             observer.complete();
           }
           await result.done;
+          expect(backend._observations, 1);
+          expect(backend.started, [1]);
+          expect(backend.completed, failObserver ? isEmpty : equals([1]));
           expect(binding.observerRetired, !failObserver);
           expect(binding.observerReleaseFailed, failObserver);
           expect(binding.resourcesReleased, !failObserver);
@@ -248,6 +251,10 @@ void main() {
         await fixture.submission(1, BleWriteSubmission.submitted);
         expect(bridge.broker.openPortCount, 2);
 
+        final observers = fixture.backend as _GatedObserverBackend;
+        // Passive discovery is first, then the live GATT transport.
+        expect(observers._observations, 2);
+        expect(observers.started, isEmpty);
         // No Close from the vanished Worker. The native owner is independent.
         final retiring = _Outcome(bridge.broker.settled);
         bridge.broker.workerExited();
@@ -265,9 +272,13 @@ void main() {
         expect(fixture.discovery.nativeResourcesReleased, isFalse);
         expect(fixture.discovery.observerRetired, isFalse);
         expect(retiring.completed, isFalse);
+        expect(observers.started, [2]);
+        expect(observers.completed, isEmpty);
         write.reply();
         observer.complete();
         await retiring.done;
+        expect(observers.started, [2, 1]);
+        expect(observers.completed, [2, 1]);
         expect(retiring.error, isNull);
         expect(fixture.discovery.resourcesReleased, isTrue);
         expect(fixture.discovery.observerRetired, isTrue);
@@ -3131,8 +3142,9 @@ final class _BridgeDriver {
 }
 
 final class _Fixture {
+  late final BleBackend backend;
   _Fixture({Future<void>? observerGate, void Function()? onObserverWait}) {
-    final backend = observerGate == null
+    backend = observerGate == null
         ? native
         : _GatedObserverBackend(native, observerGate, onObserverWait);
     root = BleDiscoveryOwner(backend, clock: clock);
@@ -3450,16 +3462,19 @@ final class _GatedObserverBackend implements BleBackend {
   final Future<void> _observerGate;
   final void Function()? _onObserverWait;
   int _observations = 0;
+  final started = <int>[], completed = <int>[];
 
   @override
   Stream<BleEvent> get events {
     late final StreamController<BleEvent> controller;
     late final StreamSubscription<BleEvent> upstream;
     late final bool gate;
+    late final int ordinal;
     controller = StreamController<BleEvent>(
       sync: true,
       onListen: () {
-        gate = ++_observations > 1 || gatePassive;
+        ordinal = ++_observations;
+        gate = ordinal > 1 || gatePassive;
         upstream = _native.events.listen(
           controller.add,
           onError: controller.addError,
@@ -3467,11 +3482,13 @@ final class _GatedObserverBackend implements BleBackend {
         );
       },
       onCancel: () async {
+        started.add(ordinal);
         await upstream.cancel();
         if (gate) {
           _onObserverWait?.call();
           await _observerGate;
         }
+        completed.add(ordinal);
       },
     );
     return controller.stream;

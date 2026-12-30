@@ -34,6 +34,71 @@ DiagnosticRun historyRun(
 );
 
 void main() {
+  testWidgets(
+    'retained actions cannot delete another run or acknowledge a newer warning',
+    (tester) async {
+      final runtime = DraftRuntime();
+      final model = HistoryModel(runtime);
+      final output = ExportCoordinator(runtime);
+      final refresh = Completer<ReplyValue>();
+      final reads = <String>[];
+      void warn(int revision) {
+        runtime.snapshot = RuntimeSnapshot(
+          generation: 1,
+          phase: RuntimePhase.ready,
+          maintenance: MaintenanceSnapshot(
+            null,
+            CoreErrorCode.storageWriteFailed,
+            revision,
+            revision: revision,
+          ),
+        );
+        runtime.states.add(runtime.snapshot);
+      }
+
+      runtime.onHistory = (request) async {
+        if (request is ReadHistory) {
+          reads.add(request.id);
+          return HistoryRunValue(historyRun(reads.length));
+        }
+        if (request is ReadMaintenanceStatus) return refresh.future;
+        fail('Unexpected mutation');
+      };
+      warn(1);
+      final loading = model.refreshMaintenance();
+      await model.select(historyRun(1).runId.value);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HistoryView(model: model, output: output),
+          ),
+        ),
+      );
+      VoidCallback capture(String label) => tester
+          .widget<TextButton>(find.widgetWithText(TextButton, label))
+          .onPressed!;
+      final staleDelete = capture('Delete selected record');
+      final staleAck = capture('Acknowledge failures');
+      final earlier = runtime.snapshot.maintenance!;
+      warn(2);
+      refresh.complete(MaintenanceValue(earlier, null));
+      await loading;
+      await model.select(historyRun(2).runId.value);
+      expect(model.maintenance!.revision, 2);
+      staleDelete();
+      staleAck();
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(reads, [historyRun(1).runId.value, historyRun(2).runId.value]);
+      expect(model.maintenanceError, isNull);
+      expect(model.detail!.runId, historyRun(2).runId);
+      await tester.pumpWidget(const SizedBox());
+      model.dispose();
+      output.dispose();
+      await runtime.states.close();
+    },
+  );
+
   test(
     'strict UTC grammar rejects timezone omission, invalid dates and overflow',
     () {

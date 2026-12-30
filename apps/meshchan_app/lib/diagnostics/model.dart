@@ -21,6 +21,7 @@ final class DiagnosticsModel extends ParameterPreview {
   DiagnosticHandle? _handle;
   DiagnosticHandle? get handle =>
       _handle?.generation == runtime.snapshot.generation ? _handle : null;
+  bool _disposed = false;
   bool starting = false;
   RuntimeFault? actionFailure, cancelFailure;
   // Explicit local input context, separate from safe result snapshots.
@@ -86,6 +87,7 @@ final class DiagnosticsModel extends ParameterPreview {
           !attempt!.done &&
           runtime.snapshot.phase != RuntimePhase.fault);
   bool get _canAdmit =>
+      !_disposed &&
       !locked &&
       device.canAccess &&
       device.allowAction() &&
@@ -112,7 +114,8 @@ final class DiagnosticsModel extends ParameterPreview {
   bool get canCancel {
     final current = handle;
     final observed = matchingAttempt;
-    return current != null &&
+    return !_disposed &&
+        current != null &&
         cancelRequested != current.id &&
         runtime.acceptsControlRequests &&
         (observed == null ? starting : !observed.done);
@@ -172,7 +175,10 @@ final class DiagnosticsModel extends ParameterPreview {
       actionFailure = null;
       cancelFailure = null;
       cancelRequested = null;
-      _selection = device.selectionIdentity;
+      final selection = _selection = device.selectionIdentity;
+      final action = operation == DiagnosticOperation.ping
+          ? 'Ping'
+          : 'Responder';
       final current = _handle = runtime.startRecordedDiagnostic(
         target,
         request,
@@ -182,11 +188,22 @@ final class DiagnosticsModel extends ParameterPreview {
       frozenRequest = request;
       device.trackDiagnostic(
         current,
-        operation == DiagnosticOperation.ping ? 'Ping' : 'Responder',
+        action,
         target,
-        cancelDiagnostic,
+        () => _cancel(current),
         () => starting,
         () => composing,
+        () => (
+          handle: current,
+          action: action,
+          target: target,
+          source: source,
+          selection: selection,
+          starting: starting,
+          failure: actionFailure,
+          cancelRequested: cancelRequested == current.id,
+          cancelFailure: cancelFailure,
+        ),
       );
       notify();
       await current.accepted;
@@ -208,24 +225,37 @@ final class DiagnosticsModel extends ParameterPreview {
     }
   }
 
-  Future<void> cancelDiagnostic() async {
+  Future<void> Function()? get cancelAction {
     final current = handle;
-    if (current == null || !canCancel || deferChangeForComposition()) {
+    return current != null && canCancel ? () => _cancel(current) : null;
+  }
+
+  Future<void> cancelDiagnostic() async => cancelAction?.call();
+
+  Future<void> _cancel(DiagnosticHandle current) async {
+    if (!identical(handle, current) ||
+        !canCancel ||
+        deferChangeForComposition()) {
       return;
     }
     cancelRequested = current.id;
-    notify();
+    device.diagnosticResolved(current);
     try {
       await runtime.cancelRecordedDiagnostic(current);
     } catch (e) {
-      if (!identical(handle, current) || cancelRequested != current.id) return;
+      if (_disposed ||
+          !identical(handle, current) ||
+          cancelRequested != current.id) {
+        return;
+      }
       cancelFailure = RuntimeFault.from(e);
-      notify();
+      device.diagnosticResolved(current);
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     device.removeListener(notify);
     unawaited(_states.cancel());
     super.dispose();

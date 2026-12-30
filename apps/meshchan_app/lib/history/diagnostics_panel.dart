@@ -20,7 +20,10 @@ class DiagnosticsPanel extends StatelessWidget {
     builder: (context, _) {
       final h = coordinator.history;
       void show(bool value, {String? runId}) {
-        if (coordinator.diagnostics.deferChangeForComposition()) return;
+        if (!context.mounted ||
+            coordinator.diagnostics.deferChangeForComposition()) {
+          return;
+        }
         if (h.composing) {
           h.allowChange();
           return;
@@ -61,12 +64,24 @@ class DiagnosticsPanel extends StatelessWidget {
                           final model = coordinator.diagnostics;
                           final previous = model.previousRun;
                           final id = (previous ?? model.attempt)?.runId;
+                          final current =
+                              previous == null &&
+                              model.failedRequest == null &&
+                              model.matchingAttempt?.runId == id;
                           return id == null
                               ? const SizedBox.shrink()
                               : TextButton(
-                                  onPressed: () => show(true, runId: id),
+                                  onPressed: () {
+                                    if (!context.mounted ||
+                                        (model.previousRun ?? model.attempt)
+                                                ?.runId !=
+                                            id) {
+                                      return;
+                                    }
+                                    show(true, runId: id);
+                                  },
                                   child: Text(
-                                    previous == null
+                                    current
                                         ? 'Read this run from history'
                                         : 'Read the previous run from history',
                                   ),

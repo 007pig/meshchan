@@ -131,6 +131,7 @@ final class _HeldSocket implements TcpSocket {
   final RawSocket socket;
   final closing = Completer<void>(), allowClose = Completer<void>();
   int closes = 0, completed = 0;
+  final progress = <int>[];
 
   @override
   Stream<RawSocketEvent> get events => socket;
@@ -139,7 +140,12 @@ final class _HeldSocket implements TcpSocket {
   @override
   Uint8List? read(int count) => socket.read(count);
   @override
-  int write(Uint8List bytes, int offset) => socket.write(bytes, offset);
+  int write(Uint8List bytes, int offset) {
+    final written = socket.write(bytes, offset);
+    progress.add(written);
+    return written;
+  }
+
   @override
   set writeEventsEnabled(bool value) => socket.writeEventsEnabled = value;
 
@@ -163,7 +169,7 @@ void main() {
     final observer = Completer<void>(), allowCancel = Completer<void>();
     final evidence = LinkEvidence();
     late _HeldSocket socket;
-    var lookups = 0, cancellations = 0;
+    var lookups = 0, cancellations = 0, canceled = 0;
     final check = FiniteDeviceCheck(
       4,
       target,
@@ -189,6 +195,7 @@ void main() {
         observer.complete();
         await allowCancel.future;
         await subscription.cancel();
+        canceled++;
       },
     );
     final work = check.run();
@@ -212,6 +219,11 @@ void main() {
       evidence.resources[LinkResource.checkObserver],
       ReleaseState.releasing,
     );
+    expect(canceled, 0);
+    // Two three-byte headers and payloads of two and sixteen bytes.
+    expect(socket.progress.length, greaterThanOrEqualTo(2));
+    expect(socket.progress.reduce((a, b) => a + b), 24);
+    final writes = socket.progress.length;
     allowCancel.complete();
     await work.timeout(tcpWatchdog);
     await listener.close();
@@ -219,6 +231,7 @@ void main() {
       (lookups, evidence.opens, evidence.deliveries, listener.peers.length),
       (1, 1, 1, 1),
     );
+    expect((socket.progress.length, canceled), (writes, 1));
     expect(check.snapshot.resultObservedAt, observed);
     expect(check.snapshot.released, isTrue);
     expect(
@@ -246,9 +259,21 @@ void main() {
       () async {
         final owner = await TcpOwnershipFixture.bind();
         final listener = owner.endpoint;
+        final sockets = <_HeldSocket>[];
         final fixture = await _WorkerFixture.open(
           listener,
           lookupFailure: trial == _Trial.lookup,
+          connector: (host, port) async {
+            final task = await RawSocket.startConnect(host, port);
+            return TcpConnectionTask(
+              socket: task.socket.then((raw) {
+                final socket = _HeldSocket(raw)..allowClose.complete();
+                sockets.add(socket);
+                return socket;
+              }),
+              cancel: task.cancel,
+            );
+          },
         );
         final worker = fixture.worker;
         final target = fixture.target;
@@ -293,6 +318,7 @@ void main() {
           await peer.peer.disconnected.timeout(tcpWatchdog);
         }
         await fixture.settle();
+        final calls = [for (final socket in sockets) ...socket.progress];
         if (blocked) {
           expect(link.resources[LinkResource.lease], ReleaseState.released);
           final before = fixture.counts;
@@ -370,6 +396,26 @@ void main() {
           wire,
         );
         expect(link.submissions, wire.length);
+        expect(sockets, hasLength(connected));
+        for (final socket in sockets) {
+          expect((socket.closes, socket.completed), (1, 1));
+          expect(socket.progress, calls);
+        }
+        // A short write can require multiple calls. Compare byte progress
+        // with independently decoded payloads and their framing overhead.
+        final bytes = calls.fold<int>(0, (total, n) => total + n);
+        expect(calls.length, greaterThanOrEqualTo(wire.length));
+        expect(
+          bytes,
+          listener.peers
+              .expand((p) => p.receivedFrames)
+              .fold<int>(0, (total, frame) => total + 3 + frame.length),
+        );
+        if (Platform.environment['MESHCHAN_TEST_COUNTS'] == '1') {
+          stdout.writeln(
+            'TCP ${trial.name} $timing B=$successor calls=${calls.length} bytes=$bytes',
+          );
+        }
         expect(
           link.commands.map((c) => c.ordinal),
           List.generate(link.commands.length, (i) => i + 1),
@@ -1421,6 +1467,9 @@ void _switchTests() {
             runtime.snapshot.deviceCheck != null &&
             (!success || runtime.snapshot.deviceCheck!.info != null),
       );
+      final cancelA = tester
+          .widget<TextButton>(find.widgetWithText(TextButton, 'Cancel check'))
+          .onPressed!;
       final before = runtime.snapshot.deviceCheck!;
       final observed = before.resultObservedAt;
       if (success) {
@@ -1552,6 +1601,7 @@ void _switchTests() {
             );
             await peer.expectQuery();
             stale!();
+            cancelA();
             control.send('late release');
             await expectLater(
               runtime.cancelDeviceCheck((

@@ -43,6 +43,20 @@ final class DeviceModel extends ChangeNotifier {
   final _switch = _TargetSwitch();
   late final connectionEditor = ConnectionEditor(runtime);
   bool _disposed = false;
+
+  void beginQuit() {
+    _switch.clear();
+    connectionEditor.quitting = true;
+  }
+
+  ConnectionTarget? _requestedTarget;
+  SavedSource? _requestedSource;
+  DeviceCheckOptions? _requestedOptions;
+  ConnectionTarget? get requestedTarget => _requestedTarget;
+  SavedSource? get requestedSource => _requestedSource;
+  DeviceCheckOptions? get requestedOptions => _requestedOptions;
+  bool get requestSelectionChanged => _requestedSelection != selectionIdentity;
+
   void _notify() {
     if (_disposed) return;
     _updateSwitch();
@@ -270,6 +284,7 @@ final class DeviceModel extends ChangeNotifier {
   }
 
   bool get canAccess =>
+      !_disposed &&
       _switch.next == null &&
       !connectionEditor.quitting &&
       snapshot.retry?.active != true &&
@@ -428,7 +443,9 @@ final class DeviceModel extends ChangeNotifier {
 
   int? get _cancelableCheck {
     final attempt = checkAttempt;
-    if (snapshot.phase == RuntimePhase.fault || !allowAction()) return null;
+    if (_disposed || snapshot.phase == RuntimePhase.fault || !allowAction()) {
+      return null;
+    }
     final id = starting && attempt == null
         ? handle?.id
         : attempt != null &&
@@ -611,6 +628,7 @@ final class DeviceModel extends ChangeNotifier {
     _notify();
   }
 
+  Object? _scanRequest;
   Future<void> scanBle() async {
     final controller = _controller;
     if (controller == null || !canScanBle) return;
@@ -620,19 +638,33 @@ final class DeviceModel extends ChangeNotifier {
     }
     actionFailure = null;
     final generation = controller.connections.discoveryGeneration;
+    final request = _scanRequest = Object();
     try {
+      final admission = controller.startBleScan();
       _trackDiscovery(_Discovery.scan);
-      await controller.startBleScan();
+      await admission;
     } catch (error) {
-      if (generation != controller.connections.discoveryGeneration) return;
+      if (_disposed ||
+          request != _scanRequest ||
+          generation != controller.connections.discoveryGeneration) {
+        return;
+      }
       final failure = RuntimeFault.from(error);
       if (failure.host != CoordinationFault.stopped) actionFailure = failure;
     }
     _notify();
   }
 
+  VoidCallback? get stopScanAction {
+    final key = _controller?.bleScanKey;
+    if (key == null || !canStopBleScan) return null;
+    return () {
+      if (!_disposed && canStopBleScan) _controller?.stopBleScan(key: key);
+    };
+  }
+
   void stopBleScan() {
-    if (canStopBleScan) _controller?.stopBleScan();
+    stopScanAction?.call();
   }
 
   BleTarget? selectBle(BleCandidateId candidate) {
@@ -737,6 +769,9 @@ final class DeviceModel extends ChangeNotifier {
     }
     ++_checkVersion;
     _retrySelection = null;
+    _requestedTarget = target;
+    _requestedSource = source;
+    _requestedOptions = checkOptions;
     _requestedSelection = selectionIdentity;
     starting = true;
     actionFailure = null;
@@ -753,7 +788,7 @@ final class DeviceModel extends ChangeNotifier {
         checkOptions,
         source: source,
       );
-      _trackOperation(next, 'Check', target, cancel);
+      _trackOperation(next, 'Check', target, () => _cancel(next, next.key));
       _observeRuntimeState(snapshot);
       await next.accepted;
     } catch (e) {
@@ -765,16 +800,36 @@ final class DeviceModel extends ChangeNotifier {
     }
   }
 
-  Future<void> cancel() async {
+  Future<void> Function()? get cancelCheckAction {
+    final owner = handle;
     final id = _cancelableCheck;
-    if (id == null) return;
-    final key = handle?.key ?? (generation: snapshot.generation, id: id);
+    if (id == null) return null;
+    final key = (generation: snapshot.generation, id: id);
+    return () => _cancel(owner, key);
+  }
+
+  Future<void> cancel() async => cancelCheckAction?.call();
+
+  Future<void> _cancel(DeviceCheckHandle? owner, DeviceCheckKey key) async {
+    final id = _cancelableCheck;
+    if (id == null ||
+        id != key.id ||
+        snapshot.generation != key.generation ||
+        !identical(handle, owner) ||
+        owner != null && owner.key != key) {
+      return;
+    }
     cancelRequested = id;
     _notify();
     try {
       await runtime.cancelDeviceCheck(key);
     } catch (e) {
-      if (cancelRequested != id) return;
+      if (_disposed ||
+          !identical(handle, owner) ||
+          snapshot.generation != key.generation ||
+          cancelRequested != id) {
+        return;
+      }
       cancelFailure = RuntimeFault.from(e);
       _notify();
     }

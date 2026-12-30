@@ -657,7 +657,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await showDevice();
     await tester.ensureVisible(cancel);
-    expect(tester.widget<TextButton>(cancel).onPressed, isNotNull);
+    final staleCancel = tester.widget<TextButton>(cancel).onPressed!;
     await tester.tap(cancel);
     await tester.pump();
     expect(
@@ -672,6 +672,17 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('preparation timed out'), findsOneWidget);
     expect(find.textContaining('Request status observed:'), findsOneWidget);
+    final request = find.text('Previous Check request #1');
+    expect(request, findsOneWidget);
+    for (final message in [
+      find.textContaining('preparation timed out'),
+      find.text('Cancel was requested.'),
+    ]) {
+      expect(
+        tester.getTopLeft(message).dy,
+        greaterThan(tester.getTopLeft(request).dy),
+      );
+    }
     expect(find.text('Previous Check'), findsOneWidget);
     expect(
       find.textContaining('Check 99 · TCP previous.example'),
@@ -683,6 +694,8 @@ void main() {
     await tester.tap(check);
     await tester.pump();
     expect(find.textContaining('preparation timed out'), findsNothing);
+    staleCancel();
+    expect(runtime.cancels, [1]);
     runtime.snapshot = RuntimeSnapshot(
       generation: 1,
       phase: RuntimePhase.ready,

@@ -1295,6 +1295,7 @@ void main() {
         ),
       );
       final scan = find.widgetWithText(TextButton, 'Scan');
+      VoidCallback? staleStop;
       for (final (state, authorization, message) in [
         ('unauthorized', 'denied', 'Bluetooth access was denied.'),
         ('unauthorized', 'restricted', 'macOS restricts Bluetooth access.'),
@@ -1303,9 +1304,16 @@ void main() {
       ]) {
         await tester.runAsync(() async {
           await tester.tap(scan);
-          (await fixture.request(
-            'activate',
-          )).reply({..._ready, 'state': state, 'authorization': authorization});
+          final activation = await fixture.request('activate');
+          await tester.pump();
+          staleStop ??= tester
+              .widget<TextButton>(find.widgetWithText(TextButton, 'Stop scan'))
+              .onPressed!;
+          activation.reply({
+            ..._ready,
+            'state': state,
+            'authorization': authorization,
+          });
           await fixture.waitFree();
         });
         await tester.pump();
@@ -1318,6 +1326,11 @@ void main() {
         await tester.tap(scan);
         return fixture.startAtChannel();
       }))!;
+      staleStop!();
+      expect(
+        fixture.quit.device.bleSnapshot!.phase,
+        BleDiscoveryPhase.scanning,
+      );
       await tester.runAsync(() => fixture.quarantine(generation, clock));
       await tester.pump();
       expect(

@@ -15,6 +15,7 @@ import '../profiles/choice.dart';
 import '../runtime/controller.dart';
 import '../runtime/protocol.dart';
 import '../widgets/selectable_label.dart';
+import 'activity.dart';
 import 'model.dart';
 import 'saved_connections.dart';
 import 'switch_view.dart';
@@ -54,12 +55,10 @@ class _DeviceViewState extends State<DeviceView> {
       final selection = model.selectionIdentity;
       final info = model.snapshot.lastDeviceInfo;
       final unknown = model.snapshot.phase == RuntimePhase.fault;
-      final released = !unknown && (attempt == null || attempt.released);
+      final activity = DeviceActivity(model);
+      final currentCheck = activity.checkActive && model.checkAttempt != null;
       final tcp = model.mode == DeviceConnectionMode.tcp;
       final ble = model.mode == DeviceConnectionMode.ble;
-      final diagnosticActive =
-          model.snapshot.gate == DeviceGateState.occupied &&
-          model.snapshot.operation?.done == false;
       final connection = GuardedChoice<DeviceConnectionMode>(
         label: switch (model.mode) {
           DeviceConnectionMode.usb => 'Connection: USB',
@@ -87,24 +86,7 @@ class _DeviceViewState extends State<DeviceView> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (unknown)
-              const Text('The app encountered a runtime fault.')
-            else if (diagnosticActive)
-              const Text(
-                'The current diagnostic is using the device. Release is pending.',
-              )
-            else if (model.snapshot.gate == DeviceGateState.occupied)
-              const Text(
-                'Device busy. Wait for release before starting another operation.',
-              )
-            else if (!ble && attempt?.target is! BleTarget)
-              Text(
-                model.snapshot.gate != DeviceGateState.free
-                    ? 'Device resource release is unconfirmed.'
-                    : released
-                    ? 'Not connected'
-                    : 'Check ${attempt!.id}: ${attempt.state.name}',
-              ),
+            OperationStatus(activity: activity, onDevice: true),
             Wrap(
               key: _targetSection,
               spacing: 8,
@@ -293,18 +275,10 @@ class _DeviceViewState extends State<DeviceView> {
                       : null,
                   filled: true,
                 ),
-                _deviceButton(
-                  'Cancel check',
-                  model.canCancelCheck ? model.cancel : null,
-                ),
+                _deviceButton('Cancel check', model.cancelCheckAction),
               ],
             ),
             TargetSwitch(model: model),
-            if (model.snapshot.retry case final retry?
-                when retry.id == attempt?.id)
-              _RetryStatus(model: model, retry: retry, attempt: attempt!),
-            if (model.restrictionMessage case final message?)
-              Semantics(liveRegion: true, child: Text(message)),
             if (target == null && !loading && !ble && !tcp)
               Text(
                 model.listed && !model.stale && model.ports.isNotEmpty
@@ -315,7 +289,12 @@ class _DeviceViewState extends State<DeviceView> {
               const Text('Choose Use this configuration or Use manual input.'),
             if (model.actionFailure case final failure? when !ble)
               Text('Request failed: ${failure.code}'),
-            _CheckRequest(model: model),
+
+            if (model.snapshot.deviceCheck case final previous?
+                when attempt == null)
+              Text(
+                'Previous Check #${previous.id} · ${_wiredResult(previous, workerExited: model.snapshot.workerExited)}',
+              ),
             if (model.selectionChanged)
               const Text('The last Check used a previous selection.'),
             if (attempt?.target is BleTarget)
@@ -324,14 +303,11 @@ class _DeviceViewState extends State<DeviceView> {
                 runtimeFault: unknown,
                 gate: model.snapshot.gate,
                 targetLabel: model.attemptBleLabel,
+                active: currentCheck,
               )
             else if (attempt != null) ...[
               const Divider(),
-              Text(
-                model.checkAttempt == null
-                    ? 'Previous Check'
-                    : 'Active / last attempt',
-              ),
+              Text(currentCheck ? 'Current Check' : 'Previous Check'),
               SelectableLabel(
                 'Check ${attempt.id} · ${_target(attempt.target)}\nRequest ${attempt.options.requestSeconds} s · Initialization ${attempt.options.initializationSeconds} s · Startup ${attempt.options.startupMilliseconds} ms\nSession: ${attempt.state.name}\nCancel applied: ${attempt.cancelApplied}\nSession cleanup: ${attempt.sessionCleanup.name}\nHost observer cleanup: ${attempt.observerCleanup.name}',
               ),
@@ -345,8 +321,8 @@ class _DeviceViewState extends State<DeviceView> {
                 ),
               ),
               if (attempt.resultObservedAt case final observed?)
-                Text('Result observed: ${_localTime(observed)}'),
-              Text(_wiredCleanup(attempt, model.snapshot)),
+                Text('Result observed: ${localObservation(observed)}'),
+              Text(wiredCleanup(attempt, model.snapshot)),
               if (attempt.cleanupFailure != null)
                 Text(
                   'Session cleanup: ${_failure(attempt.cleanupFailure!)} (release unconfirmed)',
@@ -354,11 +330,13 @@ class _DeviceViewState extends State<DeviceView> {
               if (attempt.observerFailure != null)
                 Text('Host observation: ${_failure(attempt.observerFailure!)}'),
             ],
+            if (!activity.checkActive)
+              CheckProgress(model: model, onDevice: true, active: false),
             if (info != null) ...[
               const Divider(),
               const Text('Last successful device information'),
               SelectableLabel(
-                '${_source(info.target, bleLabel: model.lastBleInfoLabel)}\nObserved: ${_localTime(info.observedAt)}\nName: ${info.nodeName}\nModel: ${info.hardwareModel}\nFirmware: ${info.firmwareVersion}\nBuild date: ${info.firmwareBuildDate}\nReported protocol code: ${info.protocolVersion}\nInitialization app target: ${info.appTargetVersion}\nTX power: ${info.txPowerDbm} dBm · Maximum: ${info.maxTxPowerDbm} dBm\nFrequency: ${info.radioFrequencyKhz} kHz\nBandwidth: ${info.radioBandwidthHz} Hz\nSpreading factor: ${info.radioSpreadingFactor}\nCoding rate code: ${info.radioCodingRate}\nAdvert type: ${info.advertType}\nMax contacts: ${info.maxContacts} · Max channels: ${info.maxChannels}\nRepeat enabled: ${info.repeatEnabled ?? 'Unavailable'}\nPath hash mode: ${info.pathHashMode ?? 'Unavailable'}',
+                '${_source(info.target, bleLabel: model.lastBleInfoLabel)}\nObserved: ${localObservation(info.observedAt)}\nName: ${info.nodeName}\nModel: ${info.hardwareModel}\nFirmware: ${info.firmwareVersion}\nBuild date: ${info.firmwareBuildDate}\nReported protocol code: ${info.protocolVersion}\nInitialization app target: ${info.appTargetVersion}\nTX power: ${info.txPowerDbm} dBm · Maximum: ${info.maxTxPowerDbm} dBm\nFrequency: ${info.radioFrequencyKhz} kHz\nBandwidth: ${info.radioBandwidthHz} Hz\nSpreading factor: ${info.radioSpreadingFactor}\nCoding rate code: ${info.radioCodingRate}\nAdvert type: ${info.advertType}\nMax contacts: ${info.maxContacts} · Max channels: ${info.maxChannels}\nRepeat enabled: ${info.repeatEnabled ?? 'Unavailable'}\nPath hash mode: ${info.pathHashMode ?? 'Unavailable'}',
               ),
             ],
             if (session != null)
@@ -483,10 +461,7 @@ class _BleControls extends StatelessWidget {
           spacing: 12,
           children: [
             _deviceButton('Scan', model.canScanBle ? model.scanBle : null),
-            _deviceButton(
-              'Stop scan',
-              model.canStopBleScan ? model.stopBleScan : null,
-            ),
+            _deviceButton('Stop scan', model.stopScanAction),
           ],
         ),
         Semantics(
@@ -660,181 +635,19 @@ String _wiredResult(DeviceCheckSnapshot attempt, {required bool workerExited}) {
       : 'Waiting for the Check result…';
 }
 
-bool _wiredCleanupConfirmed(
-  DeviceCheckSnapshot attempt,
-  RuntimeSnapshot snapshot,
-) => attempt.gateReleased && attempt.released && snapshot.checkCleanup == null;
-
-String _wiredCleanup(DeviceCheckSnapshot attempt, RuntimeSnapshot snapshot) {
-  if (snapshot.checkCleanup == DeviceRestriction.quarantined ||
-      attempt.sessionCleanup == DeviceCleanup.failed ||
-      attempt.observerCleanup == DeviceCleanup.failed ||
-      !attempt.gateReleased && snapshot.phase == RuntimePhase.fault) {
-    return 'Local cleanup is unconfirmed.';
-  }
-  if (_wiredCleanupConfirmed(attempt, snapshot)) {
-    return 'Local cleanup finished.';
-  }
-  return attempt.resultObservedAt == null
-      ? 'Local cleanup has not finished.'
-      : 'Check finished. Waiting for cleanup.';
-}
-
-class _RetryStatus extends StatelessWidget {
-  const _RetryStatus({
-    required this.model,
-    required this.retry,
-    required this.attempt,
-  });
-  final DeviceModel model;
-  final CheckRetryStatus retry;
-  final DeviceCheckSnapshot attempt;
-
-  String get status {
-    final label = 'Attempt ${retry.child} of 3';
-    if (retry.active && model.snapshot.phase == RuntimePhase.fault) {
-      return '$label. Retry status unknown. Device access is blocked.';
-    }
-    if (retry.active && model.cancelRequested == retry.id) {
-      return '$label. Canceling the check…';
-    }
-    if (retry.waiting case final delay? when retry.active) {
-      final wait = delay.inSeconds == 1 ? '1 second' : '2 seconds';
-      return '$label failed during host lookup. Retrying in $wait.';
-    }
-    return switch (retry.end) {
-      RetryEnd.success => '$label succeeded.',
-      RetryEnd.canceled => '$label. Check canceled.',
-      RetryEnd.revoked => '$label. Retry permission withdrawn.',
-      RetryEnd.exhausted => '$label failed. No retries left.',
-      RetryEnd.budget => '$label. Not enough initialization time remaining.',
-      RetryEnd.failed =>
-        '$label failed. This failure cannot be retried automatically.',
-      RetryEnd.cleanup when _wiredCleanupConfirmed(attempt, model.snapshot) =>
-        '$label. Cleanup confirmed later. No retry.',
-      RetryEnd.cleanup => '$label. Cleanup unconfirmed. No retry.',
-      RetryEnd.access =>
-        '$label. Device access could not be verified. No retry.',
-      null when attempt.resultObservedAt == null => '$label in progress…',
-      null when !attempt.gateReleased => '$label. Waiting for cleanup…',
-      null => '$label. Checking retry eligibility…',
-    };
-  }
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Semantics(liveRegion: true, child: Text(status)),
-      for (final previous in retry.results)
-        if (previous.child < retry.child)
-          Text(
-            'Attempt ${previous.child} of 3 failed during host lookup'
-            '${previous.observedAt == null ? '' : ' at ${_localTime(previous.observedAt!)}'}. '
-            '${previous.released ? 'Local cleanup finished.' : 'Cleanup unconfirmed.'}',
-          ),
-    ],
-  );
-}
-
-class _CheckRequest extends StatelessWidget {
-  const _CheckRequest({required this.model});
-  final DeviceModel model;
-
-  @override
-  Widget build(BuildContext context) {
-    final attempt = model.checkAttempt;
-    final targetLabel = model.checkBleLabel;
-    final failure = model.checkRequestFailure;
-    final canceled = model.cancelRequested != null;
-    final showRequestStatus =
-        attempt == null || (attempt.target is! BleTarget && failure != null);
-    final admission = model.snapshot.workerExited
-        ? 'Check result unknown.'
-        : model.starting
-        ? 'Check requested. Waiting for admission…'
-        : 'Check accepted. Waiting for device status…';
-    final time = failure == null
-        ? model.checkRequestedAt
-        : model.checkRequestResolvedAt;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (attempt == null && targetLabel != null)
-          Text('Check target: $targetLabel'),
-        if (showRequestStatus && (failure != null || model.handle != null))
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              failure == null
-                  ? admission
-                  : _checkAdmissionFailure(
-                      failure,
-                      workerExited: model.snapshot.workerExited,
-                    ),
-            ),
-          ),
-        if (showRequestStatus && time != null)
-          Text(
-            '${failure == null ? 'Requested' : 'Request status observed'}: ${_localTime(time)}',
-          ),
-        if (attempt == null &&
-            (failure?.host == CoordinationFault.requestUnknown ||
-                failure?.host == CoordinationFault.bleAdmissionInterrupted) &&
-            model.snapshot.gate != DeviceGateState.free)
-          const Text('Device resource release is unconfirmed.'),
-        if (attempt == null &&
-            (failure?.host == CoordinationFault.bleAdmissionTimeout ||
-                failure?.host == CoordinationFault.startCanceled) &&
-            model.snapshot.gate != DeviceGateState.free)
-          const Text('Waiting for Check preparation to release its resources.'),
-        if (attempt?.cancellation == DeviceCheckCancellation.requested &&
-            attempt?.id == model.cancelRequested)
-          const Text('The Check received the cancellation request.')
-        else if (model.cancelFailure != null)
-          const Text('Meshchan could not confirm that Cancel was received.')
-        else if (canceled)
-          Text(
-            attempt?.settled == true ||
-                    failure != null ||
-                    model.snapshot.phase == RuntimePhase.fault
-                ? 'Cancel was requested.'
-                : 'Cancel requested. Waiting for the Check to respond…',
-          ),
-      ],
-    );
-  }
-}
-
-String _checkAdmissionFailure(
-  RuntimeFault failure, {
-  required bool workerExited,
-}) => switch (failure.host) {
-  CoordinationFault.bleSelectionUnavailable => 'Check could not start because the Bluetooth selection expired. Select a device again, or scan for it.',
-  CoordinationFault.commandPathUnverified => 'Check could not start because Meshchan could not verify the Companion command path.',
-  CoordinationFault.bleAdmissionTimeout => 'Check could not start because preparation timed out. Try again when Check device is available.',
-  CoordinationFault.bleAdmissionInterrupted =>
-    'Check could not start because Bluetooth preparation was interrupted.',
-  CoordinationFault.checkDispatchTimeout => 'Check could not start because the request timed out before it could be sent.',
-  CoordinationFault.startCanceled => 'Check was canceled before it started.',
-  CoordinationFault.requestUnknown =>
-    workerExited ? 'The Check start acknowledgment is unknown.' : 'The Check start acknowledgment is unknown. Meshchan will show device status as it becomes available.',
-  CoordinationFault.deviceBusy =>
-    'Check did not start. Device resources are unavailable.',
-  _ => 'Check could not start (${failure.code}).',
-};
-
 class _BleCheckResult extends StatelessWidget {
   const _BleCheckResult({
     required this.attempt,
     required this.runtimeFault,
     required this.gate,
     required this.targetLabel,
+    required this.active,
   });
   final DeviceCheckSnapshot attempt;
   final bool runtimeFault;
   final DeviceGateState gate;
   final String? targetLabel;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
@@ -888,7 +701,7 @@ class _BleCheckResult extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Divider(),
-        const Text('Latest Check result'),
+        Text(active ? 'Latest Check result' : 'Previous Check'),
         if (targetLabel case final label?) Text('Check target: $label'),
         Semantics(
           liveRegion: true,
@@ -896,7 +709,7 @@ class _BleCheckResult extends StatelessWidget {
         ),
         if (result != null)
           if (attempt.resultObservedAt case final observed?)
-            Text('Observed: ${_localTime(observed)}'),
+            Text('Observed: ${localObservation(observed)}'),
         const Text('Check cleanup'),
         Semantics(liveRegion: true, child: Text(cleanup)),
         if (attempt.cleanupFailure != null &&
@@ -968,12 +781,6 @@ String _bleCheckFailure(DeviceFailure failure) {
       _ => 'Bluetooth Check failed (${_failure(failure)}).',
     },
   };
-}
-
-String _localTime(DateTime time) {
-  final local = time.toLocal();
-  final date = local.toIso8601String().replaceFirst('T', ' ');
-  return '$date ${local.timeZoneName} (local time)';
 }
 
 Widget _field(

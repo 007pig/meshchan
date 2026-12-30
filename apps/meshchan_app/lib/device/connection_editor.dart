@@ -54,6 +54,7 @@ final class ConnectionEditor extends ChangeNotifier {
     _notify();
   }
 
+  int session = 0;
   bool editing = false, deciding = false, confirming = false;
   bool unknown = false;
   bool _unknownAcknowledged = false;
@@ -98,6 +99,7 @@ final class ConnectionEditor extends ChangeNotifier {
     String? manualPort,
   }) {
     if (!available || editing || composing) return;
+    ++session;
     review = null;
     baseline = row;
     final content = row?.content;

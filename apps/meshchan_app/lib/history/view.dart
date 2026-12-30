@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../widgets/dialog.dart';
 import '../widgets/selectable_label.dart';
 
 import 'package:meshchan_core/meshchan_core.dart';
@@ -76,7 +77,7 @@ class HistoryView extends StatelessWidget {
           TextButton(
             onPressed: enabled && m.available
                 ? () {
-                    if (m.allowChange()) action();
+                    if (context.mounted && m.allowChange()) action();
                   }
                 : null,
             child: Text(label),
@@ -91,7 +92,9 @@ class HistoryView extends StatelessWidget {
           ]);
       final h = m.maintenance,
           action = m.maintenanceAction,
-          job = output.displayedJob;
+          job = output.displayedJob,
+          selection = m.selection,
+          detail = m.detail;
       return SingleChildScrollView(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -251,9 +254,9 @@ class HistoryView extends StatelessWidget {
             button('Refresh selected record', () {
               if (m.selectedId != null) m.select(m.selectedId!);
             }, enabled: m.selectedId != null && !m.detailLoading),
-            button(
-              'Delete selected record',
-              () => m.deleteSelected(
+            button('Delete selected record', () {
+              if (!identical(detail, m.detail)) return;
+              m.deleteSelected(
                 (run) async =>
                     await showDialog<bool>(
                       context: context,
@@ -264,20 +267,19 @@ class HistoryView extends StatelessWidget {
                         ),
                         actions: [
                           TextButton(
-                            onPressed: () => Navigator.pop(context, false),
+                            onPressed: () => closeCurrentDialog(context, false),
                             child: const Text('Cancel'),
                           ),
                           TextButton(
-                            onPressed: () => Navigator.pop(context, true),
+                            onPressed: () => closeCurrentDialog(context, true),
                             child: const Text('Delete this record'),
                           ),
                         ],
                       ),
                     ) ??
                     false,
-              ),
-              enabled: m.detail != null && !m.deleting && !m.confirming,
-            ),
+              );
+            }, enabled: m.detail != null && !m.deleting && !m.confirming),
             if (m.deleting)
               Text('Deleting ${m.deleteTargetId}; waiting for commit…'),
             if (m.deletedId != null)
@@ -300,7 +302,9 @@ class HistoryView extends StatelessWidget {
             ],
             report('Latest observed report', h?.latestReport),
             report('Unacknowledged failure', h?.unacknowledgedReport),
-            Text('Unacknowledged failure executions: ${h?.failureCount ?? 0}'),
+            Text(
+              'Unacknowledged failure executions: ${observed(h?.failureCount)}',
+            ),
             const Text(
               'Run maintenance applies the existing global Settings retention limit across all operations, independently of this filter. Deferred eligible excess pins are normal protection. Failed reports can include already committed deletions. Refresh does not retry or acknowledge.',
             ),
@@ -316,11 +320,12 @@ class HistoryView extends StatelessWidget {
                   m.maintain,
                   enabled: !m.maintenanceStarting && action?.done != false,
                 ),
-                button(
-                  'Acknowledge failures',
-                  m.acknowledge,
-                  enabled: !m.acknowledging && (h?.failureCount ?? 0) > 0,
-                ),
+                button('Acknowledge failures', () {
+                  if (h?.revision == m.maintenance?.revision &&
+                      h?.failureCount == m.maintenance?.failureCount) {
+                    m.acknowledge();
+                  }
+                }, enabled: !m.acknowledging && (h?.failureCount ?? 0) > 0),
               ],
             ),
             if (m.maintenanceStarting)
@@ -341,11 +346,13 @@ class HistoryView extends StatelessWidget {
             const Text(
               'Export makes a fresh bounded selection with this applied filter, size and page input cursor. Records may differ from the screen. It creates one new JSON file; existing targets cannot be replaced. This redacted summary is not anonymous data or a restorable backup.',
             ),
-            button(
-              'Export one page of redacted summaries',
-              () => output.start(m.selection!),
-              enabled: m.canExport && !output.busy,
-            ),
+            button('Export one page of redacted summaries', () {
+              if (selection != null &&
+                  identical(selection, m.selection) &&
+                  m.canExport) {
+                output.start(selection);
+              }
+            }, enabled: m.canExport && !output.busy),
             if (job != null) ...[
               Text(
                 'Export job ${job.id}: ${job.phase.name} • summary generated: ${job.generated} • writer admitted: ${job.writerAdmitted} • file published: ${job.published}',
@@ -371,7 +378,9 @@ class HistoryView extends StatelessWidget {
                   'Staging cleanup warning. A published target remains intact.',
                 ),
               if (!job.settled && !job.canceled && !job.writerAdmitted)
-                button('Cancel export', output.cancel),
+                button('Cancel export', () {
+                  if (identical(job, output.job)) output.cancel();
+                }),
               if (!job.settled && job.writerAdmitted)
                 const Text(
                   'Waiting for write, flush/close, exclusive publish and staging cleanup. Quit waits for this host work.',

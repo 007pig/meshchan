@@ -52,7 +52,11 @@ class DiagnosticRuntime extends DeviceRuntime {
     diagnosticStarts++;
     capturedTarget = target;
     request = parameters;
-    return DiagnosticHandle(1, diagnosticStarts, accepted.future);
+    return DiagnosticHandle(
+      snapshot.generation,
+      diagnosticStarts,
+      accepted.future,
+    );
   }
 
   @override
@@ -69,6 +73,29 @@ class DiagnosticRuntime extends DeviceRuntime {
     final c = Completer<EffectiveParameters>();
     previews.add(c);
     return c.future;
+  }
+}
+
+// Observe actual listen/cancel completion, including delayed cancellation.
+class _CountedRuntime extends DiagnosticRuntime {
+  int created = 0, active = 0, peak = 0, requested = 0, completed = 0;
+  final release = Completer<void>();
+  @override
+  Stream<RuntimeSnapshot> get changes {
+    final observer = StreamController<RuntimeSnapshot>(
+      sync: true,
+      onListen: () {
+        created++;
+        if (++active > peak) peak = active;
+      },
+      onCancel: () async {
+        requested++;
+        await release.future;
+        active--;
+        completed++;
+      },
+    );
+    return observer.stream;
   }
 }
 
@@ -104,6 +131,75 @@ void main() {
       d.select(target.portPath);
     }
   }
+
+  testWidgets(
+    'Retired buttons and runtime listeners stay retired when IDs repeat',
+    (tester) async {
+      final retained = <VoidCallback>[];
+      for (final generation in [1, 2, 3]) {
+        final owner = _CountedRuntime()
+          ..snapshot = RuntimeSnapshot(
+            generation: generation,
+            phase: RuntimePhase.ready,
+          );
+        final device = DeviceModel(owner)..selectMode(DeviceConnectionMode.tcp);
+        device.host.text = 'same.invalid';
+        device.port.text = '434';
+        final model = DiagnosticsModel(owner, device);
+        final profiles = ProfilesEditor(
+          owner,
+          invalidatePreview: model.storageChanged,
+        );
+        Future<void> show(Widget body) =>
+            tester.pumpWidget(MaterialApp(home: Scaffold(body: body)));
+        VoidCallback capture(String label) => tester
+            .widget<TextButton>(find.widgetWithText(TextButton, label))
+            .onPressed!;
+        owner.ack = Completer<void>();
+        final check = device.check();
+        await show(DeviceView(model: device));
+        expect(device.handle!.id, 1);
+        for (final action in retained) {
+          action();
+        }
+        expect(owner.cancels, isEmpty);
+        retained.add(capture('Cancel check'));
+        owner.ack!.complete();
+        await check;
+        final ping = model.startDiagnostic();
+        expect(model.handle!.id, 1);
+        for (var i = 0; i < 2; i++) {
+          await show(DeviceView(model: device));
+          await show(
+            DiagnosticsView(
+              model: model,
+              profiles: profiles,
+              chooseDevice: () {},
+            ),
+          );
+        }
+        for (final action in retained) {
+          action();
+        }
+        expect(owner.cancels, isEmpty);
+        retained.add(capture('Cancel'));
+        expect((owner.created, owner.active, owner.peak), (2, 2, 2));
+        await show(const SizedBox.shrink());
+        profiles.dispose();
+        model.dispose();
+        device.dispose();
+        retained.last();
+        expect(owner.cancels, isEmpty);
+        expect((owner.requested, owner.completed), (2, 0));
+        owner.accepted.complete();
+        await ping;
+        owner.release.complete();
+        await tester.pump();
+        expect((owner.completed, owner.active), (2, 0));
+        await owner.states.close();
+      }
+    },
+  );
 
   test('PING/respond invocation presence, lexical input and byte counts', () {
     expect(m.form.operation, DiagnosticOperation.ping);
@@ -311,6 +407,9 @@ void main() {
         }
 
         await show(diagnostics);
+        final oldCancel = tester
+            .widget<TextButton>(find.widgetWithText(TextButton, 'Cancel'))
+            .onPressed!;
         await click('Stop and switch…');
         await click('Manual USB');
         expect(r.cancels, isEmpty);
@@ -333,6 +432,15 @@ void main() {
         expect(r.starts, 0);
         r.accepted.complete();
         await starting;
+        await tester.pumpAndSettle();
+        r.accepted = Completer<void>();
+        final second = m.startDiagnostic();
+        expect(m.handle!.id, 2);
+        oldCancel();
+        expect(r.cancels, [1]);
+        expect(m.canCancel, isTrue);
+        r.accepted.complete();
+        await second;
         await tester.pumpAndSettle();
       },
     );
@@ -877,7 +985,8 @@ void main() {
       expect(model.attemptTarget, tcpA);
       expect(model.frozenTarget, tcpB);
       expect(model.frozenRequest, isA<RespondParameterRequest>());
-      await tester.tap(read);
+      expect(read, findsNothing);
+      await tester.tap(find.text('Read the previous run from history'));
       await tester.pumpAndSettle();
       expect(r.reads, [id]);
       expect(quit.history.detail, same(run));

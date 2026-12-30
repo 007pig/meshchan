@@ -233,6 +233,18 @@ for source manifests, observed results and remaining platform limitations.
 
 ## Application runtime (1D.3)
 
+For [operation identity, cancellation, Quit and History](validation/phase-2e9-status-cancel-quit-history.md),
+run this group from `apps/meshchan_app` in Bash. The optional environment
+variable prints only test socket counts. Run the full suite separately.
+
+```bash
+MESHCHAN_TEST_COUNTS=1 flutter test --no-pub --concurrency=1 -r expanded \
+  test/{activity,quit_matrix,device_widget,diagnostics,connection_actions}_test.dart \
+  test/{device_quit,diagnostic_quit,tcp_retry,attempt_loopback}_test.dart \
+  test/{desktop,export,history,recording_adapter,recovery_navigation}_test.dart \
+  test/ble/{ble_scan_runtime,ble_gatt_transport,ble_recording_order}_test.dart
+```
+
 For [manual runtime recovery](validation/phase-2e8-runtime-recovery.md),
 run the following group from `apps/meshchan_app` alongside the existing
 runtime, editor, device and BLE checks. Serialize Flutter commands sharing

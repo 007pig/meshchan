@@ -7,6 +7,7 @@ import 'package:meshcore_link/meshcore_link.dart'
     show BleTarget, CompanionTransportKind, TcpTarget, UsbSerialTarget;
 
 import '../ble/ble_discovery.dart';
+import '../device/activity.dart';
 import '../device/model.dart';
 import '../device/switch_view.dart';
 import '../profiles/choice.dart';
@@ -49,6 +50,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
     listenable: Listenable.merge([widget.model, widget.profiles]),
     builder: (context, _) {
       final m = widget.model;
+      final activity = DeviceActivity(m.device);
       final a = m.attempt;
       final workerExited = m.runtime.snapshot.workerExited;
       final identity = m.startIdentity;
@@ -100,7 +102,9 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             else if (tcp)
               Text(
                 target == null
-                    ? 'Selected connection: TCP (enter a valid target on Device)'
+                    ? m.device.tcpReviewRequired
+                          ? 'TCP selection needs review.'
+                          : 'Selected connection: TCP (enter a valid target on Device)'
                     : 'Selected connection: TCP',
               )
             else if (usb)
@@ -115,12 +119,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                     ? 'Manual input'
                     : 'Saved connection · Selected for this session',
               ),
-            if (!workerExited &&
-                m.runtime.snapshot.gate == DeviceGateState.occupied)
-              const Text(
-                'Device busy. Wait for release before starting another operation.',
-              )
-            else if (usb && m.device.refreshFailure != null)
+            if (usb && m.device.refreshFailure != null)
               const Text('Port listing failed. Try Refresh again on Device.')
             else if (usb && m.device.stale && target == null)
               const Text(
@@ -134,8 +133,12 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
               },
               child: const Text('Choose or refresh on Device'),
             ),
-            Text(_parameters(m)),
-            if (m.device.restrictionMessage case final reason?) Text(reason),
+            Text('Form · ${_parameters(m)}'),
+            if (m.frozenRequest case final request?
+                when activity.diagnosticActive &&
+                    activity.request?.handle == m.handle)
+              Text(_capturedParameters(request)),
+            OperationStatus(activity: activity, onDevice: false),
             Wrap(
               spacing: 12,
               children: [
@@ -152,7 +155,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                   child: const Text('Start and record'),
                 ),
                 TextButton(
-                  onPressed: m.canCancel ? m.cancelDiagnostic : null,
+                  onPressed: m.cancelAction,
                   child: const Text('Cancel'),
                 ),
                 TextButton(
@@ -161,37 +164,31 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 ),
               ],
             ),
-            TargetSwitch(model: m.device, composing: m.composing),
-            if (!workerExited && m.starting && current == null)
-              const Text('Start request submitted. Waiting for admission.')
-            else if (m.actionFailure case final failure?)
-              Text(_startFailure(failure, ble: m.frozenTarget is BleTarget))
-            else if (!workerExited && m.handle != null && current == null)
-              const Text('Start acknowledged. Waiting for its operation.'),
+            TargetSwitch(
+              model: m.device,
+              composing: m.composing,
+              onDevice: false,
+            ),
+            if (m.actionFailure case final failure?)
+              Text(_startFailure(failure, ble: m.frozenTarget is BleTarget)),
             if (m.failedRequest case final failure?)
               Text(
                 'Latest Start request · ${_operationName(failure.operation)} · ${_connectionName(failure.transport)} · ${failure.at.toIso8601String()}',
               ),
-            if (m.cancelFailure case final failure?)
-              Text('Cancel acknowledgment failed (${failure.code}).')
-            else if (m.cancelRequested != null ||
-                current?.cancelRequested == true)
+            if (m.runtime.snapshot.operation case final previous?
+                when m.starting && current == null)
               Text(
-                !workerExited && (current?.done == false || m.starting)
-                    ? 'Cancel requested. Waiting for task, cleanup, and save settlement.'
-                    : 'Cancel was requested.',
+                'Previous attempt ${previous.attemptId} · ${previous.summary == null ? "Result unknown" : diagnosticResult(previous.summary!)}',
               ),
-            if (a != null && current == null && m.handle != null)
+            if (a != null &&
+                (current == null && m.handle != null ||
+                    m.failedRequest != null && a.done))
               Text('Showing previous attempt ${a.attemptId}.'),
-            if (a != null && !a.done && workerExited)
-              const Text('Worker exited before settlement.')
-            else if (a != null && !a.done && a.summary == null)
+            if (!activity.diagnosticActive && m.cancelRequested != null)
               Text(
-                a.preparation == DiagnosticPreparation.resolving
-                    ? 'Resolving captured parameters.'
-                    : a.registration?.state == RecordingSaveState.committed
-                    ? 'Record created. The task is in progress.'
-                    : 'Creating record.',
+                m.cancelFailure == null
+                    ? 'Cancel was requested.'
+                    : 'Cancel acknowledgment failed (${m.cancelFailure!.code}).',
               ),
             if (a != null && (a.done || a.summary != null || workerExited)) ...[
               Text(
@@ -203,7 +200,10 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                   ),
                   _connectionName(m.attemptTarget?.kind),
                   if (m.selectionChanged) 'Previous selection',
-                  a.observedAt?.toIso8601String() ?? 'Observation time unknown',
+                  if (a.summary?.reason case final reason?) reason.name,
+                  a.observedAt == null
+                      ? 'Observation time unknown'
+                      : localObservation(a.observedAt!),
                 ].join(' · '),
               ),
               if (a.summary case final summary?)
@@ -344,7 +344,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             if (m.error != null) Text('Preview failed: ${m.error}'),
             if (m.result case final r?) ...[
               Text(
-                'Preview ${r.operation.name} • profile ${r.profileId?.value ?? 'none'} • content ${r.content?.length ?? 0} bytes',
+                'Preview ${r.operation.name} • profile ${r.profileId?.value ?? 'none'} • content ${r.content?.length ?? 'not supplied'} bytes',
               ),
               for (final e in m.form.values(r.parameters).entries)
                 SelectableLabel('${e.key.name}: ${e.value}'),
@@ -367,6 +367,7 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
                 _ => const Text('Captured connection: Unavailable'),
               },
               DiagnosticOutcomes(
+                current: activity.diagnosticActive && current != null,
                 value: a,
                 cleanupHold: m.runtime.snapshot.diagnosticCleanup,
               ),
@@ -394,6 +395,17 @@ String _connectionName(CompanionTransportKind? kind) => switch (kind) {
   CompanionTransportKind.usbSerial => 'USB',
   null => 'Unknown connection',
 };
+
+String _capturedParameters(EffectiveParameterRequest request) {
+  String seconds(int? value) => value == null ? 'inherited' : '$value s';
+  return switch (request) {
+    PingParameterRequest(:final overrides) =>
+      'Captured PING · Reply timeout: ${seconds(overrides.responseTimeoutSeconds)} · Task timeout: ${seconds(overrides.budgets.taskTimeoutSeconds)}',
+    RespondParameterRequest(:final overrides) =>
+      'Captured Responder · Listen: ${seconds(overrides.listenDurationSeconds)} · Response limit: ${overrides.maxResponses ?? "inherited"}',
+    _ => 'Captured diagnostic',
+  };
+}
 
 String _parameters(DiagnosticsModel model) {
   final preview = model.result?.parameters;

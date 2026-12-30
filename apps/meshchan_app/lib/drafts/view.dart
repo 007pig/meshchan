@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../widgets/dialog.dart';
 import '../widgets/selectable_label.dart';
 
 import 'package:flutter/services.dart';
@@ -45,16 +46,16 @@ Future<LeaveChoice> showDraftLeaveDialog(
           TextButton(
             autofocus: true,
             onPressed: () =>
-                Navigator.pop(context, LeaveChoice.continueEditing),
+                closeCurrentDialog(context, LeaveChoice.continueEditing),
             child: const Text('Continue editing'),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, LeaveChoice.discard),
+            onPressed: () => closeCurrentDialog(context, LeaveChoice.discard),
             child: const Text('Discard'),
           ),
           if (!unknown && !saveUnavailable)
             FilledButton(
-              onPressed: () => Navigator.pop(context, LeaveChoice.save),
+              onPressed: () => closeCurrentDialog(context, LeaveChoice.save),
               child: const Text('Save'),
             ),
         ],
@@ -87,11 +88,11 @@ class DraftsView extends StatelessWidget {
         actions: [
           TextButton(
             autofocus: true,
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => closeCurrentDialog(context, false),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => closeCurrentDialog(context, true),
             child: const Text('Prepare copy'),
           ),
         ],
@@ -121,11 +122,11 @@ class DraftsView extends StatelessWidget {
         actions: [
           TextButton(
             autofocus: true,
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => closeCurrentDialog(context, false),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => closeCurrentDialog(context, true),
             child: const Text('Delete'),
           ),
         ],
@@ -148,21 +149,7 @@ class DraftsView extends StatelessWidget {
         SingleActivator(LogicalKeyboardKey.keyS, meta: true): SaveDraftIntent(),
       },
       child: Actions(
-        actions: {
-          SaveDraftIntent: CallbackAction<SaveDraftIntent>(
-            onInvoke: (_) {
-              if (ModalRoute.of(context)?.isCurrent == true) {
-                unawaited(
-                  onSave?.call() ??
-                      (editor.canSave
-                          ? editor.save()
-                          : Future<bool>.value(false)),
-                );
-              }
-              return null;
-            },
-          ),
-        },
+        actions: {SaveDraftIntent: _shortcut(context)},
         child: Focus(
           autofocus: true,
           child: LayoutBuilder(
@@ -260,7 +247,7 @@ class DraftsView extends StatelessWidget {
                               ),
                               actions: [
                                 TextButton(
-                                  onPressed: () => Navigator.pop(context),
+                                  onPressed: () => closeCurrentDialog(context),
                                   child: const Text('Close'),
                                 ),
                               ],
@@ -287,18 +274,35 @@ class DraftsView extends StatelessWidget {
     ],
   );
 
+  CallbackAction<SaveDraftIntent> _shortcut(BuildContext context) {
+    final save = _save;
+    return CallbackAction<SaveDraftIntent>(
+      onInvoke: (_) {
+        if (context.mounted && ModalRoute.isCurrentOf(context) == true) {
+          save?.call();
+        }
+        return null;
+      },
+    );
+  }
+
+  VoidCallback? get _save {
+    if (!editor.canSave) return null;
+    final document = editor.documentGeneration;
+    return () {
+      if (document == editor.documentGeneration && editor.canSave) {
+        unawaited(onSave?.call() ?? editor.save());
+      }
+    };
+  }
+
   Widget _form(BuildContext context) => ListView(
     children: [
       Wrap(
         spacing: 12,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          FilledButton(
-            onPressed: editor.canSave
-                ? () => onSave?.call() ?? editor.save()
-                : null,
-            child: const Text('Save'),
-          ),
+          FilledButton(onPressed: _save, child: const Text('Save')),
           TextButton(
             onPressed:
                 editor.canOperate &&
@@ -374,18 +378,18 @@ class DraftsView extends StatelessWidget {
                 actions: [
                   TextButton(
                     autofocus: true,
-                    onPressed: () => Navigator.pop(context),
+                    onPressed: () => closeCurrentDialog(context),
                     child: Text(editor.unknown ? 'Cancel' : 'Continue editing'),
                   ),
                   if (editor.unknown)
                     TextButton(
                       onPressed: () =>
-                          Navigator.pop(context, _DraftChoice.keepLocal),
+                          closeCurrentDialog(context, _DraftChoice.keepLocal),
                       child: const Text('Keep local edits'),
                     ),
                   FilledButton(
                     onPressed: () =>
-                        Navigator.pop(context, _DraftChoice.reload),
+                        closeCurrentDialog(context, _DraftChoice.reload),
                     child: const Text('Reload'),
                   ),
                 ],

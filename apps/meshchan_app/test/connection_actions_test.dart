@@ -1,9 +1,11 @@
 import 'dart:io';
 import 'dart:isolate';
 
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:meshchan_app/device/connection_editor.dart';
+import 'package:meshchan_app/device/model.dart' show TargetSwitchActions;
+import 'package:meshchan_app/drafts/editor.dart' show LeaveChoice;
 import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/profiles/write_review.dart';
 import 'package:meshchan_app/runtime/controller.dart';
@@ -208,6 +210,92 @@ void main() {
     },
   );
 
+  for (final heldRead in [false, true]) {
+    for (final resume in [false, true]) {
+      testWidgets(
+        'Quit invalidates a switch, reading=$heldRead, Continue=$resume',
+        (tester) async {
+          final f = _Actions(tester);
+          await f.start();
+          await f.select();
+          final docs = f.ui.quit;
+          await tester.runAsync(
+            () => docs.editor.newDraft(
+              ({required unknown}) async => LeaveChoice.discard,
+            ),
+          );
+          docs.editor.body.text = 'Pending  \n';
+          f.send(ConnectionAction.holdOpen);
+          await f.ui.click(find.text('Check device'));
+          await f.receive(f.session.target!);
+          await f.ui.click(find.text('Stop and switch…'));
+          final destination = find.byKey(ValueKey('switch-${f.b.value}'));
+          await f.ui.until(() => destination.evaluate().isNotEmpty);
+          await tester.pumpAndSettle();
+          await f.ui.click(destination);
+          final confirm = tester
+              .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Stop and switch'),
+              )
+              .onPressed!;
+          if (heldRead) {
+            confirm();
+            await tester.pumpAndSettle();
+            f.send(ConnectionAction.holdReply);
+            f.send(ConnectionAction.proceed);
+            await f.receive('held');
+            expect(docs.device.switchDestination, isNotNull);
+          }
+          bool? result;
+          docs.requestQuit().then((allowed) => result = allowed);
+          await f.ui.until(
+            () => find.text('Continue editing').evaluate().isNotEmpty,
+          );
+          await tester.pumpAndSettle();
+          expect(docs.device.switchDestination, isNull);
+          await f.ui.click(
+            find.text(resume ? 'Continue editing' : 'Discard').last,
+          );
+          if (resume) {
+            await f.ui.until(() => result != null);
+            expect(result, isFalse);
+            expect(docs.editor.body.text, 'Pending  \n');
+          }
+          confirm();
+          expect(docs.device.switchDestination, isNull);
+          f.send(
+            heldRead ? ConnectionAction.deliver : ConnectionAction.proceed,
+          );
+          if (resume) {
+            await f.ui.until(
+              () =>
+                  f.runtime.pendingCount == 0 &&
+                  f.runtime.snapshot.deviceCheck?.gateReleased == true,
+            );
+            expect(f.session.candidate?.id, f.a);
+            docs.prompt = ({required unknown}) async => LeaveChoice.discard;
+            await f.ui.close();
+          } else {
+            await f.ui.until(() => result != null);
+            expect(result, isTrue);
+            await f.ui.unmount();
+          }
+          expect(f.runtime.openPortCount, 0);
+          await tester.runAsync(() async {
+            final reader = await CoreStorage.open(dataDirectory: f.dir);
+            try {
+              expect((await reader.connections.lastUsed()).id, f.a);
+              expect((await reader.history.query()).items, isEmpty);
+              expect((await reader.drafts.list()).items, isEmpty);
+            } finally {
+              await reader.close();
+            }
+          });
+        },
+      );
+    }
+  }
+
   testWidgets('Switch review keeps duplicate rows distinct across pages', (
     tester,
   ) async {
@@ -252,7 +340,11 @@ void main() {
     expect(f.editor.pageNumber, 1);
     await f.ui.click(find.text('Diagnostics').first);
     await f.ui.until(() => find.text('Start and record').evaluate().isNotEmpty);
-    expect(find.text('Next: $summary'), findsOneWidget);
+    expect(
+      find.text('Next: ${_endpoint.name} · Item 2 on page 2'),
+      findsOneWidget,
+    );
+    expect(find.textContaining(_endpoint.host), findsNothing);
     f.send(ConnectionAction.proceed);
     await f.ui.until(() => f.session.phase == ConnectionPhase.pending);
     expect(f.session.candidate?.id, row.id);

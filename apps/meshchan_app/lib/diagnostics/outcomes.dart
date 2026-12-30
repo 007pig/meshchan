@@ -142,8 +142,14 @@ List<(String, Object?)> configurationFacts(DiagnosticRun run) {
 }
 
 class DiagnosticOutcomes extends StatelessWidget {
-  const DiagnosticOutcomes({super.key, required this.value, this.cleanupHold});
+  const DiagnosticOutcomes({
+    super.key,
+    required this.value,
+    this.cleanupHold,
+    this.current = false,
+  });
   final OperationSnapshot value;
+  final bool current;
   final DeviceRestriction? cleanupHold;
   Widget facts(List<(String, Object?)> facts) => SelectableLabel(
     facts.map((e) => '${e.$1}: ${observed(e.$2)}').join('\n'),
@@ -170,7 +176,7 @@ class DiagnosticOutcomes extends StatelessWidget {
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       const Divider(),
-      const Text('Current / latest session attempt'),
+      Text(current ? 'Current diagnostic' : 'Previous diagnostic'),
       facts([
         ('Host attempt', value.attemptId),
         ('Gate lease', value.generation),
@@ -286,7 +292,7 @@ String diagnosticResult(LogicalSummary summary) {
         return 'The device may have accepted the send. Confirmation timed out. Review the original run in History.';
       }
     }
-    if (send?.dispatched == true && failed?.matchingResponseObserved != true) {
+    if (send?.dispatched == true) {
       return 'The send was dispatched. Device acceptance is unknown.';
     }
   }
@@ -326,8 +332,14 @@ String diagnosticSettlement(
       'Registration: ${receipt(value.registration)}',
       'Result: ${receipt(value.logicalSave)}',
       'Cleanup: ${receipt(cleanup)}${intermediate ? " (intermediate)" : ""}',
+      if (intermediate)
+        value.done || workerExited
+            ? 'Final cleanup save unknown.'
+            : 'Waiting for the final cleanup save.',
     ],
-    if (!workerExited &&
+    if (value.noResourcesAcquired)
+      'No device resources acquired.'
+    else if (!workerExited &&
         hold != DeviceRestriction.quarantined &&
         (hold == DeviceRestriction.busy || !value.done))
       'Waiting for local cleanup.'

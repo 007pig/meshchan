@@ -13,6 +13,7 @@ import 'ble/darwin_ble_backend.dart';
 import 'desktop/commands.dart';
 import 'desktop/host_dispatch.dart';
 import 'drafts/quit_coordinator.dart';
+import 'export/coordinator.dart';
 import 'host_bootstrap.dart';
 import 'platform_probe.dart';
 import 'probe_request.dart';
@@ -30,9 +31,14 @@ void _installQuit(
   Future<bool> Function() canQuit, {
   void Function()? onFailure,
   DesktopCommands? commands,
+  ExportJob? Function()? currentJob,
 }) {
   _hostChannel.setMethodCallHandler(
-    HostPlatformDispatch(canQuit, commands: commands).handle,
+    HostPlatformDispatch(
+      canQuit,
+      commands: commands,
+      currentJob: currentJob,
+    ).handle,
   );
   unawaited(
     _hostChannel
@@ -241,6 +247,7 @@ void main(List<String> arguments) {
       recovery?.requestQuit ?? quitCoordinator.requestQuit,
       onFailure: () => current().reportHostFailure(),
       commands: desktopCommands,
+      currentJob: () => (recovery?.documents ?? quitCoordinator).output.job,
     );
     if (config.verification == 'quit-starting') {
       // Bounded native acceptance of quit before bootstrap has settled. The

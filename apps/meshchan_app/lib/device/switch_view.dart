@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 
 import '../runtime/protocol.dart';
+import '../widgets/dialog.dart';
 import 'connection_editor.dart';
 import 'model.dart';
 
@@ -13,15 +14,22 @@ final class SwitchDialogOpened extends Notification {
 
 /// Both pages use the same operation identity. Only the picker draft is local.
 class TargetSwitch extends StatelessWidget {
-  const TargetSwitch({super.key, required this.model, this.composing = false});
+  const TargetSwitch({
+    super.key,
+    required this.model,
+    this.composing = false,
+    this.onDevice = true,
+  });
 
   final DeviceModel model;
-  final bool composing;
+  final bool composing, onDevice;
 
   @override
   Widget build(BuildContext context) {
     final identity = model.switchIdentity;
-    final destination = model.switchDestination;
+    final destination = onDevice
+        ? model.switchDestination
+        : model.destinationSummary;
     final version = model.switchVersion;
     final refreshing = model.switchAfterRefresh;
     final enabled = !composing && model.allowAction();
@@ -32,7 +40,6 @@ class TargetSwitch extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (destination != null) ...[
-          Text(model.switchOperation),
           Semantics(liveRegion: true, child: Text('Next: $destination')),
           Text(
             refreshing
@@ -56,11 +63,14 @@ class TargetSwitch extends StatelessWidget {
                             !model.allowAction()) {
                           return;
                         }
-                        final operation = model.switchOperation;
+                        final operation = onDevice
+                            ? model.switchOperation
+                            : 'Review the original target on Device.';
                         final route = DialogRoute<void>(
                           context: context,
                           builder: (_) => _Picker(
                             model: model,
+                            onDevice: onDevice,
                             identity: identity,
                             operation: operation,
                             refreshing: refreshing,
@@ -93,6 +103,7 @@ class TargetSwitch extends StatelessWidget {
 class _Picker extends StatefulWidget {
   const _Picker({
     required this.model,
+    required this.onDevice,
     required this.identity,
     required this.operation,
     required this.refreshing,
@@ -101,7 +112,7 @@ class _Picker extends StatefulWidget {
   final DeviceModel model;
   final Record identity;
   final String operation;
-  final bool refreshing;
+  final bool refreshing, onDevice;
   final bool changing;
 
   @override
@@ -113,24 +124,32 @@ class _PickerState extends State<_Picker> {
   late Future<ConnectionPage> _page = model.switchPage();
   final _cursors = <LocalId?>[null];
   DeviceConnectionMode? _manual;
-  ({SavedConnection row, int? revision, String label})? _saved;
+  ({SavedConnection row, int? revision, String label, String position})? _saved;
 
   bool get _current => model.switchIdentity == widget.identity;
 
-  void _confirm() {
+  int _revision = 0;
+
+  void _confirm(int revision) {
     if (!mounted ||
+        _revision != revision ||
         ModalRoute.isCurrentOf(context) != true ||
         !_current ||
         !model.allowAction()) {
       return;
     }
+    final choice = _saved;
+    final manual = _manual;
     Navigator.pop(context);
     model.stopAndSwitch(
       widget.identity,
-      manual: _manual,
-      saved: _saved?.row,
-      revision: _saved?.revision,
-      savedLabel: _saved?.label,
+      manual: manual,
+      saved: choice?.row,
+      revision: choice?.revision,
+      savedLabel: choice == null
+          ? null
+          : '${choice.row.content.name} · ${connectionDetail(choice.row.content)}\n${choice.position}',
+      position: choice?.position,
     );
   }
 
@@ -139,6 +158,7 @@ class _PickerState extends State<_Picker> {
     listenable: model,
     builder: (context, _) {
       final selected = _saved != null || _manual != null;
+      final revision = _revision;
       return AlertDialog(
         scrollable: true,
         title: Text(
@@ -218,19 +238,20 @@ class _PickerState extends State<_Picker> {
         actions: [
           TextButton(
             autofocus: true,
-            onPressed: () => Navigator.pop(context),
+            onPressed: () => closeCurrentDialog(context),
             child: const Text('Dismiss'),
           ),
           if (_current && selected) ...[
             TextButton(
               onPressed: () => setState(() {
+                ++_revision;
                 _manual = null;
                 _saved = null;
               }),
               child: const Text('Back'),
             ),
             FilledButton(
-              onPressed: _confirm,
+              onPressed: () => _confirm(revision),
               child: Text(
                 widget.changing
                     ? 'Update destination'
@@ -281,13 +302,18 @@ class _PickerState extends State<_Picker> {
   );
 
   Widget _row(SavedConnection row, int? revision, int number) {
-    final label =
-        '${row.content.name} · ${connectionDetail(row.content)}\n'
-        '${connectionPosition(number, _cursors.length)}';
+    final position = connectionPosition(number, _cursors.length);
+    final detail = widget.onDevice ? ' · ${connectionDetail(row.content)}' : '';
+    final label = '${row.content.name}$detail\n$position';
     return TextButton(
       key: ValueKey('switch-${row.id.value}'),
       onPressed: () => setState(() {
-        _saved = (row: row, revision: revision, label: label);
+        _saved = (
+          row: row,
+          revision: revision,
+          label: label,
+          position: position,
+        );
       }),
       child: Text(label),
     );

@@ -102,15 +102,15 @@ final class RuntimeRecovery extends ChangeNotifier {
     if (_quit case final pending?) return pending;
     final result = Completer<bool>();
     _quit = result.future;
+    // Install device and switch barriers before a listener can start work.
+    final decision = documents.requestQuit();
     notifyListeners();
     result.complete(
-      documents.requestQuit().then((allowed) => _exited = allowed).whenComplete(
-        () {
-          _closed = documents.closing;
-          _quit = null;
-          notifyListeners();
-        },
-      ),
+      decision.then((allowed) => _exited = allowed).whenComplete(() {
+        _closed = documents.closing;
+        _quit = null;
+        notifyListeners();
+      }),
     );
     return result.future;
   }

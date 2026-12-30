@@ -10,6 +10,7 @@ import 'probe_request.dart';
 import 'desktop/commands.dart';
 import 'profiles/navigation.dart';
 
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:flutter/services.dart';
 
 import 'drafts/editor.dart';
@@ -49,6 +50,7 @@ class MeshchanApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Meshchan',
+    navigatorObservers: [if (desktopCommands != null) desktopCommands!.routes],
     debugShowCheckedModeBanner: false,
     theme: ThemeData(
       colorSchemeSeed: const Color(0xff326b61),
@@ -97,14 +99,42 @@ class _Navigation extends StatefulWidget {
 class _NavigationState extends State<_Navigation> {
   var selected = 0;
   bool navigating = false;
+  int _pageVersion = 0;
+  bool get ownsCommands =>
+      mounted &&
+      commands.capture == _capture &&
+      (widget.recovery == null || widget.recovery!.documents == quit);
+
+  Record get _commandScope =>
+      (commands.routes.revision, commands.sheetScope, _documentScope);
+
+  Record get _documentScope => (
+    _pageVersion,
+    selected,
+    auxiliary?.page,
+    quit?.editor.documentGeneration,
+    quit?.profiles.session,
+    quit?.device.connectionEditor.session,
+  );
+
+  DesktopAction _capture() {
+    final scope = _commandScope;
+    return (command) async {
+      if (!ownsCommands || commands.sheetActive || scope != _commandScope) {
+        return false;
+      }
+      return dispatch(command);
+    };
+  }
+
   late final DesktopCommands commands;
   ProfilesNavigation? auxiliary;
   Listenable? commandSources;
   DialogRoute<void>? _switchDialog;
   bool get current =>
-      mounted &&
+      ownsCommands &&
+      widget.recovery?.quitting != true &&
       widget.recovery?.busy != true &&
-      (widget.recovery == null || widget.recovery!.documents == quit) &&
       ModalRoute.of(context)?.isCurrent == true &&
       !commands.sheetActive;
   bool get canNavigate =>
@@ -200,6 +230,7 @@ class _NavigationState extends State<_Navigation> {
         if (!mounted || !current || quit!.editor.quitting) return false;
       }
       quit!.auxiliaryActive = true;
+      ++_pageVersion;
       setState(() => selected = 3);
       return true;
     } finally {
@@ -234,7 +265,7 @@ class _NavigationState extends State<_Navigation> {
     super.initState();
     selected = widget.recovery?.page ?? 0;
     commands = widget.commands ?? DesktopCommands();
-    commands.dispatch = dispatch;
+    commands.capture = _capture;
     commands.saveEnabled = () => canSave;
     commands.cancelDialogEnabled = () =>
         quit != null &&
@@ -297,7 +328,16 @@ class _NavigationState extends State<_Navigation> {
   }
 
   void _refreshCommands() {
-    commands.refresh();
+    // A newly mounted editor may synchronously start a read. Its shortcut
+    // ancestor must not rebuild until that frame has finished.
+    if (WidgetsBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (ownsCommands) commands.refresh();
+      });
+    } else {
+      commands.refresh();
+    }
     if (mounted && widget.recovery?.owner.retirement.fault != null) {
       scheduleMicrotask(() {
         if (mounted) setState(() {});
@@ -365,6 +405,7 @@ class _NavigationState extends State<_Navigation> {
         return;
       }
       quit!.auxiliaryActive = value == 3;
+      ++_pageVersion;
       setState(() => selected = value);
     } finally {
       navigating = false;
@@ -375,8 +416,8 @@ class _NavigationState extends State<_Navigation> {
   @override
   void dispose() {
     commandSources?.removeListener(_refreshCommands);
-    if (commands.dispatch == dispatch) {
-      commands.dispatch = null;
+    if (commands.capture == _capture) {
+      commands.capture = null;
       commands.saveEnabled = commands.settingsEnabled =
           commands.cancelDialogEnabled = null;
     }
@@ -408,26 +449,38 @@ class _NavigationState extends State<_Navigation> {
             child: FittedBox(fit: BoxFit.scaleDown, child: Text(label)),
           )
         : Text(label);
+    final pageVersion = _pageVersion;
+    Future<bool> invoke(String command) async {
+      if (!ownsCommands || pageVersion != _pageVersion) return false;
+      return commands.invoke(command);
+    }
+
     final page = Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.keyS, meta: true): _SaveIntent(),
         SingleActivator(LogicalKeyboardKey.comma, meta: true):
             _SettingsIntent(),
       },
-      child: Actions(
-        actions: {
-          _SaveIntent: CallbackAction<_SaveIntent>(
-            onInvoke: (_) {
-              unawaited(commands.invoke('save'));
-              return null;
+      child: ListenableBuilder(
+        listenable: commands,
+        builder: (_, child) {
+          final document = _documentScope;
+          CallbackAction<T> action<T extends Intent>(String command) =>
+              CallbackAction<T>(
+                onInvoke: (_) {
+                  if (ownsCommands && document == _documentScope) {
+                    unawaited(invoke(command));
+                  }
+                  return null;
+                },
+              );
+          return Actions(
+            actions: {
+              _SaveIntent: action<_SaveIntent>('save'),
+              _SettingsIntent: action<_SettingsIntent>('settings'),
             },
-          ),
-          _SettingsIntent: CallbackAction<_SettingsIntent>(
-            onInvoke: (_) {
-              unawaited(commands.invoke('settings'));
-              return null;
-            },
-          ),
+            child: child!,
+          );
         },
         child: Scaffold(
           body: Row(
@@ -578,7 +631,7 @@ class _NavigationState extends State<_Navigation> {
                           child: DraftsView(
                             editor: quit!.editor,
                             prompt: prompt,
-                            onSave: () => commands.invoke('save'),
+                            onSave: () => invoke('save'),
                           ),
                         )
                       else if (selected == 3 && quit != null)
@@ -586,7 +639,7 @@ class _NavigationState extends State<_Navigation> {
                           child: ProfilesView(
                             editor: quit!.profiles,
                             navigation: auxiliary,
-                            onSave: () => commands.invoke('save'),
+                            onSave: () => invoke('save'),
                             preview: quit!.preview,
                             prompt: prompt,
                           ),

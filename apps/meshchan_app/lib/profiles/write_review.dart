@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../widgets/dialog.dart';
 import '../runtime/controller.dart';
 
 typedef ReviewSource = ({int generation, WriteReview write});
@@ -34,17 +35,17 @@ Future<ReviewChoice?> reviewChanges(
     actions: [
       TextButton(
         autofocus: true,
-        onPressed: () => Navigator.pop(context),
+        onPressed: () => closeCurrentDialog(context),
         child: const Text('Cancel'),
       ),
       if (canDiscard)
         TextButton(
-          onPressed: () => Navigator.pop(context, ReviewChoice.useStored),
+          onPressed: () => closeCurrentDialog(context, ReviewChoice.useStored),
           child: const Text('Discard local edits'),
         ),
       if (canKeep)
         FilledButton(
-          onPressed: () => Navigator.pop(context, ReviewChoice.keepLocal),
+          onPressed: () => closeCurrentDialog(context, ReviewChoice.keepLocal),
           child: Text(newCopy ? 'Allow saving a new copy' : 'Keep local edits'),
         ),
     ],

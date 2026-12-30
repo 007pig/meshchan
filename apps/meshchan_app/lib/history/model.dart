@@ -38,7 +38,7 @@ final class HistoryModel extends ChangeNotifier {
     from.addListener(_formChanged);
     until.addListener(_formChanged);
     _states = runtime.changes.listen((s) {
-      if (s.maintenance != null) _maintenance = s.maintenance;
+      if (s.maintenance case final report?) _observe(report);
       _notify();
     });
   }
@@ -175,6 +175,10 @@ final class HistoryModel extends ChangeNotifier {
   RuntimeFault? pageError, detailError, deleteError, maintenanceError;
   String? deletedId, deleteTargetId;
   MaintenanceSnapshot? _maintenance;
+  void _observe(MaintenanceSnapshot report) {
+    if (report.revision >= (maintenance?.revision ?? 0)) _maintenance = report;
+  }
+
   MaintenanceSnapshot? get maintenance =>
       _maintenance ?? runtime.snapshot.maintenance;
   MaintenanceActionSnapshot? get maintenanceAction =>
@@ -397,7 +401,7 @@ final class HistoryModel extends ChangeNotifier {
       final value = await runtime.historyRequest(
         const ReadMaintenanceStatus(),
       ) as MaintenanceValue;
-      _maintenance = value.snapshot;
+      _observe(value.snapshot);
     } catch (e) {
       maintenanceError = RuntimeFault.from(e);
     } finally {
@@ -436,10 +440,10 @@ final class HistoryModel extends ChangeNotifier {
       final value = await runtime.historyRequest(
         AcknowledgeMaintenance(generation, seen.revision, seen.failureCount),
       ) as MaintenanceValue;
-      _maintenance = value.snapshot;
+      _observe(value.snapshot);
     } catch (e) {
       maintenanceError = RuntimeFault.from(e);
-      _maintenance = runtime.snapshot.maintenance;
+      if (runtime.snapshot.maintenance case final report?) _observe(report);
     } finally {
       acknowledging = false;
       _notify();

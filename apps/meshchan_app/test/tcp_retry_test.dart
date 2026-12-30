@@ -507,7 +507,7 @@ void main() {
               await ui.click(find.text('Device').first);
               await ui.until(() => runtime.pendingCount == 0);
               expect(
-                find.textContaining('Retrying in 1 second'),
+                find.textContaining('Retry delay: 1 second'),
                 findsOneWidget,
               );
               final target = d.selectedTarget!;

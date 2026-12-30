@@ -7,7 +7,61 @@ import 'package:meshchan_app/runtime/worker.dart';
 import 'package:meshchan_core/meshchan_core.dart';
 import 'package:meshcore_link/meshcore_link.dart';
 
+class _Observer<T> {
+  int created = 0, requested = 0, completed = 0;
+  final canceling = Completer<void>();
+  final release = Completer<void>();
+  late final controller = StreamController<T>(
+    onListen: () => created++,
+    onCancel: () async {
+      requested++;
+      canceling.complete();
+      await release.future;
+      completed++;
+    },
+  );
+
+  (int, int, int) get counts => (created, requested, completed);
+}
+
+class _HeldRecording extends ControlledRecording {
+  final cleanup = _Observer<CleanupSummary>();
+  final save = _Observer<RecordingSave>();
+  @override
+  Stream<CleanupSummary> get cleanupUpdates => cleanup.controller.stream;
+  @override
+  Stream<RecordingSave> get saveUpdates => save.controller.stream;
+}
+
 void main() {
+  test(
+    'Each recording observer must finish canceling before release',
+    () async {
+      final op = _HeldRecording();
+      final adapter = RecordingAdapter(op, 4, (_) {});
+      var settled = false;
+      final done = adapter.settled.whenComplete(() => settled = true);
+      expect(op.cleanup.counts, (1, 0, 0));
+      expect(op.save.counts, (1, 0, 0));
+      op.result.complete(finishedResult());
+      await Future.any([op.cleanup.canceling.future, op.save.canceling.future]);
+      final observers = [op.cleanup, op.save];
+      for (final observer
+          in observers..sort((a, b) => b.requested.compareTo(a.requested))) {
+        await observer.canceling.future;
+        expect(observer.counts, (1, 1, 0));
+        expect(settled, isFalse);
+        observer.release.complete();
+      }
+      expect((await done).resourcesReleased, isTrue);
+      for (final observer in observers) {
+        expect(observer.counts, (1, 1, 1));
+        await observer.controller.close();
+      }
+      await op.streamsClose();
+    },
+  );
+
   test('logical/cancel do not release; final done repairs missed streams and saves fail independently', () async {
     final op = ControlledRecording();
     final values = <OperationSnapshot>[];

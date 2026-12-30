@@ -7,6 +7,20 @@ typedef _Destination = ({
   int? revision,
   DeviceConnectionMode? manual,
   String label,
+  String? summary,
+});
+
+/// Display-only facts captured by the same handle that owns Stop and switch.
+typedef DiagnosticActivity = ({
+  DiagnosticHandle handle,
+  String action,
+  ConnectionTarget target,
+  SavedSource? source,
+  Record selection,
+  bool starting,
+  RuntimeFault? failure,
+  bool cancelRequested,
+  RuntimeFault? cancelFailure,
 });
 
 /// One parent and one replaceable destination. Nothing here can start work.
@@ -14,6 +28,7 @@ final class _TargetSwitch {
   int version = 0;
   int? reading, retiredScan;
   Object? parent;
+  DiagnosticActivity Function()? diagnostic;
   String operation = '';
   Future<void> Function()? stop;
   bool Function()? starting, composing;
@@ -34,13 +49,17 @@ final class _TargetSwitch {
 extension TargetSwitchActions on DeviceModel {
   void _trackDiscovery(_Discovery kind) {
     final scan = kind == _Discovery.scan;
+    final key = scan ? _controller?.bleScanKey : null;
     _switch
       ..clear()
       ..parent = kind
       ..operation = scan ? 'BLE Scan' : 'USB Refresh'
+      ..diagnostic = null
       ..starting = null
       ..composing = null
-      ..stop = scan ? () async => _controller?.stopBleScan() : null;
+      ..stop = key == null
+          ? null
+          : () async => _controller?.stopBleScan(key: key);
   }
 
   void _trackOperation(
@@ -59,6 +78,7 @@ extension TargetSwitchActions on DeviceModel {
       ..parent = parent
       ..operation = '$action · $label'
       ..stop = stop
+      ..diagnostic = null
       ..starting = null
       ..composing = null;
   }
@@ -70,9 +90,11 @@ extension TargetSwitchActions on DeviceModel {
     Future<void> Function() stop,
     bool Function() starting,
     bool Function() composing,
+    DiagnosticActivity Function() activity,
   ) {
     _trackOperation(parent, action, target, stop);
     _switch.starting = starting;
+    _switch.diagnostic = activity;
     _switch.composing = composing;
     _notify();
   }
@@ -81,6 +103,15 @@ extension TargetSwitchActions on DeviceModel {
     if (parent == _switch.parent) _notify();
   }
 
+  DiagnosticActivity? get diagnosticActivity {
+    final current = _switch.diagnostic?.call();
+    return current?.handle.generation == snapshot.generation ? current : null;
+  }
+
+  // A preparing reservation may still display the previous frozen list.
+  int? get scanRequestId => _controller?.bleScanKey?.id;
+
+  String? get destinationSummary => _switch.next?.summary ?? switchDestination;
   bool get switchAfterRefresh => _switch.parent == _Discovery.refresh;
   int get switchVersion => _switch.version;
   String get switchOperation => _switch.operation;
@@ -143,6 +174,7 @@ extension TargetSwitchActions on DeviceModel {
     Record identity, {
     SavedConnection? saved,
     String? savedLabel,
+    String? position,
     DeviceConnectionMode? manual,
     int? revision,
   }) {
@@ -160,6 +192,9 @@ extension TargetSwitchActions on DeviceModel {
         id: saved?.id,
         revision: revision,
         manual: manual,
+        summary: saved == null
+            ? null
+            : [saved.content.name, ?position].join(' · '),
         label: saved == null
             ? 'Manual ${manual!.name.toUpperCase()}'
             : savedLabel ?? saved.content.name,

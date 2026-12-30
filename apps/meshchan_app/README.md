@@ -645,6 +645,49 @@ changes to the current choice, even a rename. **Delete** clears any matching
 choice and launch reference. An operation already underway keeps its original
 target through cleanup.
 
+## Operation status, cancellation and Quit (2E.9)
+
+Device and Diagnostics follow the same request across page changes. Read the
+runtime number together with the operation name and number. A retry belongs
+to the original Check. Each admitted attempt has its own device lease. An
+acknowledgment can arrive before an observation. Until the matching observation
+arrives, treat earlier information as historical. The observation time on
+Device stays with the original target even if a later Check fails.
+
+Use Device to inspect the captured endpoint. The current form and a pending
+switch describe possible future work. Editing the form, opening History or
+returning to the same spelling does not retarget an operation. Review restored
+TCP inputs and refresh USB or scan for BLE again when prompted.
+
+- **Cancel check** applies to the whole Check, including a retry wait.
+  **Stop scan** applies to one scan reservation. A USB enumeration already
+  in progress must return before its result can be discarded.
+- **Cancel** on Diagnostics asks the captured Ping or finite Responder to
+  stop. A submitted send may still reach the Companion. Local write progress,
+  Companion acceptance, a matching PONG and a verified round trip are separate
+  observations. An unknown acknowledgment is a reason to check the original
+  record before considering a new request.
+- A logical result can appear before local cleanup finishes. Wait for the
+  device and observers to release. A possible late remote reply can still
+  block the next request. A completed local close cannot resolve that risk.
+- Check **Registration**, **Logical** and **Cleanup** independently. An
+  intermediate cleanup save can precede the final save. A failed save leaves
+  the observed result visible for this session. Use **Read this run from
+  history** or **Read the previous run from history** to fetch that exact
+  ID. Without an ID, review History manually. A missing row alone cannot
+  establish whether an earlier transaction committed.
+
+Finish composing text before requesting Quit. Closing the main window,
+Command+Q and system Quit share one decision. Review each unsaved document,
+including edits on hidden pages. Escape or **Continue editing** keeps the
+window open. Uncanceled work can finish under its original deadline. A
+withdrawn retry, pending destination or canceled export stays withdrawn.
+After confirmation, wait for the Worker, directory and any admitted output
+to finish. If release remains unconfirmed, a later Quit can check for late
+evidence. Do not remove the directory lock.
+
+See the [controlled trials and validation limits](../../docs/validation/phase-2e9-status-cancel-quit-history.md).
+
 ## Stop and switch targets (2E.6)
 
 Editing a saved connection leaves an admitted operation on its original

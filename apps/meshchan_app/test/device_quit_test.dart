@@ -136,6 +136,25 @@ void main() {
     await prompted.future;
     await deviceState(runtime, (s) => s.retry?.end == RetryEnd.revoked);
     expect(runtime.snapshot.admissionPaused, isFalse);
+    expect(runtime.ordinaryAdmissionOpen, isTrue);
+    expect(runtime.deviceMutationOpen, isFalse);
+    final target = TcpTarget(host: 'owned.invalid', port: 434);
+    for (final request in [
+      const RefreshDevicePorts(2),
+      StartDeviceCheck(3, target, const DeviceCheckOptions()),
+      StartRecordedDiagnostic(3, target, PingParameterRequest()),
+    ]) {
+      await expectLater(
+        runtime.request(request),
+        throwsA(
+          isA<RuntimeFault>().having(
+            (fault) => fault.host,
+            'device barrier',
+            CoordinationFault.stopped,
+          ),
+        ),
+      );
+    }
     decision.complete(LeaveChoice.continueEditing);
     expect(await closing, isFalse);
     expect(runtime.snapshot.retry?.end, RetryEnd.revoked);

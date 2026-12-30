@@ -83,7 +83,7 @@ final class DraftQuitCoordinator {
   final Future<void> Function(ShutdownOutcome, RuntimePhase)? afterRelease;
   LeavePrompt? prompt;
   Future<bool>? _attempt;
-  bool _closing = false;
+  bool _closing = false, _released = false;
   bool get closing => _closing;
   // A failed candidate still owns the shutdown barrier for these documents.
   AppRuntime? exitRuntime;
@@ -91,6 +91,7 @@ final class DraftQuitCoordinator {
   RuntimePhase? _quitPhase;
 
   Future<bool> requestQuit() {
+    if (_released) return Future.value(true);
     if (_attempt case final attempt?) return attempt;
     // Publish the shared attempt before _quit notifies listeners.
     final completion = Completer<bool>();
@@ -148,16 +149,18 @@ final class DraftQuitCoordinator {
     if (editor.deferDepartureForComposition()) return false;
     // Saving a connection may need ordinary admission before BeginDraftDecision.
     // Abandon further retries before the first prompt, even if Quit is canceled.
-    if (runtime case RuntimeController controller) {
-      controller.retireCheckRetry();
-    }
+    final controller = runtime is RuntimeController
+        ? runtime as RuntimeController
+        : null;
+    controller?.setDeviceQuitPending(true);
     // Composition/preflight veto has no export cancellation side effects.
     output.paused = true;
+    device.beginQuit();
     history.setBlocked(true);
     output.cancel();
     editor.setQuitting(true);
     profiles.setQuitting(true);
-    connection.quitting = true;
+
     DraftDecision? decision;
     var allowed = false;
     try {
@@ -165,13 +168,19 @@ final class DraftQuitCoordinator {
       // the draft decision pauses it, keeping the shared Quit attempt active.
       if (connection.needsDepartureDecision) {
         final show = prompt;
+        // A native sheet must release the window before this first prompt.
+        if (!output.settled && output.job?.writerAdmitted != true) {
+          await output.drain();
+        }
         if (show == null || !await _leaveConnection(show)) return false;
       }
       final active = auxiliaryActive;
       decision = await _beginDecision(active);
       // Close a pre-writer panel before any dirty-document modal. Accepted
       // summary/pre-IO remains owned until it actually settles.
-      if (output.job?.writerAdmitted != true) await output.drain();
+      if (!output.settled && output.job?.writerAdmitted != true) {
+        await output.drain();
+      }
       // Recovery can leave another document awaiting review offscreen.
       // Keep admission paused for unknown results, which cannot be saved.
       for (final auxiliary in [active, !active]) {
@@ -213,6 +222,7 @@ final class DraftQuitCoordinator {
       }
       editor.setQuitting(_closing);
       profiles.setQuitting(_closing);
+      if (!_closing) controller?.setDeviceQuitPending(false);
       connection.quitting = _closing;
       if (!_closing) output.paused = false;
       history.setBlocked(_closing);
@@ -230,6 +240,7 @@ final class DraftQuitCoordinator {
       await output.drain();
       if (!result.canExit || !output.settled) return false;
       await afterRelease?.call(result, _quitPhase!);
+      _released = true;
       return true;
     } catch (_) {
       return false;

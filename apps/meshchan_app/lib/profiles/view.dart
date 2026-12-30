@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../widgets/dialog.dart';
 import '../widgets/selectable_label.dart';
 
 import 'package:flutter/services.dart';
@@ -78,11 +79,11 @@ class _ProfilesViewState extends State<ProfilesView> {
         actions: [
           TextButton(
             autofocus: true,
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => closeCurrentDialog(context, false),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => closeCurrentDialog(context, true),
             child: const Text('Confirm'),
           ),
         ],
@@ -103,18 +104,7 @@ class _ProfilesViewState extends State<ProfilesView> {
             SaveProfileIntent(),
       },
       child: Actions(
-        actions: {
-          SaveProfileIntent: CallbackAction<SaveProfileIntent>(
-            onInvoke: (_) {
-              if (page != 2 &&
-                  e.canOperate &&
-                  ModalRoute.of(context)?.isCurrent == true) {
-                unawaited(widget.onSave?.call() ?? e.save());
-              }
-              return null;
-            },
-          ),
-        },
+        actions: {SaveProfileIntent: _shortcut(context)},
         child: Focus(
           autofocus: true,
           child: Column(
@@ -192,7 +182,7 @@ class _ProfilesViewState extends State<ProfilesView> {
           actions: [
             TextButton(
               autofocus: true,
-              onPressed: () => Navigator.pop(context),
+              onPressed: () => closeCurrentDialog(context),
               child: const Text('Close'),
             ),
           ],
@@ -259,6 +249,31 @@ class _ProfilesViewState extends State<ProfilesView> {
   );
   bool get _inspectOnly => e.unknown && e.review != null && e.newCopy;
 
+  CallbackAction<SaveProfileIntent> _shortcut(BuildContext context) {
+    final save = _save;
+    return CallbackAction<SaveProfileIntent>(
+      onInvoke: (_) {
+        if (context.mounted &&
+            page != 2 &&
+            ModalRoute.isCurrentOf(context) == true) {
+          save?.call();
+        }
+        return null;
+      },
+    );
+  }
+
+  VoidCallback? get _save {
+    if (!e.canOperate) return null;
+    final source = e;
+    final session = source.session;
+    return () {
+      if (mounted && e == source && session == e.session && e.canOperate) {
+        unawaited(widget.onSave?.call() ?? e.save());
+      }
+    };
+  }
+
   Widget profiles() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -314,9 +329,7 @@ class _ProfilesViewState extends State<ProfilesView> {
                   spacing: 12,
                   children: [
                     FilledButton(
-                      onPressed: e.canOperate
-                          ? () => widget.onSave?.call() ?? e.save()
-                          : null,
+                      onPressed: _save,
                       child: const Text('Save preset'),
                     ),
                     TextButton(
@@ -440,12 +453,7 @@ class _ProfilesViewState extends State<ProfilesView> {
         Wrap(
           spacing: 12,
           children: [
-            FilledButton(
-              onPressed: e.canOperate
-                  ? () => widget.onSave?.call() ?? e.save()
-                  : null,
-              child: const Text('Save settings'),
-            ),
+            FilledButton(onPressed: _save, child: const Text('Save settings')),
             TextButton(
               onPressed: e.canOperate && !e.pending
                   ? () async {

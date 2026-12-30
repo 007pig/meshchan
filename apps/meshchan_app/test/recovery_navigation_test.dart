@@ -251,6 +251,7 @@ void main() {
             await tester.pump();
           }
 
+          final stale = ui.commands.dispatch!;
           final destination = sheet ? 'Diagnostics' : page;
           await ui.click(find.text(destination).first);
           await ui.until(
@@ -299,6 +300,17 @@ void main() {
           await ui.until(() => creations == 1 && !session.busy);
           expect(session.failure, isNull);
           final editor = session.documents.editor;
+          expect(ui.commands.dispatch, isNotNull);
+          expect(await stale('save'), isFalse);
+          expect(await stale('settings'), isFalse);
+          if (sheet) {
+            await changeSheet(2, true);
+            expect(ui.commands.sheetActive, isFalse);
+            await changeSheet(3, true);
+            await changeSheet(2, false);
+            expect(ui.commands.sheetActive, isTrue);
+            await changeSheet(3, false);
+          }
           if (!sheet) {
             expect(editor.unknown, isTrue);
             if (quitFromProfiles) {
@@ -360,6 +372,8 @@ void main() {
             );
             await tester.pumpAndSettle();
             expect(editor.confirming, isTrue);
+            expect(await stale('cancelDialog'), isFalse);
+            expect(ui.commands.canCancelDialog, isTrue);
             await ui.click(find.text('Cancel'));
             await tester.pumpAndSettle();
             expect(editor.unknown, isTrue);

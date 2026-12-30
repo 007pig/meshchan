@@ -4,6 +4,10 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart' show MethodCall;
+import 'package:meshchan_app/desktop/commands.dart';
+import 'package:meshchan_app/desktop/host_dispatch.dart';
+import 'package:meshcore_link/meshcore_link.dart' show CompanionTransportKind;
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/drafts/editor.dart';
 import 'package:meshchan_app/export/coordinator.dart';
@@ -49,7 +53,7 @@ class Files implements ExportFiles {
   int creates = 0, writes = 0, cleanups = 0;
   List<int>? bytes;
   Completer<ExportStaging>? creation;
-  Future<void>? writing;
+  Future<void>? writing, cleaning;
   bool cleanupFails = false, writeFails = false;
   @override
   Future<ExportStaging> create(String target) async {
@@ -70,6 +74,7 @@ class Files implements ExportFiles {
   @override
   Future<void> cleanup(ExportStaging staging) async {
     cleanups++;
+    await cleaning;
     if (cleanupFails) throw StateError('private');
   }
 }
@@ -78,6 +83,129 @@ const original =
     '{"diagnosticSummaryFormatVersion":1,"exportedAt":"2026-11-14T20:00:00.000000Z","runs":[]}';
 Future<void> turn() => Future<void>.delayed(Duration.zero);
 void main() {
+  test('Quit closes the panel before a connection prompt and drains post-publication cleanup once', () async {
+    final runtime = DraftRuntime();
+    runtime.onHistory = (_) async =>
+        const HistoryExportValue(DiagnosticSummaryPage(json: original));
+    final ack = Completer<void>();
+    final panel = Panel()
+      ..pending = Completer<String?>()
+      ..cancellation = ack.future;
+    final files = Files();
+    final output = ExportCoordinator(runtime, platform: panel, files: files);
+    var prompts = 0, reports = 0;
+    final quit = DraftQuitCoordinator(
+      runtime,
+      output: output,
+      afterRelease: (_, _) async {
+        reports++;
+      },
+    );
+    quit.device.connectionEditor.begin(CompanionTransportKind.tcp);
+    quit.device.connectionEditor.name.text = 'Pending';
+    quit.prompt = ({required unknown}) async {
+      prompts++;
+      return prompts == 1 ? LeaveChoice.continueEditing : LeaveChoice.discard;
+    };
+    final first = output.start(const HistorySelection());
+    await turn();
+    final prior = output.job!;
+    final decision = quit.requestQuit();
+    await first;
+    expect(prompts, 0);
+    expect(panel.cancels, 1);
+    expect(output.settled, isFalse);
+    ack.complete();
+    expect(await decision, isFalse);
+    expect(prompts, 1);
+    expect(files.writes, 0);
+    expect(quit.device.connectionEditor.dirty, isTrue);
+    final cleanup = Completer<void>();
+    panel.pending = null;
+    files.cleaning = cleanup.future;
+    final second = output.start(const HistorySelection());
+    await turn();
+    expect(output.job!.id, greaterThan(prior.id));
+    expect(output.job!.published, isTrue);
+    expect(output.job!.phase, ExportPhase.cleaning);
+    final exit = quit.requestQuit();
+    expect(quit.requestQuit(), same(exit));
+    await turn();
+    expect(runtime.shutdowns, 1);
+    expect(reports, 0);
+    expect(output.settled, isFalse);
+    cleanup.complete();
+    await second;
+    expect(await exit, isTrue);
+    expect(await quit.requestQuit(), isTrue);
+    expect((prompts, runtime.shutdowns, reports), (2, 1, 1));
+    expect(
+      (panel.panels, files.writes, panel.publishes, files.cleanups),
+      (2, 1, 1, 1),
+    );
+    quit.disposeEditors();
+    await runtime.states.close();
+  });
+
+  test(
+    'native sheet events belong to the live job across output handoff',
+    () async {
+      final commands = DesktopCommands();
+      final runtime = DraftRuntime();
+      runtime.onHistory = (_) async =>
+          const HistoryExportValue(DiagnosticSummaryPage(json: original));
+      final panel = Panel()..pending = Completer<String?>();
+      final prior = ExportCoordinator(runtime, platform: panel, files: Files());
+      final next = ExportCoordinator(runtime, platform: panel, files: Files());
+      var owner = prior;
+      final bridge = HostPlatformDispatch(
+        () async => false,
+        commands: commands,
+        currentJob: () => owner.job,
+      );
+      Future<Object?> sheet(int id, bool active) => bridge.handle(
+        MethodCall('nativeSheetChanged', {'job': id, 'active': active}),
+      );
+      final a = prior.start(const HistorySelection());
+      await turn();
+      final previous = prior.job!;
+      expect(await sheet(previous.id, true), isTrue);
+      expect(await sheet(previous.id, true), isTrue);
+      expect(commands.activeSheetJob, previous.id);
+      prior.cancel();
+      await a;
+      await prior.drain();
+      next.inheritResult(prior);
+      owner = next;
+      expect(next.displayedJob, same(previous));
+      expect(next.job, isNull);
+      expect(await sheet(previous.id, true), isFalse);
+      expect(commands.activeSheetJob, previous.id);
+      expect(await sheet(previous.id, false), isTrue);
+      expect(commands.sheetActive, isFalse);
+      panel.pending = Completer<String?>();
+      final b = next.start(const HistorySelection());
+      await turn();
+      final current = next.job!;
+      expect(current.id, greaterThan(previous.id));
+      expect(await sheet(current.id + 1, true), isFalse);
+      expect(await sheet(current.id, true), isTrue);
+      expect(await sheet(previous.id, false), isFalse);
+      expect(commands.sheetActive, isTrue);
+      expect(await sheet(current.id, false), isTrue);
+      expect(await sheet(current.id, true), isTrue);
+      expect(commands.sheetActive, isFalse);
+      next.cancel();
+      await b;
+      await next.drain();
+      expect((panel.panels, panel.cancels, panel.publishes), (2, 2, 0));
+      prior.dispose();
+      next.dispose();
+      commands.dispose();
+      await runtime.states.close();
+    },
+  );
+
   for (final stage in ['summary', 'panel', 'staging']) {
     test('real controller blocks ordinary work before ACK while $stage drains', () async {
       final root = await Directory.systemTemp.createTemp(

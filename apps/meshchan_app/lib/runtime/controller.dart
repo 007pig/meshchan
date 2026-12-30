@@ -291,7 +291,21 @@ final class RuntimeController implements AppRuntime {
         !after.beforeCutoff;
   }
 
+  // Connection saves still use ordinary admission before the first document
+  // permit. Keep device access closed across that window and permit changes.
+  bool _deviceQuitPending = false;
+  void setDeviceQuitPending(bool pending) {
+    _deviceQuitPending = pending;
+    if (pending) {
+      retireCheckRetry();
+      _cancelPendingBle(CoordinationFault.stopped);
+      _retirePreparingStart(CoordinationFault.stopped);
+    }
+    _notifySession();
+  }
+
   bool get deviceMutationOpen =>
+      !_deviceQuitPending &&
       ordinaryAdmissionOpen &&
       _snapshot.retry?.active != true &&
       _snapshot.gate == DeviceGateState.free &&
@@ -382,7 +396,17 @@ final class RuntimeController implements AppRuntime {
     return scan.admitted.future;
   }
 
-  void stopBleScan() {
+  // The host reservation exists before the native scan number or lease.
+  ({int generation, int id})? get bleScanKey => _bleRequest == null
+      ? null
+      : (generation: generation, id: _bleRequest!.requestId);
+
+  void stopBleScan({({int generation, int id})? key}) {
+    if (key != null && key != bleScanKey) return;
+    if (_bleRequest case final scan?) {
+      if (scan.stopRequested) return;
+      scan.stopRequested = true;
+    }
     _cancelPendingBle(CoordinationFault.stopped);
     _ble?.stop();
   }
@@ -1359,6 +1383,9 @@ final class RuntimeController implements AppRuntime {
         request is RefreshDevicePorts ||
         request is StartDeviceCheck ||
         request is StartRecordedDiagnostic;
+    if (_deviceQuitPending && (deviceRequest || request is ReserveBleScan)) {
+      return Future.error(const RuntimeFault(host: CoordinationFault.stopped));
+    }
     if (deviceRequest &&
         (_snapshot.gate != DeviceGateState.free ||
             _snapshot.retry?.active == true ||
@@ -2142,6 +2169,7 @@ final class _BleScanRequest {
   final admitted = Completer<void>();
   Timer? timer;
   int? lease;
+  bool stopRequested = false;
   bool get done => admitted.isCompleted;
 
   void reject(RuntimeFault fault) {

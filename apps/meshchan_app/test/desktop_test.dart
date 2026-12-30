@@ -15,6 +15,32 @@ import 'package:meshchan_core/meshchan_core.dart' show AppSettings;
 import 'support/draft_runtime.dart';
 import 'profiles_test.dart' show ProfileRuntime;
 
+/// One independent subscription per consumer. Hold completion after cancel so
+/// a removed route cannot be mistaken for a fully settled subscription.
+class _PageRuntime extends ProfileRuntime {
+  int created = 0, active = 0, peak = 0, requested = 0, completed = 0;
+  final release = Completer<void>();
+  @override
+  Stream<RuntimeSnapshot> get changes {
+    final states = StreamController<RuntimeSnapshot>(
+      onListen: () {
+        ++created;
+        if (++active > peak) peak = active;
+      },
+      onCancel: () async {
+        ++requested;
+        await release.future;
+        --active;
+        ++completed;
+      },
+    );
+    return states.stream;
+  }
+
+  (int, int, int, int, int) get counts =>
+      (created, peak, requested, completed, active);
+}
+
 class _DelayedSettingsRuntime extends ProfileRuntime {
   final settingsRead = Completer<AppSettings>();
   int settingsReads = 0;
@@ -291,6 +317,7 @@ void main() {
       final navigation = c.invoke('settings');
       await t.pump();
       final original = q.editor.documentGeneration;
+      final stale = c.dispatch!;
       expect(
         await q.editor.newDraft(
           ({required unknown}) async => LeaveChoice.discard,
@@ -304,18 +331,32 @@ void main() {
       expect(q.auxiliaryActive, false);
       expect(find.byKey(const ValueKey('draft-body')), findsOneWidget);
       expect(q.editor.baseline, null);
+      q.editor.body.text = 'replacement';
+      expect(await stale('save'), isFalse);
+      expect(await stale('settings'), isFalse);
       expect(r.draftWrites, isEmpty);
+      expect(await c.invoke('save'), isTrue);
+      expect(r.draftWrites.single.body, 'replacement');
     },
   );
 
   testWidgets(
-    'supported viewports keep every existing page and long errors reachable',
+    'page subscriptions and command forwarding stay bounded across supported viewports',
     (t) async {
-      final r = ProfileRuntime(),
-          c = DesktopCommands(),
-          q = DraftQuitCoordinator(ProfileRuntime());
-      q.disposeEditors();
+      final r = _PageRuntime(), c = DesktopCommands();
       final coordinator = DraftQuitCoordinator(r);
+      // Device, History, export and Diagnostics subscribe before navigation.
+      expect(r.counts, (4, 4, 0, 0, 4));
+      var forwarded = 0;
+      void observe() => ++forwarded;
+      c.addListener(observe);
+      void checkForwarding(int count) {
+        final before = forwarded;
+        coordinator.profiles.notify();
+        expect(forwarded - before, count);
+      }
+
+      checkForwarding(0);
       t.view.devicePixelRatio = 1;
       addTearDown(t.view.resetPhysicalSize);
       addTearDown(t.view.resetDevicePixelRatio);
@@ -331,6 +372,7 @@ void main() {
       for (final size in [
         const Size(800, 600),
         const Size(1024, 768),
+        const Size(1100, 850),
         const Size(1280, 800),
         const Size(800, 600),
       ]) {
@@ -339,6 +381,8 @@ void main() {
         for (final name in ['Device', 'Diagnostics', 'Drafts']) {
           await t.tap(find.text(name).first);
           await t.pumpAndSettle();
+          expect(r.counts, (5, 5, 0, 0, 5));
+          checkForwarding(1);
           expect(t.takeException(), null, reason: '$size $name');
         }
         expect(await c.invoke('settings'), true);
@@ -356,11 +400,24 @@ void main() {
         for (final name in ['Offline preview', 'Profiles']) {
           await t.tap(find.text(name).first);
           await t.pumpAndSettle();
+          expect(r.counts, (5, 5, 0, 0, 5));
+          checkForwarding(1);
           expect(t.takeException(), null, reason: '$size $name');
         }
       }
       await t.pumpWidget(const SizedBox());
+      expect(c.dispatch, isNull);
+      checkForwarding(0);
+      expect(r.counts, (5, 5, 1, 0, 5));
       coordinator.disposeEditors();
+      expect(r.counts, (5, 5, 5, 0, 5));
+      r.release.complete();
+      await t.pump();
+      expect(r.counts, (5, 5, 5, 5, 0));
+      c.removeListener(observe);
+      // Inspect teardown without adding a production counter.
+      // ignore: invalid_use_of_protected_member
+      expect(c.hasListeners, isFalse);
       c.dispose();
     },
   );
@@ -410,18 +467,26 @@ void main() {
       t.testTextInput.updateEditingValue(
         preedit.copyWith(composing: TextRange.empty),
       );
+      final beforeSheet = c.dispatch!;
       c.sheetChanged(2, true);
+      final duringSheet = c.dispatch!;
       c.sheetChanged(1, false);
       expect(await c.invoke('save'), false);
       expect(await c.invoke('settings'), false);
       c.sheetChanged(2, false);
       c.sheetChanged(2, true);
       expect(c.sheetActive, false);
+      expect(await beforeSheet('save'), isFalse);
+      expect(await duringSheet('settings'), isFalse);
       await t.tap(find.text('Device').first);
       await t.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);
       expect(await c.invoke('save'), false);
       expect(await c.invoke('settings'), false);
+      final oldEscape = c.dispatch!;
+      final oldDiscard = t
+          .widget<TextButton>(find.widgetWithText(TextButton, 'Discard'))
+          .onPressed!;
       expect(await c.invoke('cancelDialog'), true);
       await t.sendKeyEvent(LogicalKeyboardKey.escape);
       await t.pumpAndSettle();
@@ -430,6 +495,10 @@ void main() {
       expect(r.writes.length, 1);
       await t.tap(find.text('Device').first);
       await t.pumpAndSettle();
+      expect(await oldEscape('cancelDialog'), isFalse);
+      oldDiscard();
+      await t.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
       await t.tap(find.text('Discard'));
       await t.pumpAndSettle();
       expect(c.canSave, false);

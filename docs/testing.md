@@ -1,5 +1,10 @@
 # Hardware-free testing
 
+For Phase 2E, follow the [integration sequence](validation/phase-2e10-integration-regression.md#reproduce).
+Keep the TCP and Quit matrices separate. The external closed-copy widget
+requires the dedicated interoperability driver and its two Dart defines.
+See the [recovery guide](releases/phase-2e-delivery.md) for admission limits.
+
 For saved connections, follow the [2D.9 acceptance record](validation/phase-2d9-integration-regression.md)
 and [reproduction steps](validation/phase-2d9-integration-regression.md#reproduce).
 Use separate closed copies for Core, App/CLI interoperability and the signed
@@ -235,7 +240,7 @@ for source manifests, observed results and remaining platform limitations.
 
 For [operation identity, cancellation, Quit and History](validation/phase-2e9-status-cancel-quit-history.md),
 run this group from `apps/meshchan_app` in Bash. The optional environment
-variable prints only test socket counts. Run the full suite separately.
+variable prints socket and recording counts. Run the full suite separately.
 
 ```bash
 MESHCHAN_TEST_COUNTS=1 flutter test --no-pub --concurrency=1 -r expanded \

@@ -1,5 +1,8 @@
 # Phase 2E recovery rules and acceptance scenarios
 
+For measured results, see [2E.10 integration](../validation/phase-2e10-integration-regression.md)
+and the [source handoff](phase-2e-delivery.md).
+
 **2E.1 decision record.** Reviewed local `master` at
 `67b949605732c0dd2f46686f2d6adff0a50dfb49` (December 17, 2026, PR #88).
 The baseline below describes that source. The admission rules and scenarios

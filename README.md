@@ -30,6 +30,10 @@ recorded Start and declines both when that evidence is absent.
 [BLE support by build](docs/releases/phase-2c-delivery.md) ·
 [2C development plan](docs/releases/phase-2c-plan.md)
 
+For failed checks, cancellation, target changes and Worker loss, see the
+[Phase 2E recovery guide](docs/releases/phase-2e-delivery.md) and
+[integration evidence](docs/validation/phase-2e10-integration-regression.md).
+
 Phase 2D source saves USB, TCP and BLE configurations in the macOS App.
 On restart, confirm the last choice again before using it. **Back up the
 entire closed data directory before upgrading.** Opening storage upgrades

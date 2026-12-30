@@ -71,12 +71,23 @@ History.” The dedicated matrix passed both tests with real closed stores.
 Root and Flutter fatal-info analysis, Core schema generation checks and
 format verification of all eight changed Dart files passed. The two
 Flutter logs agree on every [socket and save count](phase-2e10-counts.json).
-The [checker](../../tool/check_phase2e_counts.py) verified each case by
-name, timing and B kind, including 14 recorded trials, and each of the
-20 Quit cases exactly once per run. Its three regression tests cover
-split writes, duplicate or omitted cases, changed progress, missing
-cleanup saves and failed completion. The table below was also checked
-against the generated JSON.
+The original checker verified TCP cases by name, timing and B kind,
+including 14 recorded trials. It counted each of the 20 Quit titles
+once per run. The table below was also checked against the generated JSON.
+
+Review reproduced a false pass when a skipped Quit case still printed
+its title. The [updated checker](../../tool/check_phase2e_counts.py)
+requires one completion marker per hold and Continue choice after the
+SQLite check and both Core reads. Use fresh logs for the reproduction
+commands below. The original logs predate these markers.
+
+The review rerun used the same expanded reporter and count flag with
+quit_matrix_test.dart and attempt_loopback_test.dart (57 passed), then
+added interop_test.dart (58 passed, one expected external skip). Both
+logs contained all 20 completions and reproduced the published count
+file byte for byte. Removing one marker while retaining its title and
+the successful summary caused rejection. All four checker tests passed
+with `/opt/homebrew/bin/python3` 3.15.3.
 
 The first filter combined multiple --plain-name values conjunctively
 and selected no tests (exit 79). A single regular expression exposed

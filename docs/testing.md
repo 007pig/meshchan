@@ -240,7 +240,10 @@ for source manifests, observed results and remaining platform limitations.
 
 For [operation identity, cancellation, Quit and History](validation/phase-2e9-status-cancel-quit-history.md),
 run this group from `apps/meshchan_app` in Bash. The optional environment
-variable prints socket and recording counts. Run the full suite separately.
+variable prints socket and recording counts plus a completion marker after
+each Quit case verifies its closed database. The 2E checker requires these
+markers in both logs. Regenerate logs that predate the markers. Run the
+full suite separately.
 
 ```bash
 MESHCHAN_TEST_COUNTS=1 flutter test --no-pub --concurrency=1 -r expanded \

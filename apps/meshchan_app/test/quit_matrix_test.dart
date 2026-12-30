@@ -562,9 +562,12 @@ void main() {
           final draftId = docs.editor.baseline?.id;
           expect(draftId, discard ? isNull : isNotNull);
           await tester.pumpWidget(const SizedBox());
-          await tester.runAsync(
-            () => _verify(dir, draftId, skipped ? null : op),
-          );
+          await tester.runAsync(() async {
+            await _verify(dir, draftId, skipped ? null : op);
+            if (Platform.environment['MESHCHAN_TEST_COUNTS'] == '1') {
+              stdout.writeln('QUIT completed ${hold.name} resume=$resume');
+            }
+          });
         },
       );
     }

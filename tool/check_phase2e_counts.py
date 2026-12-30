@@ -14,7 +14,8 @@ BYTES = dict(check=24, lookup=0, query=5, start=24, read=78, send=74,
 RECORDED = {'read', 'send', 'rejected', 'accepted', 'quiet', 'twice'}
 TIMINGS = ('late OK', 'queued OK', 'late ERR', 'queued ERR')
 HOLDS = 'backoff pong close observer destination resolve registration logical finalCleanup maintenance'
-QUIT = re.compile(r'Native and Flutter Quit at (\w+), Continue first: (true|false)$')
+# Expanded reporter titles also appear for skipped tests.
+QUIT = re.compile(r'QUIT completed (\w+) resume=(true|false)')
 TCP = re.compile(r'TCP (.+) calls=(\d+) bytes=(\d+)')
 RUN = re.compile(r'RUN (.+) q=(\d+) ok=(\d+) intermediate=(\d+) final=(\d+)')
 
@@ -35,7 +36,7 @@ def parse(lines):
         line = raw.strip().removeprefix('Shell: ')
         if line.endswith('All tests passed!'):
             passed = True
-        if match := QUIT.search(line):
+        if match := QUIT.fullmatch(line):
             quits[match.groups()] += 1
         for pattern, observations in ((TCP, sockets), (RUN, runs)):
             if match := pattern.fullmatch(line):

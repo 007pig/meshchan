@@ -6,7 +6,7 @@ import check_phase2e_counts as counts
 class MatrixTest(unittest.TestCase):
     def setUp(self):
         self.lines = [
-            f'Native and Flutter Quit at {hold}, Continue first: {flag}'
+            f'Shell: QUIT completed {hold} resume={flag}'
             for hold in counts.HOLDS.split() for flag in ('true', 'false')
         ]
         for name, trial in counts.scenarios():
@@ -31,6 +31,21 @@ class MatrixTest(unittest.TestCase):
                          ('backoff', 'observer'), ('All tests passed!', 'Failed')]:
             with self.subTest(old=old), self.assertRaises(ValueError):
                 counts.parse(line.replace(old, new) for line in self.lines)
+
+    def test_skipped_quit_cannot_hide_behind_a_successful_suite(self):
+        full = self.lines[:-1] + [
+            '00:20 +20: interop_test.dart: Closed interop stores render saved choices and attributed History',
+            '00:21 +20 ~1: All tests passed!',
+        ]
+        counts.compare(self.lines, full)
+        skipped = [
+            '00:01 +0: quit_matrix_test.dart: Native and Flutter Quit at backoff, Continue first: true',
+            *full[1:-1],
+            '00:21 +19 ~2: All tests passed!',
+        ]
+        for pair in [(skipped, full), (self.lines, skipped), (skipped, skipped)]:
+            with self.assertRaisesRegex(ValueError, 'Incomplete or repeated Quit case'):
+                counts.compare(*pair)
 
     def test_missing_case_is_rejected(self):
         for index in (0, 20, -2):

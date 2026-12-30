@@ -22,7 +22,238 @@ import '../../tool/device_scenario.dart' show deviceState;
 import '../../tool/diagnostic_fixture.dart' show diagnosticRequest;
 import '../diagnostic_admission_test.dart' show ControlledStorage;
 
+PingParameterRequest _timeoutPing() => PingParameterRequest(
+  content: const [0, 128, 255],
+  overrides: PingOverrides(
+    budgets: const BudgetOverrides(
+      requestTimeoutSeconds: 1,
+      taskTimeoutSeconds: 10,
+    ),
+    sendChannelIndex: 3,
+    receiveChannelIndex: 2,
+    route: RouteOverrides(routeDescriptor: 255),
+    endpoints: const EndpointOverrides(localTestId: 1, peerTestId: 2),
+    responseTimeoutSeconds: 4,
+  ),
+);
+
 void main() {
+  for (final marker in ['OK', 'ERR']) {
+    test(
+      'E04 recorded BLE Ping retains a mirrored $marker on both wired paths',
+      () async {
+        final submitted = Completer<void>();
+        final peer = _QueuedCompanion();
+        final commands = <int>[];
+        final fixture = await _Runtime.start(
+          createBackend: (dir) => CompanionFixtureBackend(
+            dir,
+            onTaskCommand: (link, bytes) async {
+              commands.add(bytes.first);
+              if (bytes.first == 0x0a) {
+                link.notifyTaskFrame(Uint8List.fromList([0x0a]));
+              } else {
+                submitted.complete();
+              }
+            },
+          ),
+        );
+        final runtime = fixture.runtime;
+        final ble = await fixture.select();
+        await fixture.prove(ble);
+        final ping = runtime.startRecordedDiagnostic(ble, _timeoutPing());
+        (await fixture.preflight(ping.id)).deliver();
+        await ping.accepted;
+        await submitted.future.timeout(const Duration(seconds: 5));
+        expect((await fixture.effects()).writes, 4);
+        await fixture.advance(
+          fixture.clock.now() + const Duration(seconds: 1),
+          fireWorker: true,
+        );
+        await deviceState(
+          runtime,
+          (s) => s.operation?.done == true && s.gate == DeviceGateState.free,
+        );
+        final original = runtime.snapshot.operation!;
+        expect(commands, [0x0a, 0x3e]);
+        expect(original.resourcesReleased, isTrue);
+        expect(original.cleanupSave?.finalCleanup, isTrue);
+        final send = (original.summary! as PingSummary).send!;
+        expect(
+          send.commandFailure?.sessionFailure.kind,
+          FailureKind.requestTimeout,
+        );
+        expect(send.deviceAcceptanceConfirmed, isFalse);
+        final baseline = await fixture.effects();
+        expect(
+          (
+            baseline.commits,
+            baseline.registrations,
+            baseline.opens,
+            baseline.connects,
+            baseline.writes,
+            baseline.closes,
+            baseline.rows,
+          ),
+          (1, 1, 1, 1, 4, 1, 1),
+        );
+        for (final late in [false, true]) {
+          if (late) {
+            peer.accept(0x3e, marker, destinations: [_Lane.tcp, _Lane.usb]);
+            await fixture.advance(const Duration(minutes: 1), fireWorker: true);
+          }
+          for (final lane in [_Lane.tcp, _Lane.usb]) {
+            for (final record in [false, true]) {
+              await _expectFault(
+                fixture
+                    .begin(_wiredTarget(lane, 'shared'), diagnostic: record)
+                    .$2,
+                CoordinationFault.commandPathUnverified,
+              );
+              expect(await fixture.effects(), baseline);
+              expect(fixture.facts.whereType<_Barrier>().last.children, 1);
+            }
+            expect(peer.markers(lane), [if (late) marker]);
+          }
+        }
+        expect(runtime.snapshot.operation!.runId, original.runId);
+        expect(runtime.snapshot.operation!.observedAt, original.observedAt);
+        expect(runtime.deviceIntentCount, 9);
+        await fixture.quit();
+      },
+    );
+  }
+
+  for (final queued in [true, false]) {
+    for (final rejection in [true, false]) {
+      test(
+        'E04 recorded TCP Ping fences USB and BLE with '
+        '${queued ? 'queued' : 'late'} ${rejection ? 'ERR' : 'OK'}',
+        () async {
+          final fixture = await _Runtime.start();
+          final runtime = fixture.runtime;
+          final peer = _QueuedCompanion();
+          final tcp = _wiredTarget(_Lane.tcp, 'shared');
+          final usb = _wiredTarget(_Lane.usb, 'shared');
+          final unknown = _wiredTarget(_Lane.usb, 'unknown');
+          final ble = await fixture.select();
+          await fixture.prove(usb);
+          await fixture.prove(ble);
+          fixture.routeRetainedReply(peer);
+          final ping = runtime.startRecordedDiagnostic(tcp, _timeoutPing());
+          await ping.accepted;
+          (await fixture.next<_WiredOpen>()).allow();
+          for (final opcode in [0x16, 1, 0x0a, 0x3e]) {
+            final write = await fixture.next<_WiredWrite>();
+            expect((write.target, write.opcode), (tcp, opcode));
+            if (opcode == 0x3e) break;
+            peer.accept(opcode, 'original', destinations: [_Lane.tcp]);
+            peer.deliver(_Lane.tcp, write.reply.send);
+          }
+          void mirror() => peer.accept(
+            0x3e,
+            rejection ? 'ERR' : 'OK',
+            destinations: [_Lane.usb, _Lane.ble],
+          );
+          if (queued) mirror();
+          expect((await fixture.next<_WiredClose>()).target, tcp);
+          await deviceState(
+            runtime,
+            (s) => s.operation?.done == true && s.gate == DeviceGateState.free,
+          );
+          final original = runtime.snapshot.operation!;
+          expect(original.attemptId, ping.id);
+          expect(original.resourcesReleased, isTrue);
+          expect(original.logicalSave?.state, RecordingSaveState.committed);
+          expect(original.cleanupSave?.state, RecordingSaveState.committed);
+          expect(original.cleanupSave?.finalCleanup, isTrue);
+          final send = (original.summary! as PingSummary).send!;
+          expect(
+            send.commandFailure?.sessionFailure.kind,
+            FailureKind.requestTimeout,
+          );
+          expect(send.deviceAcceptanceConfirmed, isFalse);
+          expect(runtime.deviceIntentCount, 1);
+          final baseline = await fixture.effects();
+          expect(baseline, (
+            commits: 0,
+            registrations: 1,
+            factories: 1,
+            opens: 1,
+            connects: 0,
+            writes: 4,
+            closes: 1,
+            rows: 1,
+          ));
+          expect(fixture.facts.whereType<_Barrier>().last.children, 1);
+
+          Future<void> refuseRelated() async {
+            final prior = await fixture.effects();
+            final children = fixture.facts.whereType<_Barrier>().last.children;
+            final intents = runtime.deviceIntentCount;
+            for (final target in [usb, unknown, ble]) {
+              for (final record in [false, true]) {
+                await _expectFault(
+                  fixture.begin(target, diagnostic: record).$2,
+                  CoordinationFault.commandPathUnverified,
+                );
+                expect(await fixture.effects(), prior);
+                expect(
+                  fixture.facts.whereType<_Barrier>().last.children,
+                  children,
+                );
+              }
+            }
+            expect(runtime.deviceIntentCount, intents + 6);
+          }
+
+          await refuseRelated();
+          if (!queued) mirror();
+          await refuseRelated();
+          // A private USB responder gets only its own replies. Proving
+          // isolation for this destination cannot drain the mirrored queues.
+          final isolated = _wiredTarget(_Lane.usb, 'private');
+          await fixture.prove(isolated, independent: true);
+          await fixture.completeWiredCheck(
+            fixture.check(isolated),
+            _QueuedCompanion(),
+            isolated,
+            _Lane.usb,
+            'private',
+          );
+          await fixture.advance(const Duration(minutes: 1), fireWorker: true);
+          await refuseRelated();
+          expect(await fixture.effects(), (
+            commits: 0,
+            registrations: 1,
+            factories: 2,
+            opens: 2,
+            connects: 0,
+            writes: 6,
+            closes: 2,
+            rows: 1,
+          ));
+          expect(fixture.facts.whereType<_Barrier>().last.children, 2);
+          for (final lane in [_Lane.usb, _Lane.ble]) {
+            expect(peer.markers(lane), [rejection ? 'ERR' : 'OK']);
+          }
+          await fixture.quit();
+          final reader = await CoreStorage.open(
+            dataDirectory: fixture.directory,
+          );
+          try {
+            final row = (await reader.history.query()).items.single;
+            expect(row.runId.value, original.runId);
+            expect(row.logicalEndedAt, original.observedAt);
+            expect(row.result!.reason, original.logical);
+          } finally {
+            await reader.close();
+          }
+        },
+      );
+    }
+  }
+
   test(
     'retained Companion reply survives reselection and normal Quit',
     () async {
@@ -485,6 +716,8 @@ final class _QueuedCompanion {
         ...fixtureSelfInfo().take(58),
         ...ascii.encode(marker),
       ]),
+      0x0a => Uint8List.fromList([0x0a]),
+      0x3e => Uint8List.fromList(marker == 'ERR' ? [1, 4] : [0]),
       _ => throw StateError('Unexpected Companion command'),
     };
     for (final lane in destinations) {
@@ -542,17 +775,23 @@ final class _Proof extends _Command {
   Duration get cutoff => observed + const Duration(seconds: 30);
 }
 
-final class _Barrier extends _Command {}
+final class _Barrier extends _Command {
+  _Barrier([this.children = 0]);
+  final int children;
+}
 
 enum _Fact { registration, factory }
 
 final class _Runtime {
   _Runtime(
     this.directory, {
+    CompanionFixtureBackend Function(Directory)? createBackend,
     required bool holdWrites,
     required bool obscureSubmission,
   }) {
-    backend = CompanionFixtureBackend(directory)..holdResponses = true;
+    backend =
+        createBackend?.call(directory) ??
+        (CompanionFixtureBackend(directory)..holdResponses = true);
     runtime = RuntimeController(
       resolveDirectory: () async => directory.path,
       bleDiscovery: BleDiscoveryOwner(backend, clock: _DiscoveryClock(clock)),
@@ -582,6 +821,7 @@ final class _Runtime {
 
   static Future<_Runtime> start({
     Directory? directory,
+    CompanionFixtureBackend Function(Directory)? createBackend,
     bool holdWrites = false,
     bool obscureSubmission = false,
   }) async {
@@ -590,6 +830,7 @@ final class _Runtime {
     if (directory == null) addTearDown(() => home.delete(recursive: true));
     final fixture = _Runtime(
       home,
+      createBackend: createBackend,
       holdWrites: holdWrites,
       obscureSubmission: obscureSubmission,
     );
@@ -969,7 +1210,7 @@ void Function(WorkerBootstrap) _worker(
         writes.forEach(root.ordered.send);
         writes.clear();
       case _Barrier():
-        ordered.sendPort.send(message);
+        ordered.sendPort.send(_Barrier(dispatcher.attempts.children));
       default:
         dispatcher.receive(message);
     }

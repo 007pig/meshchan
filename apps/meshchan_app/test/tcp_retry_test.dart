@@ -261,8 +261,13 @@ void Function(WorkerBootstrap) _entry(_Trial trial, SendPort events) => (boot) {
 const _label = 'Retry temporary DNS failures for this check';
 
 void main() {
-  for (final trial in _Trial.values) {
-    testWidgets('TCP Check ${trial.name}', (tester) async {
+  for (final (trial, passive) in [
+    for (final trial in _Trial.values) (trial, false),
+    (_Trial.manual, true),
+    (_Trial.e02, true),
+  ]) {
+    final name = passive ? 'E01 passive' : 'TCP Check';
+    testWidgets('$name ${trial.name}', (tester) async {
       tester.view.physicalSize = const Size(1100, 850);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
@@ -329,8 +334,27 @@ void main() {
         id = ui.session.page!.items.single.id;
         await ui.tap('open', id);
         await ui.until(() => ui.session.phase == ConnectionPhase.pending);
+        if (passive) {
+          await tester.runAsync(() async {
+            expect((await ui.session.lastUsed()).id, isNull);
+          });
+        }
         await ui.click(find.byKey(const ValueKey('confirm-tcp')));
         await ui.until(() => ui.session.phase == ConnectionPhase.confirmed);
+        if (passive) {
+          await tester.runAsync(() async {
+            final before = await ui.session.lastUsed();
+            expect(before.id, id);
+            await ui.session.restore();
+            expect(ui.session.phase, ConnectionPhase.pending);
+            expect(ui.session.target, isNull);
+            expect(ui.session.source, isNull);
+            expect((await ui.session.lastUsed()).id, id);
+          });
+          await tester.pump();
+          await ui.click(find.byKey(const ValueKey('confirm-tcp')));
+          await ui.until(() => ui.session.phase == ConnectionPhase.confirmed);
+        }
       }
       if (trial == _Trial.exact) {
         d.initialization.text = '2';
@@ -343,6 +367,14 @@ void main() {
       if (trial != _Trial.disabled) {
         await ui.click(find.text(_label));
         expect(d.retryTemporaryDns, isTrue);
+      }
+      if (passive) {
+        for (final page in ['Diagnostics', 'History', 'Device']) {
+          await ui.click(find.text(page).first);
+          await ui.until(() => runtime.pendingCount == 0);
+        }
+        control.send(const Duration(minutes: 1));
+        await tester.pump(const Duration(minutes: 1));
       }
       final idle = await counts();
       expect(
@@ -358,6 +390,25 @@ void main() {
         (0, 0, 0, 0, 0, 0, 0),
       );
       expect(listener.peers, isEmpty);
+      Future<void> closeAndInspect() async {
+        await ui.close();
+        await tester.runAsync(() async {
+          final store = await CoreStorage.open(dataDirectory: dir);
+          try {
+            expect((await store.history.query()).items, isEmpty);
+            expect((await store.connections.lastUsed()).id, id);
+          } finally {
+            await store.close();
+          }
+        });
+      }
+
+      if (passive) {
+        expect(idle.links, isEmpty);
+        expect((idle.registrations, idle.timers, idle.closes), (0, 0, 0));
+        await closeAndInspect();
+        return;
+      }
       final check = find.text('Check device');
       await tester.ensureVisible(check);
       await tester.pump();
@@ -780,16 +831,7 @@ void main() {
         expect(pair.links.last, (1, 1, 1, 1, 2, 0, 1, ReleaseState.released));
         expect(runtime.snapshot.retry, isNull);
       }
-      await ui.close();
-      await tester.runAsync(() async {
-        final store = await CoreStorage.open(dataDirectory: dir);
-        try {
-          expect((await store.history.query()).items, isEmpty);
-          expect((await store.connections.lastUsed()).id, id);
-        } finally {
-          await store.close();
-        }
-      });
+      await closeAndInspect();
     });
   }
 }

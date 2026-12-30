@@ -69,7 +69,16 @@ EffectiveParameterRequest _parameters(_Trial trial) {
   );
 }
 
-Future<void> _drive(AppTcpPeer peer, _Trial trial) async {
+Future<void> _drive(
+  AppTcpPeer peer,
+  _Trial trial, {
+  void Function(bool)? onReply,
+}) async {
+  Future<void> acknowledge({bool rejected = false}) async {
+    await peer.reply(rejected ? [1, 4] : [0]);
+    onReply?.call(rejected);
+  }
+
   if (trial == _Trial.query || trial == _Trial.start) {
     await peer.expectQuery();
     if (trial == _Trial.start) {
@@ -107,17 +116,17 @@ Future<void> _drive(AppTcpPeer peer, _Trial trial) async {
             .message!;
         expect(pong.kind, DiagnosticKind.pong);
         expect(pong.requestId, ++acknowledged);
-        await peer.reply([0]);
+        await acknowledge();
         if (acknowledged == 2) return;
       }
     }
   }
   await peer.readPing(content: tcpFixtureContent);
   if (trial == _Trial.rejected) {
-    await peer.reply([1, 4]);
+    await acknowledge(rejected: true);
     return;
   }
-  if (trial != _Trial.send) await peer.reply([0]);
+  if (trial != _Trial.send) await acknowledge();
   if (trial == _Trial.read) {
     await peer.reply([0x83]);
     expect(await peer.peer.nextFrame(), [0x0a]);
@@ -308,9 +317,14 @@ void main() {
           return reply;
         }
 
+        final peerRejections = <bool>[];
         if (trial != _Trial.lookup) {
           final peer = AppTcpPeer(await listener.accept().timeout(tcpWatchdog));
-          await _drive(peer, trial).timeout(tcpWatchdog);
+          await _drive(
+            peer,
+            trial,
+            onReply: peerRejections.add,
+          ).timeout(tcpWatchdog);
           if (trial == _Trial.send) {
             send = owner.beginWork(Owner.a, 0x3e);
             if (timing.startsWith('queued')) queued = generate();
@@ -473,6 +487,34 @@ void main() {
             _ => 1,
           };
           expect((link.submissions, link.datagrams), (2 + q + sends, sends));
+          // Only the fixture knows this peer has no competing writers.
+          // Successful exchanges cannot grant the App future ownership.
+          final sent = link.commands.where((c) => c.opcode == 0x3e);
+          expect(sent.any((c) => c.attributable), isFalse);
+          expect(
+            sent
+                .where((c) => c.responseObserved || c.rejectionObserved)
+                .map((c) => c.rejectionObserved),
+            peerRejections,
+          );
+          final confirmed = sent
+              .where((c) => c.responseObserved && c.succeeded == true)
+              .length;
+          expect(confirmed, switch (trial) {
+            _Trial.send || _Trial.rejected => 0,
+            _ => sends,
+          });
+          final intermediate = facts.saves
+              .where(
+                (s) => s.phase == RecordingPhase.cleanup && !s.finalCleanup,
+              )
+              .length;
+          if (Platform.environment['MESHCHAN_TEST_COUNTS'] == '1') {
+            stdout.writeln(
+              'RUN ${trial.name} $timing B=$successor q=$q ok=$confirmed '
+              'intermediate=$intermediate final=1',
+            );
+          }
           if (sends == 1) {
             expect(q, trial == _Trial.read ? 2 : 1);
             final summary = attempt.operation!.summary! as PingSummary;
@@ -948,6 +990,7 @@ void _barrierTests() {
         await peer.initialize();
         await socket.closing.future.timeout(tcpWatchdog);
         expect(link.resources[LinkResource.socket], ReleaseState.releasing);
+        expect((socket.closes, socket.completed), (1, 0));
         await bothBlocked();
         socket.allowClose.complete();
         await peer.expectEof([0x16, 1]);
@@ -963,6 +1006,9 @@ void _barrierTests() {
         }
       }
       await observer.future.timeout(tcpWatchdog);
+      if (barrier != 'resolver') {
+        expect((socket.closes, socket.completed), (1, 1));
+      }
       expect(
         link.resources[LinkResource.checkObserver],
         ReleaseState.releasing,

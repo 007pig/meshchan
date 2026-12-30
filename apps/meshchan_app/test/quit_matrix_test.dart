@@ -231,6 +231,7 @@ Future<void> _verify(
     mode: OpenMode.readOnly,
   );
   try {
+    expect(db.select('PRAGMA user_version').single.values.single, 2);
     expect(
       db
           .select('SELECT connection_id FROM stored_selection')
@@ -247,6 +248,10 @@ Future<void> _verify(
     if (op != null) {
       expect(rows.single['run_id'], op.runId);
       expect(rows.single['record_state'], 'settled');
+      expect(
+        rows.single['logical_ended_at_us'],
+        op.logicalSave!.snapshot!.logicalEndedAt!.microsecondsSinceEpoch,
+      );
       expect(rows.single['result_json'], encodeLogicalSummary(op.summary!));
       expect(rows.single['cleanup_json'], encodeCleanupSummary(op.cleanup!));
       expect(rows.single['recovered_at_us'], isNull);

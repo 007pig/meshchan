@@ -12,6 +12,45 @@ import 'package:meshcore_link/meshcore_link.dart';
 import '../../tool/device_fixture.dart' show fixtureDeviceInfo, fixtureSelfInfo;
 
 void main() {
+  test(
+    'Proxy frame cancellation finishes before the matching bridge release',
+    () async {
+      final fixture = _Fixture();
+      var created = 0, requested = 0, completed = 0, peak = 0;
+      for (final attempt in [1, 2]) {
+        final proxy = await fixture.proxy();
+        final subscription = proxy.frames.listen(
+          (_) => fail('Unexpected frame'),
+        );
+        created++;
+        if (created - completed > peak) peak = created - completed;
+        final open = await fixture.open(proxy);
+        expect(open.attempt, attempt);
+        requested++;
+        await subscription.cancel();
+        completed++;
+
+        // The public subscription has settled. Its onCancel sends Close, but
+        // only a matching root receipt can retire this transport.
+        final close = await fixture.nextControl<BleBridgeClose>();
+        expect(close.attempt, attempt);
+        expect(fixture.bridge.activeAttempt, attempt);
+        final closing = proxy.close();
+        fixture.control.sendPort.send('barrier');
+        expect(await fixture.nextControl<String>(), 'barrier');
+        expect(fixture.bridge.activeAttempt, attempt);
+        fixture.replyRelease(close, BleBridgeReleaseFact.released);
+        await closing;
+        expect(await proxy.releaseObservation, BleBridgeReleaseFact.released);
+        expect(fixture.bridge.activeAttempt, isNull);
+      }
+      expect(
+        (created, peak, requested, completed, created - completed),
+        (2, 1, 2, 2, 0),
+      );
+    },
+  );
+
   test('construction and close before Open send no attempt messages', () async {
     final fixture = _Fixture();
     final proxy = await fixture.proxy();

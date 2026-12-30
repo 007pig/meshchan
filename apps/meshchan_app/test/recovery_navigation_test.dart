@@ -8,10 +8,13 @@ import 'package:meshchan_app/desktop/host_dispatch.dart';
 import 'package:meshchan_app/drafts/editor.dart';
 import 'package:meshchan_app/drafts/quit_coordinator.dart';
 import 'package:meshchan_app/runtime/controller.dart';
+import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_app/runtime/recovery.dart';
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshcore_link/meshcore_link.dart' show BleTarget;
 
 import '../tool/profile_fixture.dart';
+import '../tool/tcp_fixture.dart';
 import 'support/connection_ui.dart';
 
 void main() {
@@ -188,7 +191,7 @@ void main() {
   ]) {
     testWidgets(
       page == 'History sheet'
-          ? 'Late native sheet dismissal enables explicit recovery'
+          ? 'Late native sheet dismissal enables explicit recovery and isolates reused Check IDs'
           : quitFromProfiles
           ? 'Quit from Profiles protects the hidden draft recovered on $page'
           : 'Return to Drafts after recovery from $page',
@@ -252,6 +255,7 @@ void main() {
           }
 
           final stale = ui.commands.dispatch!;
+          late final DeviceCheckKey oldCheck;
           final destination = sheet ? 'Diagnostics' : page;
           await ui.click(find.text(destination).first);
           await ui.until(
@@ -264,6 +268,24 @@ void main() {
             await ui.until(
               () => ui.quit.history.page != null && first.pendingCount == 0,
             );
+            // There is no BLE broker here. Obtain a real handle without
+            // dispatching a start that would fence every later generation.
+            final refused = first.startDeviceCheck(
+              BleTarget(selectionId: 'absent'),
+              const DeviceCheckOptions(),
+            );
+            await expectLater(
+              refused.accepted,
+              throwsA(
+                isA<RuntimeFault>().having(
+                  (e) => e.host,
+                  'host',
+                  CoordinationFault.bleSelectionUnavailable,
+                ),
+              ),
+            );
+            oldCheck = refused.key;
+            expect(first.commandHandoff.restricted, isFalse);
             await changeSheet(2, true);
           }
           first.reportHostFailure();
@@ -304,12 +326,70 @@ void main() {
           expect(await stale('save'), isFalse);
           expect(await stale('settings'), isFalse);
           if (sheet) {
-            await changeSheet(2, true);
-            expect(ui.commands.sheetActive, isFalse);
-            await changeSheet(3, true);
-            await changeSheet(2, false);
-            expect(ui.commands.sheetActive, isTrue);
-            await changeSheet(3, false);
+            final current = session.owner;
+            expect(current.deviceIntentCount, 0);
+            final listener = (await tester.runAsync(OwnedTcpLoopback.bind))!;
+            try {
+              final check = current.startDeviceCheck(
+                listener.target,
+                const DeviceCheckOptions(
+                  requestSeconds: 30,
+                  initializationSeconds: 45,
+                ),
+              );
+              expect((oldCheck.id, check.id), (1, 1));
+              expect(check.generation, isNot(oldCheck.generation));
+              await ui.until(
+                () =>
+                    current.snapshot.deviceCheck?.lease != null &&
+                    current.pendingCount == 0 &&
+                    listener.peers.isNotEmpty &&
+                    listener.peers.single.receivedFrames.isNotEmpty,
+              );
+              await check.accepted;
+              final lease = current.snapshot.deviceCheck!.lease;
+              final peer = AppTcpPeer(listener.peers.single);
+              final document = editor.body.value;
+              final pageBefore = session.page;
+              await changeSheet(2, true);
+              expect(ui.commands.sheetActive, isFalse);
+              await changeSheet(3, true);
+              expect(await stale('save'), isFalse);
+              expect(await stale('settings'), isFalse);
+              expect(await stale('cancelDialog'), isFalse);
+              await changeSheet(2, false);
+              await expectLater(
+                current.cancelDeviceCheck(oldCheck),
+                throwsA(
+                  isA<RuntimeFault>().having(
+                    (e) => e.host,
+                    'host',
+                    CoordinationFault.staleRequest,
+                  ),
+                ),
+              );
+              expect(ui.commands.activeSheetJob, 3);
+              expect(ui.commands.canOpenSettings, isFalse);
+              expect(ui.commands.canSave, isFalse);
+              expect(editor.body.value, document);
+              expect(session.page, pageBefore);
+              expect(current.snapshot.deviceCheck!.lease, lease);
+              expect(current.snapshot.deviceCheck!.cancelApplied, isFalse);
+              await changeSheet(3, false);
+              await tester.runAsync(() async {
+                await peer.initialize();
+                await peer.expectEof([0x16, 1]);
+              });
+              await ui.until(() => current.snapshot.deviceCheck!.gateReleased);
+              final result = current.snapshot.deviceCheck!;
+              expect(result.info, isNotNull);
+              expect(result.cancelApplied, isFalse);
+              expect(result.released, isTrue);
+              expect(listener.peers, hasLength(1));
+              expect(current.deviceIntentCount, 1);
+            } finally {
+              await tester.runAsync(listener.close);
+            }
           }
           if (!sheet) {
             expect(editor.unknown, isTrue);

@@ -10,7 +10,10 @@ import 'package:meshchan_app/profiles/preview.dart';
 import 'package:meshchan_app/runtime/controller.dart';
 import 'package:meshchan_app/runtime/protocol.dart';
 import 'package:meshchan_core/meshchan_core.dart';
+import 'package:meshchan_core/src/storage/codec.dart'
+    show encodeCleanupSummary, encodeLogicalSummary;
 import 'package:meshcore_link/meshcore_link.dart' show TcpTarget;
+import 'package:sqlite3/sqlite3.dart';
 
 import '../../../packages/meshchan_core/test/history/support.dart'
     show Fixture, fixtureId, sample;
@@ -115,6 +118,42 @@ void main() {
     await fixture.seed(owner, before);
     expect(await fixture.count(owner), 4);
     await owner.close();
+
+    // Inspect the closed database before startup recovery can modify it.
+    void inspectClosed(List<DiagnosticRun> expected) {
+      final db = sqlite3.open(
+        '${fixture.directory.path}/meshchan.sqlite',
+        mode: OpenMode.readOnly,
+      );
+      try {
+        expect(db.select('PRAGMA user_version').single.values.single, 2);
+        final stored = db.select('SELECT * FROM stored_runs');
+        expect(stored, hasLength(expected.length));
+        for (final run in expected) {
+          final row = stored.singleWhere((r) => r['run_id'] == run.runId.value);
+          expect(row['record_state'], run.recordState.code);
+          expect(row['prepared_at_us'], run.preparedAt.microsecondsSinceEpoch);
+          expect(
+            row['logical_ended_at_us'],
+            run.logicalEndedAt?.microsecondsSinceEpoch,
+          );
+          expect(
+            row['result_json'],
+            run.result == null ? null : encodeLogicalSummary(run.result!),
+          );
+          expect(row['cleanup_json'], encodeCleanupSummary(run.cleanup));
+          expect(
+            row['recovered_at_us'],
+            run.recoveredAt?.microsecondsSinceEpoch,
+          );
+          expect(row['recovery_reason'], run.recoveryReason?.code);
+        }
+      } finally {
+        db.close();
+      }
+    }
+
+    inspectClosed(before);
 
     final source = RuntimeController(
       resolveDirectory: () async => fixture.directory.path,
@@ -228,6 +267,7 @@ void main() {
     first.from.text = '2026-';
     (first.runtime as RuntimeController).reportHostFailure();
     expect((await first.runtime.shutdown()).canExit, isTrue);
+    inspectClosed(rows);
     final second = await reopen(first);
     final after = second.page!.items.reversed.toList();
     for (var i = 0; i < rows.length; i++) {
@@ -237,6 +277,7 @@ void main() {
       expect(after[i].cleanup.aggregate, rows[i].cleanup.aggregate);
     }
     expect((await second.runtime.shutdown()).canExit, isTrue);
+    inspectClosed(rows);
   });
 
   test('diagnostic input preserves raw overrides and selection without transferring an invocation', () {

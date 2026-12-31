@@ -42,8 +42,18 @@ void main() {
           expect(first.disposition, CommandDisposition.unresolved);
           expect(second.disposition, CommandDisposition.unsubmitted);
           expect(second.dispatched, isFalse);
+          // A late readiness event and a stale reply cannot finish the
+          // partial write or turn the queued send into a submission.
           socket.event(RawSocketEvent.write);
+          harness.frame([0]);
           clock.elapse(const Duration(minutes: 1));
+          expect((socket.closeCalls, socket.cancelCalls), (1, 1));
+          expect(socket.accepted.length - before, progress);
+          expect((first.writeCalls, first.bytes), (1, progress));
+          expect(first.responseObserved, isFalse);
+          expect(first.disposition, CommandDisposition.unresolved);
+          expect(second.disposition, CommandDisposition.unsubmitted);
+          expect(facts.submissions, 3);
           expect(facts.datagrams, 1);
           expect(harness.commands, [0x16, 1, 0x3e]);
         });

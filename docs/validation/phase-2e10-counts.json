@@ -1,0 +1,158 @@
+{
+  "accepted B=none": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 1,
+    "intermediate": 2,
+    "final": 1
+  },
+  "check B=none": {
+    "focusedCalls": 2,
+    "fullCalls": 2,
+    "bytes": 24
+  },
+  "lookup B=none": {
+    "focusedCalls": 0,
+    "fullCalls": 0,
+    "bytes": 0
+  },
+  "query B=Check": {
+    "focusedCalls": 1,
+    "fullCalls": 1,
+    "bytes": 5
+  },
+  "query B=Start": {
+    "focusedCalls": 1,
+    "fullCalls": 1,
+    "bytes": 5
+  },
+  "quiet B=none": {
+    "focusedCalls": 3,
+    "fullCalls": 3,
+    "bytes": 28,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "read B=Check": {
+    "focusedCalls": 5,
+    "fullCalls": 5,
+    "bytes": 78,
+    "reads": 2,
+    "accepted": 1,
+    "intermediate": 2,
+    "final": 1
+  },
+  "read B=Start": {
+    "focusedCalls": 5,
+    "fullCalls": 5,
+    "bytes": 78,
+    "reads": 2,
+    "accepted": 1,
+    "intermediate": 2,
+    "final": 1
+  },
+  "rejected B=none": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send late ERR B=Check": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send late ERR B=Start": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send late OK B=Check": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send late OK B=Start": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send queued ERR B=Check": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send queued ERR B=Start": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send queued OK B=Check": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "send queued OK B=Start": {
+    "focusedCalls": 4,
+    "fullCalls": 4,
+    "bytes": 74,
+    "reads": 1,
+    "accepted": 0,
+    "intermediate": 2,
+    "final": 1
+  },
+  "start B=Check": {
+    "focusedCalls": 2,
+    "fullCalls": 2,
+    "bytes": 24
+  },
+  "start B=Start": {
+    "focusedCalls": 2,
+    "fullCalls": 2,
+    "bytes": 24
+  },
+  "twice B=none": {
+    "focusedCalls": 6,
+    "fullCalls": 6,
+    "bytes": 116,
+    "reads": 2,
+    "accepted": 2,
+    "intermediate": 2,
+    "final": 1
+  }
+}

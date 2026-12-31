@@ -686,7 +686,9 @@ After confirmation, wait for the Worker, directory and any admitted output
 to finish. If release remains unconfirmed, a later Quit can check for late
 evidence. Do not remove the directory lock.
 
-See the [controlled trials and validation limits](../../docs/validation/phase-2e9-status-cancel-quit-history.md).
+See the [recovery guide](../../docs/releases/phase-2e-delivery.md),
+[integration results](../../docs/validation/phase-2e10-integration-regression.md)
+and [earlier controlled trials](../../docs/validation/phase-2e9-status-cancel-quit-history.md).
 
 ## Stop and switch targets (2E.6)
 
